@@ -40,6 +40,7 @@ impl Wallpaper for Fire {
             if !(-0.11..0.64).contains(&y) {
                 continue;
             }
+            let lean = y * (wind + (t * 2.3 - y * 14.0).sin() * 0.15);
             for col in 0..canvas.cols() {
                 let x = (col as f32 + 0.5 - w * 0.5) * aspect / unit;
                 let grain = hash(col as i32, row as i32, self.seed);
@@ -54,7 +55,6 @@ impl Wallpaper for Fire {
                     continue;
                 }
 
-                let lean = y * (wind + (t * 2.3 - y * 14.0).sin() * 0.15);
                 let noise = fbm(
                     (x - lean) * 26.0 + t * 0.9,
                     y * 16.0 - t * 3.8,

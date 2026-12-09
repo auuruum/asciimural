@@ -7,12 +7,20 @@ pub const RAMP: &str = " .,:;-=+*oaO#%@";
 
 /// The character of `ramp` for `brightness` in 0..=1 (clamped).
 pub fn ramp(ramp: &str, brightness: f32) -> char {
+    let index = |n: usize| (brightness.clamp(0.0, 1.0) * (n - 1) as f32).round() as usize;
+    if ramp.is_ascii() {
+        // Most ramps: index the bytes, no UTF-8 decoding.
+        let bytes = ramp.as_bytes();
+        return match bytes.len() {
+            0 => ' ',
+            n => char::from(bytes[index(n)]),
+        };
+    }
     let n = ramp.chars().count();
     if n == 0 {
         return ' ';
     }
-    let i = (brightness.clamp(0.0, 1.0) * (n - 1) as f32).round() as usize;
-    ramp.chars().nth(i).unwrap_or(' ')
+    ramp.chars().nth(index(n)).unwrap_or(' ')
 }
 
 /// A small, fast random number generator (SplitMix64). Not for secrets.
@@ -137,5 +145,7 @@ mod tests {
         assert_eq!(ramp(RAMP, 0.0), ' ');
         assert_eq!(ramp(RAMP, 2.0), '@');
         assert_eq!(ramp("", 0.5), ' ');
+        assert_eq!(ramp("░▒▓█", 1.0), '█');
+        assert_eq!(ramp("░▒▓█", 0.4), '▒');
     }
 }

@@ -3,6 +3,7 @@
 
 use std::ptr::NonNull;
 
+use asciimural_core::{Grid, Placement, Rgb};
 use asciimural_render_gpu::Renderer;
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WaylandDisplayHandle,
@@ -216,6 +217,8 @@ pub(super) struct Surface {
     config: wgpu::SurfaceConfiguration,
     reconfigure: bool,
     timeouts: u8,
+    /// What was last presented, to skip frames that change nothing.
+    shown: Option<(Grid, Placement, Rgb, (u32, u32))>,
 }
 
 impl Surface {
@@ -225,6 +228,35 @@ impl Surface {
             config,
             reconfigure: true,
             timeouts: 0,
+            shown: None,
+        }
+    }
+
+    /// Whether the screen already shows exactly `frame`.
+    pub fn shows(&self, frame: &Frame<'_>, size: (u32, u32)) -> bool {
+        !self.reconfigure
+            && self.shown.as_ref().is_some_and(|(grid, p, bg, s)| {
+                *s == size && *p == frame.placement && *bg == frame.background && grid == frame.grid
+            })
+    }
+
+    /// Treats the screen as showing nothing known.
+    pub fn forget(&mut self) {
+        self.shown = None;
+    }
+
+    /// Records `frame` as presented.
+    pub fn remember(&mut self, frame: &Frame<'_>, size: (u32, u32)) {
+        match &mut self.shown {
+            Some((grid, p, bg, s))
+                if grid.cols() == frame.grid.cols() && grid.rows() == frame.grid.rows() =>
+            {
+                grid.cells_mut().copy_from_slice(frame.grid.cells());
+                *p = frame.placement;
+                *bg = frame.background;
+                *s = size;
+            }
+            _ => self.shown = Some((frame.grid.clone(), frame.placement, frame.background, size)),
         }
     }
 
@@ -276,6 +308,7 @@ impl Surface {
     }
 
     fn configure(&mut self, gpu: &Gpu, (w, h): (u32, u32)) -> Result<(), String> {
+        self.shown = None;
         self.config.width = w;
         self.config.height = h;
         self.surface.configure(gpu.renderer.device(), &self.config);

@@ -44,6 +44,7 @@ impl Wallpaper for Planet {
         let bg = Rgb::hex(0x05080f);
         canvas.clear(bg);
         let phase = (t * 0.22) as f32;
+        let (sin, cos) = phase.sin_cos();
         for row in 0..canvas.rows() {
             let y = (row as f32 + 0.5 - h * 0.5) / r;
             for col in 0..canvas.cols() {
@@ -52,7 +53,6 @@ impl Wallpaper for Planet {
                 let (ch, fg) = if d2 <= 1.0 {
                     let z = (1.0 - d2).sqrt();
                     // Rotate the sampling point around the globe, not a flat texture.
-                    let (sin, cos) = phase.sin_cos();
                     let a = x * cos + z * sin;
                     let b = z * cos - x * sin;
                     let land_mass = fbm(a * 3.2 + b * 1.1, y * 3.7 + b * 2.0, self.seed, 4);

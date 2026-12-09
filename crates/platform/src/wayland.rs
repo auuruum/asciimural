@@ -16,6 +16,7 @@
 
 mod gpu;
 mod keyboard;
+mod shm;
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
@@ -23,7 +24,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use asciimural_render_cpu::{Font, PixelFormat, Renderer, Target};
+use asciimural_render_cpu::{Font, Renderer};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_dispatch2, delegate_registry,
@@ -49,13 +50,13 @@ use smithay_client_toolkit::{
             LayerSurfaceConfigure,
         },
     },
-    shm::{Shm, ShmHandler, slot::SlotPool},
+    shm::{Shm, ShmHandler},
 };
 use wayland_client::{
     Connection, Proxy, QueueHandle,
     backend::{ObjectData, ObjectId},
     globals::registry_queue_init,
-    protocol::{wl_callback, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    protocol::{wl_callback, wl_output, wl_pointer, wl_seat, wl_surface},
 };
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1 as handle, zwlr_foreign_toplevel_manager_v1 as manager,
@@ -77,6 +78,8 @@ const POLL_RESTING: Duration = Duration::from_millis(100);
 const MOVING_FOR: Duration = Duration::from_secs(1);
 /// Back off after an unavailable swapchain image instead of spinning.
 const RETRY_AFTER: Duration = Duration::from_millis(50);
+/// How long to wait for the compositor to release a shared-memory buffer.
+const BUFFER_WAIT: Duration = Duration::from_millis(4);
 
 /// Runs the wallpaper until the compositor goes away.
 pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
@@ -228,7 +231,7 @@ struct View {
     id: ScreenId,
     output: wl_output::WlOutput,
     layer: LayerSurface,
-    pool: Option<SlotPool>,
+    shm: Option<shm::Buffers>,
     paint: Paint,
     retry_at: Option<Instant>,
     /// Surface size in logical pixels, from the last configure.
@@ -346,7 +349,7 @@ impl State {
             surface
         };
         v.paint = Paint::Gpu(Box::new(surface));
-        v.pool = None;
+        v.shm = None;
         log::info!("{}: using GPU renderer", v.name);
         Ok(())
     }
@@ -378,13 +381,18 @@ impl State {
         let Paint::Gpu(surface) = &mut v.paint else {
             unreachable!()
         };
+        let Some(frame) = self.host.frame(v.id, now) else {
+            return Ok(());
+        };
+        if surface.shows(&frame, size) {
+            // Same picture as on screen: nothing to send.
+            return Ok(());
+        }
         let Some(texture) = surface.acquire(gpu, size)? else {
             v.retry_at = Some(Instant::now() + RETRY_AFTER);
             return Ok(());
         };
-        let Some(frame) = self.host.frame(v.id, now) else {
-            return Ok(());
-        };
+        surface.remember(&frame, size);
         gpu.draw(frame, &texture, surface.format(), size)?;
 
         let wl = v.layer.wl_surface();
@@ -396,33 +404,29 @@ impl State {
 
     fn draw_cpu(&mut self, i: usize, now: Instant) -> Result<(), Error> {
         let v = &mut self.views[i];
-        let (w, h) = v.pixels();
-        let len = w as usize * h as usize * 4;
-        let error = |e: &dyn std::fmt::Display| {
-            Error::Failed(format!("{}: shared memory buffer: {e}", v.name))
-        };
-        if v.pool.is_none() {
-            v.pool = Some(SlotPool::new(len, &self.shm).map_err(|e| error(&e))?);
+        let size = v.pixels();
+        let name = &v.name;
+        let error = |e: String| Error::Failed(format!("{name}: shared memory buffer: {e}"));
+        if v.shm.as_ref().is_none_or(|b| b.size() != size) {
+            v.shm = Some(shm::Buffers::new(&self.shm, size).map_err(error)?);
         }
-        let (buffer, canvas) = v
-            .pool
-            .as_mut()
-            .expect("just created")
-            .create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Xrgb8888)
-            .map_err(|e| error(&e))?;
+        let buffers = v.shm.as_mut().expect("just made");
+        if !buffers.ready().map_err(error)? {
+            // The compositor still holds every buffer; it releases one soon.
+            v.retry_at = Some(Instant::now() + BUFFER_WAIT);
+            return Ok(());
+        }
         let Some(frame) = self.host.frame(v.id, now) else {
             return Ok(());
         };
-        let mut target = Target::new(&mut canvas[..len], w, h, PixelFormat::Bgra)
-            .expect("buffer is sized for the output");
         let cpu = self
             .cpu
             .get_or_insert_with(|| Renderer::new(Font::bundled()));
-        cpu.draw_into(frame.grid, &frame.placement, frame.background, &mut target);
-
         let surface = v.layer.wl_surface();
-        buffer.attach_to(surface).map_err(|e| error(&e))?;
-        surface.damage_buffer(0, 0, w as i32, h as i32);
+        if !buffers.show(cpu, &frame, surface).map_err(error)? {
+            // Same picture as on screen: nothing to send.
+            return Ok(());
+        }
         v.frame_pending = Some(surface.frame(&self.qh, FrameDone(v.id)));
         v.layer.commit();
         self.host.presented(v.id, now);
@@ -682,7 +686,7 @@ impl OutputHandler for State {
             id,
             output,
             layer,
-            pool: None,
+            shm: None,
             paint: Paint::Pending,
             retry_at: None,
             size: (0, 0),
@@ -757,6 +761,12 @@ impl LayerShellHandler for State {
         // for the previous configuration is still pending.
         v.frame_pending = None;
         v.retry_at = None;
+        if let Some(b) = &mut v.shm {
+            b.forget();
+        }
+        if let Paint::Gpu(s) = &mut v.paint {
+            s.forget();
+        }
         self.host.redraw(v.id);
         if changed {
             let (width, height) = v.pixels();

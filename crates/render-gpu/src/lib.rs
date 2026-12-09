@@ -40,6 +40,9 @@ pub struct Renderer {
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     cells: Vec<CellQuad>,
     instances: Option<wgpu::Buffer>,
+    /// ASCII glyphs at `ascii_px`, looked up without hashing.
+    ascii: [Option<Glyph>; 128],
+    ascii_px: u32,
 }
 
 impl Renderer {
@@ -129,6 +132,8 @@ impl Renderer {
             pipelines: HashMap::new(),
             cells: Vec::new(),
             instances: None,
+            ascii: [None; 128],
+            ascii_px: 0,
         };
         renderer.check()?;
         Ok(renderer)
@@ -182,6 +187,7 @@ impl Renderer {
             // Old glyphs may be for a previous font size or another screen.
             // Repack this frame before increasing the texture size.
             self.atlas = Atlas::new(&self.device, &self.bindings, &self.extent, side);
+            self.ascii = [None; 128];
             reset = true;
         }
 
@@ -247,6 +253,10 @@ impl Renderer {
 
     fn build_cells(&mut self, grid: &Grid, p: &Placement, bg: Rgb, w: u32, h: u32) -> bool {
         self.cells.clear();
+        if self.ascii_px != p.font_px.to_bits() {
+            self.ascii_px = p.font_px.to_bits();
+            self.ascii = [None; 128];
+        }
         let (cols, rows) = p.visible_cells(grid, w, h);
         let edge_x = |c: usize| (p.off_x + c as f32 * p.cell_w).round() as i32;
         let edge_y = |r: usize| (p.off_y + r as f32 * p.cell_h).round() as i32;
@@ -264,10 +274,16 @@ impl Renderer {
                 let (glyph, origin) = if cell.is_blank() {
                     (Glyph::default(), [left, top])
                 } else {
-                    let Some(g) = self
-                        .atlas
-                        .glyph(&self.queue, &self.font, cell.ch, p.font_px)
-                    else {
+                    let fast = self.ascii.get(cell.ch as usize).copied().flatten();
+                    let Some(g) = fast.or_else(|| {
+                        let g = self
+                            .atlas
+                            .glyph(&self.queue, &self.font, cell.ch, p.font_px)?;
+                        if let Some(slot) = self.ascii.get_mut(cell.ch as usize) {
+                            *slot = Some(g);
+                        }
+                        Some(g)
+                    }) else {
                         return false;
                     };
                     (g, [left + g.offset[0], baseline + g.offset[1]])
