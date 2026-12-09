@@ -10,10 +10,11 @@ read files, use the network or freeze the desktop.
 
 ## Decision
 
-- No WASI, and no imports beyond the host API: time, screen size, input
-  events, a random seed. Modules with any other import are refused before
-  they run.
-- A memory cap and a per-frame time limit (epoch interruption or fuel).
+- ABI 1 accepts no imports, including WASI. Time, grid size, input events,
+  and a seed are passed as arguments to exports.
+- Each instance has a 128 MiB linear-memory cap. Epoch interruption enforces
+  a 100 ms timeout for draw and input calls and a 1 s timeout for each setup
+  call. A watchdog sleeps while no script is running.
 - A script that traps, runs out of time or memory is stopped and replaced by a
   visible error wallpaper. The daemon never crashes.
 

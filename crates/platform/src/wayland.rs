@@ -11,8 +11,10 @@
 //!   pass through to what is below (`off`).
 //! - Fullscreen apps: Hyprland's IPC on Hyprland; elsewhere
 //!   `wlr-foreign-toplevel-management` if the compositor offers it.
-//! - Keyboard interactivity is `none`: keyboard input arrives with
-//!   milestone 3 and stays off by default.
+//! - Keyboard interactivity is opt-in and on demand; the compositor must
+//!   focus our surface after a desktop click before keys reach a script.
+
+mod keyboard;
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
@@ -33,7 +35,10 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
-        pointer::{BTN_LEFT, PointerEvent as WlPointerEvent, PointerEventKind, PointerHandler},
+        pointer::{
+            AxisScroll, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, PointerEvent as WlPointerEvent,
+            PointerEventKind, PointerHandler,
+        },
     },
     shell::{
         WaylandSurface,
@@ -55,7 +60,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 };
 
 use crate::hyprland::{self, Hyprland};
-use crate::{Error, Host, MouseMode, NotSupported, PointerEvent, Screen, ScreenId, Waker};
+use crate::{Button, Error, Host, MouseMode, NotSupported, PointerEvent, Screen, ScreenId, Waker};
 
 /// The layer-shell namespace, visible in `hyprctl layers`.
 const NAMESPACE: &str = "asciimural";
@@ -112,6 +117,7 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
     let (ping, ping_source) = make_ping().map_err(|e| failed("event loop", &e))?;
     handle
         .insert_source(ping_source, |_, _, state: &mut State| {
+            state.disarm_keyboard();
             state.host.woken();
             state.apply_mouse_mode();
         })
@@ -151,6 +157,7 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
         views: Vec::new(),
         next_id: 1,
         pointer: None,
+        keyboard: keyboard::Keyboard::default(),
         mouse: MouseMode::Desktop,
         hyprland,
         polled: None,
@@ -182,6 +189,7 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
             }
             next = Some(next.map_or(state.poll_at, |n| n.min(state.poll_at)));
         }
+        state.apply_keyboard_mode();
         let timeout = next.map(|at| at.saturating_duration_since(Instant::now()));
         event_loop
             .dispatch(timeout, &mut state)
@@ -199,6 +207,7 @@ struct View {
     size: (u32, u32),
     scale: i32,
     configured: bool,
+    keyboard_on: bool,
     frame_pending: bool,
     covered: bool,
     name: String,
@@ -231,7 +240,8 @@ struct State {
     host: Box<dyn Host>,
     views: Vec<View>,
     next_id: ScreenId,
-    pointer: Option<wl_pointer::WlPointer>,
+    pointer: Option<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
+    keyboard: keyboard::Keyboard,
     /// The mouse mode currently applied to the surfaces.
     mouse: MouseMode,
     hyprland: Option<Hyprland>,
@@ -561,6 +571,7 @@ impl OutputHandler for State {
             size: (0, 0),
             scale,
             configured: false,
+            keyboard_on: false,
             frame_pending: false,
             covered: false,
             name,
@@ -661,7 +672,7 @@ impl SeatHandler for State {
     ) {
         if capability == Capability::Pointer && self.pointer.is_none() {
             match self.seats.get_pointer(qh, &seat) {
-                Ok(p) => self.pointer = Some(p),
+                Ok(p) => self.pointer = Some((seat, p)),
                 Err(e) => log::warn!("no mouse input: {e}"),
             }
         }
@@ -671,17 +682,40 @@ impl SeatHandler for State {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: wl_seat::WlSeat,
+        seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if capability == Capability::Pointer
-            && let Some(p) = self.pointer.take()
-        {
-            p.release();
+        if capability == Capability::Pointer {
+            self.remove_pointer(&seat);
         }
     }
 
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.remove_pointer(&seat);
+    }
+}
+
+impl State {
+    fn remove_pointer(&mut self, seat: &wl_seat::WlSeat) {
+        if self.pointer.as_ref().is_some_and(|(s, _)| s == seat)
+            && let Some((_, p)) = self.pointer.take()
+        {
+            if p.version() >= 3 {
+                p.release();
+            }
+            self.drop_keyboard();
+        }
+    }
+}
+
+fn scroll_lines(axis: AxisScroll) -> f32 {
+    if axis.value120 != 0 {
+        axis.value120 as f32 / 120.0
+    } else if axis.discrete != 0 {
+        axis.discrete as f32
+    } else {
+        axis.absolute as f32 / 15.0
+    }
 }
 
 impl PointerHandler for State {
@@ -689,10 +723,11 @@ impl PointerHandler for State {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_pointer::WlPointer,
+        pointer: &wl_pointer::WlPointer,
         events: &[WlPointerEvent],
     ) {
-        if self.mouse == MouseMode::Off {
+        if self.mouse == MouseMode::Off || !self.pointer.as_ref().is_some_and(|(_, p)| p == pointer)
+        {
             return;
         }
         let polled = self.polling();
@@ -701,25 +736,47 @@ impl PointerHandler for State {
             let Some(i) = self.view_of(&event.surface) else {
                 continue;
             };
-            let v = &self.views[i];
-            let s = v.scale.max(1) as f32;
+            let id = self.views[i].id;
+            let s = self.views[i].scale.max(1) as f32;
             let (x, y) = (event.position.0 as f32 * s, event.position.1 as f32 * s);
             let e = match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } if !polled => {
                     PointerEvent::Moved { x, y }
                 }
                 PointerEventKind::Leave { .. } if !polled => PointerEvent::Left,
-                PointerEventKind::Press {
-                    button: BTN_LEFT, ..
-                } => {
-                    if polled {
-                        self.host.pointer(v.id, PointerEvent::Moved { x, y }, now);
+                PointerEventKind::Press { button, .. }
+                | PointerEventKind::Release { button, .. } => {
+                    let pressed = matches!(event.kind, PointerEventKind::Press { .. });
+                    let button = match button {
+                        BTN_LEFT => Button::Left,
+                        BTN_RIGHT => Button::Right,
+                        BTN_MIDDLE => Button::Middle,
+                        _ => continue,
+                    };
+                    if pressed {
+                        self.keyboard_click(i);
                     }
-                    PointerEvent::Pressed
+                    PointerEvent::Button {
+                        button,
+                        pressed,
+                        x,
+                        y,
+                    }
+                }
+                PointerEventKind::Axis {
+                    horizontal,
+                    vertical,
+                    ..
+                } => {
+                    let (dx, dy) = (scroll_lines(horizontal), scroll_lines(vertical));
+                    if dx == 0.0 && dy == 0.0 {
+                        continue;
+                    }
+                    PointerEvent::Scroll { dx, dy }
                 }
                 _ => continue,
             };
-            self.host.pointer(v.id, e, now);
+            self.host.pointer(id, e, now);
         }
     }
 }

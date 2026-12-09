@@ -94,7 +94,7 @@ fn a_trap_is_reported() {
 #[test]
 fn too_much_memory_is_stopped() {
     // Tries to grow by 4096 pages (256 MiB).
-    let wasm = module("(drop (memory.grow (i32.const 4096))) unreachable");
+    let wasm = module("(drop (memory.grow (i32.const 4096)))");
     let program = engine().compile(&wasm).unwrap();
     let mut inst = Instance::start(&program, 1, fast()).unwrap();
     inst.resize(1, 1, 0.5).unwrap();
@@ -162,6 +162,15 @@ fn an_endless_start_is_stopped() {
             .contains("took longer than 50 ms while starting"),
         "{err}"
     );
+}
+
+#[test]
+fn instance_keeps_its_engine_alive() {
+    let program = engine().compile(&module("")).unwrap();
+    let mut inst = Instance::start(&program, 1, fast()).unwrap();
+    drop(program);
+    inst.resize(1, 1, 0.5).unwrap();
+    assert!(inst.frame(0.0).is_ok());
 }
 
 #[test]

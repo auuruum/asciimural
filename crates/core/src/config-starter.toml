@@ -16,12 +16,19 @@ fps_cap = 60
 # off:        ignore the mouse; clicks pass through to desktop widgets below
 mode = "desktop"
 
+[keyboard]
+# Scripts must also declare keyboard input, be listed here, and have desktop focus.
+enabled = false
+allow = []
+
 # What every screen shows.
 [screens.default]
 # A built-in wallpaper (fire, moon, donut) or the path to an .asc file.
 wallpaper = "fire"
 # fill: cover the whole screen, cropping the edges. fit: show all of it.
 fit = "fill"
+# Font size in pixels for script wallpapers (6–24).
+character_size = 12
 # "wallpaper" keeps the wallpaper's colors; a color like "#ededed" draws
 # every character in that color.
 color = "wallpaper"

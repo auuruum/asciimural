@@ -71,6 +71,8 @@ impl std::error::Error for ScriptError {}
 
 /// Interrupts a running call when its time is up.
 struct Watchdog {
+    // One deadline per engine. Calls on stores sharing it must not overlap.
+    call: Mutex<()>,
     state: Mutex<WatchState>,
     wake: Condvar,
 }
@@ -85,6 +87,7 @@ struct WatchState {
 impl Watchdog {
     fn start(engine: wasmtime::Engine) -> Arc<Watchdog> {
         let dog = Arc::new(Watchdog {
+            call: Mutex::new(()),
             state: Mutex::new(WatchState::default()),
             wake: Condvar::new(),
         });
@@ -129,19 +132,27 @@ impl Watchdog {
         }
     }
 
-    /// Starts timing a call; `false` if the watchdog isn't running.
-    fn arm(&self, limit: Duration) -> bool {
-        let mut s = self.lock();
-        if s.shutdown {
-            return false;
+    fn call<R>(
+        &self,
+        store: &mut Store<Data>,
+        limit: Duration,
+        f: impl FnOnce(&mut Store<Data>) -> wasmtime::Result<R>,
+    ) -> Option<wasmtime::Result<R>> {
+        let _call = self.call.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut s = self.lock();
+            if s.shutdown {
+                return None;
+            }
+            // Set the store's epoch before publishing the deadline so a
+            // preempted caller can't miss its own interrupt.
+            store.set_epoch_deadline(1);
+            s.deadline = Some(Instant::now() + limit);
+            self.wake.notify_one();
         }
-        s.deadline = Some(Instant::now() + limit);
-        self.wake.notify_one();
-        true
-    }
-
-    fn disarm(&self) {
+        let result = f(store);
         self.lock().deadline = None;
+        Some(result)
     }
 }
 
@@ -264,7 +275,7 @@ struct Exports {
 pub struct Instance {
     store: Store<Data>,
     exports: Option<Exports>,
-    watchdog: Arc<Watchdog>,
+    engine: Engine,
     limits: Limits,
     /// Where the cells are in the script's memory.
     cells_at: usize,
@@ -300,7 +311,7 @@ impl Instance {
         let mut inst = Instance {
             store,
             exports: None,
-            watchdog: engine.watchdog.clone(),
+            engine: program.engine.clone(),
             limits,
             cells_at: 0,
             grid: Grid::new(0, 0, Cell::blank(Rgb::BLACK, Rgb::BLACK)),
@@ -362,6 +373,15 @@ impl Instance {
             return self.exports().map(|_| ());
         }
         let resize = self.exports()?.resize.clone();
+        let fits = cols
+            .checked_mul(rows)
+            .and_then(|n| n.checked_mul(CELL_BYTES))
+            .is_some_and(|n| cols > 0 && rows > 0 && n <= self.limits.memory);
+        if !fits || cols > u32::MAX as usize || rows > u32::MAX as usize {
+            return Err(self.fail(ScriptError::new(
+                "the screen's grid is too large for a script",
+            )));
+        }
         let (c, r) = (cols as u32, rows as u32);
         let at = self.guarded(self.limits.setup_time, "resizing", |store| {
             resize.call(store, (c, r, aspect))
@@ -439,14 +459,18 @@ impl Instance {
         if let Some(e) = &self.failed {
             return Err(e.clone());
         }
-        if !self.watchdog.arm(limit) {
+        let Some(result) = self.engine.0.watchdog.call(&mut self.store, limit, f) else {
             return Err(self.fail(ScriptError::new(
                 "scripts can't run: the time-limit watchdog did not start",
             )));
+        };
+        if self.store.data().hit_memory_limit {
+            let err = ScriptError::new(format!(
+                "the script used more than {} MiB of memory while {doing}",
+                self.limits.memory / (1024 * 1024)
+            ));
+            return Err(self.fail(err));
         }
-        self.store.set_epoch_deadline(1);
-        let result = f(&mut self.store);
-        self.watchdog.disarm();
         result.map_err(|e| {
             let err = self.explain(&e, limit, doing);
             self.fail(err)
@@ -459,12 +483,6 @@ impl Instance {
     }
 
     fn explain(&mut self, e: &wasmtime::Error, limit: Duration, doing: &str) -> ScriptError {
-        if self.store.data().hit_memory_limit {
-            return ScriptError::new(format!(
-                "the script used more than {} MiB of memory while {doing}",
-                self.limits.memory / (1024 * 1024)
-            ));
-        }
         match e.downcast_ref::<Trap>() {
             Some(Trap::Interrupt) => ScriptError::new(format!(
                 "the script took longer than {} ms while {doing}",
@@ -486,19 +504,21 @@ impl Instance {
         let exports = self.exports.as_ref()?;
         let f = exports.panic_message.clone()?;
         let memory = exports.memory;
-        if !self.watchdog.arm(self.limits.call_time) {
-            return None;
-        }
-        self.store.set_epoch_deadline(1);
-        let at = f.call(&mut self.store, ());
-        self.watchdog.disarm();
-        let at = at.ok()? as usize;
+        let at = self
+            .engine
+            .0
+            .watchdog
+            .call(&mut self.store, self.limits.call_time, |store| {
+                f.call(store, ())
+            })?
+            .ok()? as usize;
         if at == 0 {
             return None;
         }
         let data = memory.data(&self.store);
-        let len = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize;
-        let text = data.get(at + 4..at + 4 + len.min(1000))?;
+        let (len, rest) = data.get(at..)?.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len) as usize;
+        let text = rest.get(..len.min(1000))?;
         Some(String::from_utf8_lossy(text).into_owned())
     }
 }

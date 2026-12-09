@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub use asciimural_core::config::MouseMode;
+pub use asciimural_sdk::{Button, Key};
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod gnome;
@@ -98,8 +99,26 @@ pub enum PointerEvent {
     },
     /// The cursor left the screen, or went over a window.
     Left,
-    /// The left button was pressed.
-    Pressed,
+    Button {
+        button: Button,
+        pressed: bool,
+        x: f32,
+        y: f32,
+    },
+    /// Scroll in lines, positive `dy` down.
+    Scroll {
+        dx: f32,
+        dy: f32,
+    },
+}
+
+/// Keyboard events from a focused wallpaper surface only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyboardEvent {
+    Down(Key),
+    Up(Key),
+    Text(char),
+    Left,
 }
 
 /// Wakes the backend's event loop from any thread; it then calls
@@ -138,6 +157,8 @@ pub trait Host {
     /// A fullscreen app started or stopped covering the screen.
     fn covered(&mut self, id: ScreenId, covered: bool);
     fn pointer(&mut self, id: ScreenId, event: PointerEvent, now: Instant);
+    fn wants_keyboard(&self, id: ScreenId) -> bool;
+    fn keyboard(&mut self, id: ScreenId, event: KeyboardEvent);
     /// When the screen next needs drawing; `None` means not until something
     /// changes. A time in the past means now.
     fn next_frame(&mut self, id: ScreenId, now: Instant) -> Option<Instant>;

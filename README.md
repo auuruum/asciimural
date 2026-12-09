@@ -69,8 +69,20 @@ compiled to WebAssembly, a portable machine-code format (no browser, no
 JavaScript). They run in a sandbox at native speed. `asciimural build` packs
 one into a single `.asc` file that anyone can use without installing Rust.
 
-A guide will be here once the SDK lands (milestone 3). The file format is
-specified in [`docs/asc-format.md`](docs/asc-format.md).
+Try one of the packaged [script examples](examples/README.md), or rebuild it
+with the pinned Rust toolchain and the `wasm32-unknown-unknown` target:
+
+```sh
+asciimural build examples/scripts/planet --out planet.asc
+asciimural render planet.asc --out planet.png --size 1280x720 --time 2 --character-size 12
+```
+
+Set `wallpaper` to the script's path in [`config.toml`](docs/config.md) to
+run it on the desktop. On Linux, building the daemon requires libxkbcommon
+development files (`libxkbcommon-dev` on Debian/Ubuntu).
+
+For authors: see the [SDK examples](examples/scripts/), the [ABI and build
+guide](docs/script-abi.md), and the [file format](docs/asc-format.md).
 
 ## Contributing
 

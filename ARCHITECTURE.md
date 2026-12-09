@@ -31,13 +31,13 @@ are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
 | `core` | | grid, cells, `.asc` reader/writer, fill/fit layout, effects. Pure functions, no I/O. |
 | `render-cpu` | core | grid → RGBA pixels with fontdue and a glyph cache |
 | `render-gpu` | core | grid → GPU texture with wgpu: glyph atlas + one instance per cell |
-| `script` | core | loads a script's WASM module in wasmtime and calls it each frame |
+| `script` | core, sdk | loads a script's WASM module in wasmtime and calls it each frame |
 | `sdk` | | the script author's API; builds for `wasm32-unknown-unknown` |
 | `ipc` | | request/response/event types and the line framing |
-| `platform` | core | one module per desktop backend (Wayland, X11, GNOME, Windows, macOS), behind `cfg` |
+| `platform` | core, sdk | one module per desktop backend (Wayland, X11, GNOME, Windows, macOS), behind `cfg` |
 | `daemon` | core, renderers, script, ipc, platform | the background process |
 | `ui` | core, render-cpu/gpu, ipc | the egui app |
-| `cli` | daemon, ui, ipc | argument parsing (clap) and commands |
+| `cli` | core, daemon, ui, render-cpu, script | argument parsing (clap) and commands |
 | `asciimural` | cli | `main()` |
 
 ## Data flow
@@ -115,9 +115,9 @@ the screen drops back to the wallpaper's own rate (`core::input::Tracker`).
 ## Script host
 
 - Scripts are WASM modules built from Rust with `asciimural-sdk`.
-- The host gives them only: time, screen grid size, input events (mouse
-  always if declared; keyboard only under the rules in
-  `docs/adr/0010-input.md`) and a random seed. No WASI.
-- Limits: a memory cap and a per-frame time limit (epoch interruption or
-  fuel). A script that breaks a limit or traps is stopped and replaced by an
-  error wallpaper; the daemon keeps running.
+- The daemon caches one compiled module per wallpaper setting and starts an
+  independent instance per screen. It gives each only time, grid size, allowed
+  input and a random seed. The [ABI](docs/script-abi.md) has no imports or WASI.
+- A memory cap and epoch-based time limits bound each instance. A script that
+  breaks a limit or traps is stopped on that screen and replaced by an error
+  wallpaper; the daemon and the other screens keep running.

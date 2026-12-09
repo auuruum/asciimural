@@ -1,30 +1,53 @@
 //! What each screen shows: its wallpaper, prepared with the screen's
 //! settings, the mouse tracker, and when to draw next.
 
-use std::sync::Arc;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::time::{Duration, Instant};
 
+use asciimural_core::asc::Input;
 use asciimural_core::config::{ColorChoice, ScreenConfig};
 use asciimural_core::effects;
 use asciimural_core::input::Tracker;
+use asciimural_core::layout::CellMetrics;
 use asciimural_core::{Cell, Grid, Placement, Rgb, Wallpaper};
-use asciimural_platform::{PointerEvent, Screen};
+use asciimural_platform::{Button, KeyboardEvent, PointerEvent, Screen};
 use asciimural_render_cpu::{PixelFormat, Renderer, Target};
+
+use asciimural_script::{Event, Instance, Limits, Program, ScriptError};
+
+#[derive(Debug)]
+enum Art {
+    Frames(Vec<Grid>),
+    Script {
+        instance: Box<Instance>,
+        mouse: bool,
+        keyboard: bool,
+        started: Option<Instant>,
+        next_frame: Option<Instant>,
+    },
+}
 
 /// A wallpaper with one screen's color settings applied.
 #[derive(Debug)]
 pub struct Prepared {
     pub name: String,
-    pub frames: Vec<Grid>,
-    /// Playback speed of `frames` (unused for a single frame).
+    art: Art,
+    /// Playback speed (unused for a single frame).
     pub fps: f64,
     pub background: Rgb,
+    wall_bg: Rgb,
+    error: bool,
     /// Color of the dust the glow draws in empty cells.
     pub dust: Rgb,
 }
 
 impl Prepared {
-    pub fn new(wallpaper: &Wallpaper, settings: &ScreenConfig) -> Prepared {
+    pub fn new(
+        wallpaper: &Wallpaper,
+        settings: &ScreenConfig,
+        program: Option<&Program>,
+    ) -> Result<Prepared, ScriptError> {
         let meta = &wallpaper.meta;
         let (wall_bg, wall_fg) = (meta.bg(), meta.fg());
         let background = match settings.background {
@@ -35,34 +58,42 @@ impl Prepared {
             ColorChoice::Wallpaper => wall_fg,
             ColorChoice::Fixed(c) => c,
         };
-        let frames = wallpaper
-            .frames()
-            .iter()
-            .map(|g| {
-                let mut g = g.clone();
-                for cell in g.cells_mut() {
-                    if let ColorChoice::Fixed(c) = settings.color {
-                        cell.fg = c;
-                    }
-                    if cell.bg == wall_bg {
-                        cell.bg = background;
-                    }
-                }
-                g
-            })
-            .collect();
+        let art = if let Some(program) = program {
+            let seed = RandomState::new().build_hasher().finish();
+            Art::Script {
+                instance: Box::new(Instance::start(program, seed, Limits::default())?),
+                mouse: meta.input.contains(&Input::Mouse),
+                keyboard: meta.input.contains(&Input::Keyboard),
+                started: None,
+                next_frame: None,
+            }
+        } else {
+            Art::Frames(
+                wallpaper
+                    .frames()
+                    .iter()
+                    .map(|g| {
+                        let mut g = g.clone();
+                        recolor(&mut g, settings.color, wall_bg, background);
+                        g
+                    })
+                    .collect(),
+            )
+        };
         let fps = settings
             .fps
             .or(wallpaper.fps())
             .map_or(1.0, f64::from)
             .max(0.01);
-        Prepared {
+        Ok(Prepared {
             name: meta.name.clone(),
-            frames,
+            art,
             fps,
             background,
+            wall_bg,
+            error: false,
             dust,
-        }
+        })
     }
 
     /// A static wallpaper that shows `message`, used when the configured
@@ -88,28 +119,49 @@ impl Prepared {
         );
         Prepared {
             name: "error".into(),
-            frames: vec![grid],
+            art: Art::Frames(vec![grid]),
             fps: 1.0,
             background: bg,
+            wall_bg: bg,
+            error: true,
             dust: dim,
         }
     }
 
-    fn animated(&self) -> bool {
-        self.frames.len() > 1
+    pub fn frames(&self) -> &[Grid] {
+        match &self.art {
+            Art::Frames(frames) => frames,
+            Art::Script { .. } => &[],
+        }
+    }
+
+    pub fn is_script(&self) -> bool {
+        matches!(self.art, Art::Script { .. })
     }
 
     /// The frame shown at `t` seconds.
     fn frame_index(&self, t: f64) -> usize {
-        if !self.animated() {
+        let n = self.frames().len();
+        if n <= 1 {
             return 0;
         }
-        ((t * self.fps).floor() as usize) % self.frames.len()
+        ((t * self.fps).floor() as usize) % n
     }
 
     /// When the frame after the one shown at `t` starts.
     fn next_frame_time(&self, t: f64) -> f64 {
         ((t * self.fps).floor() + 1.0) / self.fps
+    }
+}
+
+fn recolor(grid: &mut Grid, foreground: ColorChoice, wall_bg: Rgb, background: Rgb) {
+    for cell in grid.cells_mut() {
+        if let ColorChoice::Fixed(c) = foreground {
+            cell.fg = c;
+        }
+        if cell.bg == wall_bg {
+            cell.bg = background;
+        }
     }
 }
 
@@ -136,8 +188,10 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 pub struct View {
     pub screen: Screen,
     pub settings: ScreenConfig,
-    pub wallpaper: Arc<Prepared>,
+    pub wallpaper: Prepared,
     placement: Placement,
+    metrics: CellMetrics,
+    recolored: Grid,
     tracker: Tracker,
     pub covered: bool,
     /// Something changed that needs a redraw now.
@@ -154,11 +208,13 @@ impl View {
     pub fn new(
         screen: Screen,
         settings: ScreenConfig,
-        wallpaper: Arc<Prepared>,
+        wallpaper: Prepared,
         renderer: &Renderer,
     ) -> View {
         let mut v = View {
             placement: Placement::covering(1.0, 1, 1, renderer.cell_metrics()),
+            metrics: renderer.cell_metrics(),
+            recolored: Grid::new(0, 0, Cell::blank(Rgb::BLACK, Rgb::BLACK)),
             screen,
             settings,
             wallpaper,
@@ -170,45 +226,115 @@ impl View {
             scratch: Grid::new(0, 0, Cell::blank(Rgb::new(0, 0, 0), Rgb::new(0, 0, 0))),
             drawn: 0,
         };
-        v.relayout(renderer);
+        v.relayout();
         v
     }
 
-    /// Recomputes where the grid goes after a size or wallpaper change.
-    pub fn relayout(&mut self, renderer: &Renderer) {
-        let frame = &self.wallpaper.frames[0];
-        self.placement = Placement::for_art(
-            frame.cols(),
-            frame.rows(),
-            self.screen.width.max(1),
-            self.screen.height.max(1),
-            renderer.cell_metrics(),
-            self.settings.fit,
-        );
+    fn relayout(&mut self) {
+        let (w, h) = (self.screen.width.max(1), self.screen.height.max(1));
+        self.placement = match &mut self.wallpaper.art {
+            Art::Frames(frames) => {
+                let frame = &frames[0];
+                let fit = if self.wallpaper.error {
+                    asciimural_core::Fit::Fit
+                } else {
+                    self.settings.fit
+                };
+                Placement::for_art(frame.cols(), frame.rows(), w, h, self.metrics, fit)
+            }
+            Art::Script {
+                instance,
+                next_frame,
+                ..
+            } => {
+                *next_frame = None;
+                let p = Placement::covering(
+                    f32::from(self.settings.character_size),
+                    w,
+                    h,
+                    self.metrics,
+                );
+                if let Err(e) = instance.resize(p.cols, p.rows, p.cell_aspect()) {
+                    self.fail_script(e);
+                    return;
+                }
+                p
+            }
+        };
         self.dirty = true;
     }
 
-    pub fn set_screen(&mut self, screen: Screen, renderer: &Renderer) {
-        self.screen = screen;
-        self.relayout(renderer);
+    fn fail_script(&mut self, error: ScriptError) {
+        let message = format!("{}: {error}", self.settings.wallpaper);
+        log::error!("{}: {message}", self.screen.name);
+        self.wallpaper = Prepared::error(&message);
+        self.relayout();
     }
 
-    pub fn set_wallpaper(
-        &mut self,
-        settings: ScreenConfig,
-        wallpaper: Arc<Prepared>,
-        renderer: &Renderer,
-    ) {
+    pub fn set_screen(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.relayout();
+    }
+
+    pub fn set_wallpaper(&mut self, settings: ScreenConfig, wallpaper: Prepared) {
         self.settings = settings;
         self.wallpaper = wallpaper;
-        self.relayout(renderer);
+        self.relayout();
+    }
+
+    pub fn declares_keyboard(&self) -> bool {
+        matches!(self.wallpaper.art, Art::Script { keyboard: true, .. })
+    }
+
+    pub fn keyboard(&mut self, event: KeyboardEvent) {
+        self.script_event(match event {
+            KeyboardEvent::Down(key) => Event::KeyDown(key),
+            KeyboardEvent::Up(key) => Event::KeyUp(key),
+            KeyboardEvent::Text(ch) => Event::Text(ch),
+            KeyboardEvent::Left => Event::KeyboardLeave,
+        });
+    }
+
+    fn script_event(&mut self, event: Event) {
+        if let Art::Script { instance, .. } = &mut self.wallpaper.art
+            && let Err(e) = instance.event(event)
+        {
+            self.fail_script(e);
+        }
     }
 
     pub fn pointer(&mut self, event: PointerEvent, t: f64) {
-        match event {
-            PointerEvent::Moved { x, y } => self.tracker.moved(x, y, t),
-            PointerEvent::Left => self.tracker.left(t),
-            PointerEvent::Pressed => self.tracker.clicked(t),
+        let e = match event {
+            PointerEvent::Moved { x, y } => {
+                self.tracker.moved(x, y, t);
+                let (col, row) = self.placement.cell_at(x, y);
+                Event::MouseMove { col, row }
+            }
+            PointerEvent::Left => {
+                self.tracker.left(t);
+                Event::MouseLeave
+            }
+            PointerEvent::Button {
+                button,
+                pressed,
+                x,
+                y,
+            } => {
+                if pressed && button == Button::Left {
+                    self.tracker.moved(x, y, t);
+                    self.tracker.clicked(t);
+                }
+                let (col, row) = self.placement.cell_at(x, y);
+                if pressed {
+                    Event::MouseDown { button, col, row }
+                } else {
+                    Event::MouseUp { button, col, row }
+                }
+            }
+            PointerEvent::Scroll { dx, dy } => Event::Scroll { dx, dy },
+        };
+        if matches!(self.wallpaper.art, Art::Script { mouse: true, .. }) {
+            self.script_event(e);
         }
     }
 
@@ -240,14 +366,17 @@ impl View {
             return Some(now);
         }
         let w = &self.wallpaper;
-        if w.animated() {
+        if let Art::Script { next_frame, .. } = &w.art {
+            want(next_frame.unwrap_or(now));
+        } else if w.frames().len() > 1 {
             if w.frame_index(t) != self.last_frame {
                 want(now);
             } else {
                 want(at(w.next_frame_time(t)));
             }
         }
-        if self.settings.effects != asciimural_core::Effects::NONE
+        if !w.error
+            && self.settings.effects != asciimural_core::Effects::NONE
             && let Some(change) = self.tracker.next_change(t)
         {
             want(at(change));
@@ -265,11 +394,58 @@ impl View {
             return;
         };
         self.tracker.update(t);
+        if let Art::Script {
+            instance,
+            started,
+            next_frame,
+            ..
+        } = &mut self.wallpaper.art
+            && next_frame.is_none_or(|due| now >= due)
+        {
+            // Effects may redraw between script ticks. Reuse the last
+            // script grid rather than advancing its animation early.
+            let since = now.saturating_duration_since(*started.get_or_insert(now));
+            match instance.frame(since.as_secs_f64()) {
+                Ok(_) => {
+                    *next_frame = Some(now + Duration::from_secs_f64(1.0 / self.wallpaper.fps))
+                }
+                Err(e) => self.fail_script(e),
+            }
+        }
+
         let index = self.wallpaper.frame_index(t);
-        let grid = &self.wallpaper.frames[index];
+        let grid = match &self.wallpaper.art {
+            Art::Frames(frames) => &frames[index],
+            Art::Script { instance, .. } => {
+                let grid = instance.grid();
+                if self.settings.color == ColorChoice::Wallpaper
+                    && self.wallpaper.background == self.wallpaper.wall_bg
+                {
+                    grid
+                } else {
+                    self.recolored.resize(
+                        grid.cols(),
+                        grid.rows(),
+                        Cell::blank(Rgb::BLACK, Rgb::BLACK),
+                    );
+                    self.recolored.cells_mut().copy_from_slice(grid.cells());
+                    recolor(
+                        &mut self.recolored,
+                        self.settings.color,
+                        self.wallpaper.wall_bg,
+                        self.wallpaper.background,
+                    );
+                    &self.recolored
+                }
+            }
+        };
         let p = self.placement;
         let input = self.tracker.state(t, |x, y| p.cell_at(x, y));
-        let fx = self.settings.effects;
+        let fx = if self.wallpaper.error {
+            asciimural_core::Effects::NONE
+        } else {
+            self.settings.effects
+        };
         if fx.visible(&input) {
             effects::apply(
                 fx,
@@ -310,7 +486,7 @@ mod tests {
     fn view(name: &str, settings: ScreenConfig) -> (View, Renderer) {
         let r = Renderer::new(Font::bundled());
         let w = builtin::get(name).unwrap();
-        let p = Arc::new(Prepared::new(&w, &settings));
+        let p = Prepared::new(&w, &settings, None).unwrap();
         (View::new(screen(), settings, p, &r), r)
     }
 
@@ -366,10 +542,10 @@ mod tests {
             ..ScreenConfig::default()
         };
         let w = builtin::get("moon").unwrap();
-        let p = Prepared::new(&w, &settings);
+        let p = Prepared::new(&w, &settings, None).unwrap();
         assert_eq!(p.background, Rgb::new(4, 5, 6));
         assert!(
-            p.frames[0]
+            p.frames()[0]
                 .cells()
                 .iter()
                 .all(|c| c.fg == Rgb::new(1, 2, 3))
@@ -379,7 +555,7 @@ mod tests {
     #[test]
     fn error_wallpaper_wraps_long_messages() {
         let p = Prepared::error(&"word ".repeat(60));
-        assert_eq!(p.frames.len(), 1);
-        assert!(p.frames[0].rows() > 7);
+        assert_eq!(p.frames().len(), 1);
+        assert!(p.frames()[0].rows() > 7);
     }
 }

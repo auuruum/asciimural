@@ -1,0 +1,164 @@
+//! Drive the real daemon Host without connecting to a compositor.
+
+use super::*;
+use asciimural_core::asc::{Input, Meta, SCRIPT_ABI, Script};
+use asciimural_platform::{Button, Key};
+
+fn fixture(dir: &Path, name: &str, frame: &str, input: Vec<Input>) -> String {
+    let path = dir.join(format!("{name}.asc"));
+    let wasm = wat::parse_str(format!(
+        r#"(module
+            (memory (export "memory") 1)
+            (global $red (mut i32) (i32.const 0))
+            (func (export "am_init") (param i64))
+            (func (export "am_resize") (param i32 i32 f32) (result i32) (i32.const 1024))
+            (func (export "am_event") (param $kind i32) (param f32 f32 i32)
+                (global.set $red (local.get $kind)))
+            (func (export "am_frame") (param f64)
+                {frame}))"#
+    ))
+    .unwrap();
+    let wallpaper = Wallpaper {
+        meta: Meta {
+            input,
+            ..Meta::named(name)
+        },
+        content: Content::Script(Script {
+            abi: SCRIPT_ABI,
+            wasm,
+            sources: vec![],
+        }),
+    };
+    fs::write(&path, wallpaper.to_asc().unwrap()).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+fn screen(id: ScreenId) -> Screen {
+    Screen {
+        id,
+        name: format!("DP-{id}"),
+        description: String::new(),
+        width: 320,
+        height: 200,
+    }
+}
+
+fn draw(daemon: &mut Daemon, id: ScreenId, at: Instant) -> Vec<u8> {
+    let mut px = vec![0; 320 * 200 * 4];
+    daemon.draw(id, at, &mut px);
+    px
+}
+
+const COUNT_FRAMES: &str = "
+    (global.set $red (i32.add (global.get $red) (i32.const 1)))
+    (i32.store8 (i32.const 1032) (global.get $red))";
+
+#[test]
+fn crash_and_timeout_only_replace_the_failed_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let healthy = fixture(dir.path(), "healthy", COUNT_FRAMES, vec![]);
+    let crash = fixture(dir.path(), "crash", "unreachable", vec![]);
+    let timeout = fixture(dir.path(), "timeout", "(loop $again (br $again))", vec![]);
+    let config = Config::parse(&format!(
+        "[screens.default]\nwallpaper = {}\nfps = 20\neffects = []\n[screens.DP-1]\nwallpaper = {}\n[screens.DP-2]\nwallpaper = {}\n",
+        toml_path(&healthy), toml_path(&crash), toml_path(&timeout),
+    )).unwrap().config;
+    let mut daemon = Daemon::new(dir.path().join("config.toml"), config);
+    let at = Instant::now();
+    for id in 1..=4 {
+        daemon.screen(&screen(id));
+    }
+    for id in 1..=2 {
+        let pixels = draw(&mut daemon, id, at);
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[2] > 100 && p[1] < p[2])
+        );
+        assert_eq!(daemon.views[&id].wallpaper.name, "error");
+        assert_eq!(
+            daemon.next_frame(id, at),
+            None,
+            "failed scripts must not restart"
+        );
+    }
+    let first = draw(&mut daemon, 3, at);
+    assert_eq!(
+        first,
+        draw(&mut daemon, 4, at),
+        "screens start with independent state"
+    );
+    let due = daemon.next_frame(3, at).unwrap();
+    assert_eq!(draw(&mut daemon, 3, at + Duration::from_millis(17)), first);
+    assert_eq!(
+        daemon.next_frame(3, at + Duration::from_millis(17)),
+        Some(due)
+    );
+    let second = draw(&mut daemon, 3, at + Duration::from_secs(1));
+    assert_ne!(first, second, "the healthy screen kept drawing");
+}
+
+fn toml_path(path: &str) -> String {
+    // Use double-quoted paths, escaping Windows separators.
+    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[test]
+fn script_input_needs_the_header_and_keyboard_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = fixture(
+        dir.path(),
+        "interactive",
+        COUNT_FRAMES,
+        vec![Input::Mouse, Input::Keyboard],
+    );
+    let no_input = fixture(dir.path(), "quiet", COUNT_FRAMES, vec![]);
+    let mut c = Config::default();
+    c.default_screen.wallpaper = spec.clone();
+    c.default_screen.effects = asciimural_core::Effects::NONE;
+    c.screens.push((
+        "DP-2".into(),
+        asciimural_core::config::ScreenOverride {
+            wallpaper: Some(no_input.clone()),
+            ..Default::default()
+        },
+    ));
+    c.keyboard.allow = vec![spec, no_input];
+    let mut daemon = Daemon::new(dir.path().join("config.toml"), c);
+    daemon.screen(&screen(1));
+    daemon.screen(&screen(2));
+    let now = Instant::now();
+
+    daemon.keyboard(1, KeyboardEvent::Down(Key::Char('x')));
+    assert_eq!(draw(&mut daemon, 1, now)[2], 1, "disabled globally");
+    let now = now + Duration::from_secs(1);
+    daemon.config.keyboard.enabled = true;
+    assert!(daemon.wants_keyboard(1));
+    assert!(!daemon.wants_keyboard(2));
+    daemon.keyboard(1, KeyboardEvent::Down(Key::Char('x')));
+    assert_eq!(draw(&mut daemon, 1, now)[2], 7, "6 = ABI key down");
+    daemon.keyboard(2, KeyboardEvent::Down(Key::Char('x')));
+    assert_eq!(draw(&mut daemon, 2, now)[2], 1, "no keyboard declaration");
+    let now = now + Duration::from_secs(1);
+    daemon.config.keyboard.allow.clear();
+    assert!(!daemon.wants_keyboard(1));
+
+    daemon.pointer(
+        1,
+        PointerEvent::Button {
+            button: Button::Right,
+            pressed: false,
+            x: 10.0,
+            y: 8.0,
+        },
+        now,
+    );
+    assert_eq!(draw(&mut daemon, 1, now)[2], 5, "4 = ABI mouse up");
+    let now = now + Duration::from_secs(1);
+    daemon.pointer(1, PointerEvent::Scroll { dx: 0.0, dy: 1.0 }, now);
+    daemon.pointer(2, PointerEvent::Scroll { dx: 0.0, dy: 1.0 }, now);
+    assert_eq!(draw(&mut daemon, 1, now)[2], 6, "5 = ABI scroll");
+    assert_eq!(draw(&mut daemon, 2, now)[2], 2, "no mouse declaration");
+}

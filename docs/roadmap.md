@@ -33,12 +33,12 @@ owner tests it and merges it; only then does the next one start.
 
 ## Milestone 3: `feat/scripts`
 
-- [ ] `sdk`, the wasmtime host and the sandbox
-- [ ] Input events and the keyboard permission flow
-- [ ] `asciimural build`
-- [ ] `planet` and `fire` as script examples
-- [ ] Golden tests at fixed times
-- [ ] Crash/timeout test: the daemon survives a bad script
+- [x] `sdk`, the wasmtime host and the sandbox
+- [x] Input events and the keyboard permission flow
+- [x] `asciimural build` and script rendering via `asciimural render`
+- [x] `planet` and `fire` as script examples
+- [x] Golden tests at fixed times
+- [x] Crash/timeout test: the daemon survives a bad script
 
 ## Milestone 4: `feat/gpu`
 
