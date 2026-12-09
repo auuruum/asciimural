@@ -65,6 +65,13 @@ quick start and this roadmap.
 
 Same workflow, one prompt each:
 
+- [ ] **Theme sync with Noctalia** (owner request, 2026-12-09). Noctalia
+  builds its color scheme (bar, terminals, GTK, Qt, Hyprland...) from the
+  wallpaper image. With asciimural drawing the wallpaper, Noctalia should take
+  its colors from asciimural's wallpaper instead. Possible routes (to check
+  against Noctalia's docs and IPC first): give Noctalia a rendered PNG of the
+  current wallpaper whenever it changes, or hand it the wallpaper's palette
+  directly. Then do the same for other shells and tools (matugen, pywal).
 - [ ] GNOME fallback
 - [ ] Windows 10/11
 - [ ] macOS
