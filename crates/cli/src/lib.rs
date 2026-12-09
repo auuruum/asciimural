@@ -1,9 +1,11 @@
 //! The command line. With no subcommand, `asciimural` opens the app.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 
+use asciimural_core::{Effects, Fit, Wallpaper};
+use asciimural_render_cpu::{Font, Renderer, Still};
 use clap::{Parser, Subcommand};
 
 /// Live ASCII wallpapers for every desktop.
@@ -56,7 +58,40 @@ pub enum Command {
         /// Time in seconds since the wallpaper started.
         #[arg(long, value_name = "SECONDS", default_value_t = 0.0)]
         time: f64,
+        /// How the art is scaled: fill (cover the screen) or fit (show all).
+        #[arg(long, value_name = "MODE", default_value = "fill")]
+        fit: Fit,
+        /// Mouse effects to draw: glow, ripple, lens (comma-separated), or none.
+        #[arg(long, value_name = "LIST", default_value = "none")]
+        effects: Effects,
+        /// Pretend the cursor is at this pixel, for example 960,540.
+        #[arg(long, value_name = "X,Y")]
+        cursor: Option<Point>,
+        /// Pretend the user clicked at the cursor this many seconds ago.
+        #[arg(long, value_name = "SECONDS")]
+        ripple_age: Option<f32>,
     },
+}
+
+/// A pixel position written as `X,Y`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl FromStr for Point {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bad = || format!("expected X,Y in pixels, got `{s}`");
+        let (x, y) = s.split_once(',').ok_or_else(bad)?;
+        let parse = |v: &str| v.trim().parse::<f32>().ok().filter(|v| v.is_finite());
+        Ok(Point {
+            x: parse(x).ok_or_else(bad)?,
+            y: parse(y).ok_or_else(bad)?,
+        })
+    }
 }
 
 /// A pixel size written as `WIDTHxHEIGHT`.
@@ -90,6 +125,28 @@ pub fn main() -> ExitCode {
     let result = match cli.command {
         None => asciimural_ui::run(),
         Some(Command::Daemon) => asciimural_daemon::run(),
+        Some(Command::Render {
+            file,
+            out,
+            size,
+            time,
+            fit,
+            effects,
+            cursor,
+            ripple_age,
+        }) => render(
+            &file,
+            &out,
+            &Still {
+                width: size.width,
+                height: size.height,
+                time,
+                fit,
+                effects,
+                cursor: cursor.map(|p| (p.x, p.y)),
+                ripple_age,
+            },
+        ),
         Some(cmd) => Err(not_yet(&cmd).into()),
     };
     match result {
@@ -99,6 +156,31 @@ pub fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+type BoxError = Box<dyn std::error::Error>;
+
+/// Loads an `.asc` file, printing its warnings.
+fn load(path: &Path) -> Result<Wallpaper, BoxError> {
+    let name = path.display();
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
+    let parsed = Wallpaper::parse(&text).map_err(|e| format!("{name}: {e}"))?;
+    for w in &parsed.warnings {
+        eprintln!("asciimural: warning: {name}: {w}");
+    }
+    Ok(parsed.wallpaper)
+}
+
+fn render(file: &Path, out: &Path, still: &Still) -> Result<(), BoxError> {
+    let wallpaper = load(file)?;
+    let mut renderer = Renderer::new(Font::bundled());
+    let canvas = asciimural_render_cpu::render_still(&mut renderer, &wallpaper, still)
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    let f = std::fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    canvas
+        .write_png(std::io::BufWriter::new(f))
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(())
 }
 
 fn not_yet(cmd: &Command) -> String {
@@ -161,6 +243,35 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_point() {
+        assert_eq!("10,20.5".parse::<Point>(), Ok(Point { x: 10.0, y: 20.5 }));
+        assert!("10".parse::<Point>().is_err());
+        assert!("a,1".parse::<Point>().is_err());
+        assert!("inf,1".parse::<Point>().is_err());
+    }
+
+    #[test]
+    fn render_writes_a_png() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let out = std::env::temp_dir().join(format!("asciimural-cli-{}.png", std::process::id()));
+        let still = Still {
+            effects: Effects::default(),
+            cursor: Some((40.0, 30.0)),
+            ..Still::new(80, 60)
+        };
+        render(&root.join("examples/moon.asc"), &out, &still).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        std::fs::remove_file(&out).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG"));
+
+        let err = render(&root.join("README.md"), &out, &still).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("README.md: line 1: not an asciimural wallpaper")
+        );
     }
 
     #[test]

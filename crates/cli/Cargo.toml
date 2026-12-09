@@ -15,3 +15,5 @@ workspace = true
 clap.workspace = true
 asciimural-daemon.workspace = true
 asciimural-ui.workspace = true
+asciimural-core.workspace = true
+asciimural-render-cpu.workspace = true

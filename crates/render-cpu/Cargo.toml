@@ -10,3 +10,11 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+asciimural-core.workspace = true
+fontdue.workspace = true
+png.workspace = true
+
+[dev-dependencies]
+png.workspace = true

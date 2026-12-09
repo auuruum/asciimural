@@ -45,3 +45,6 @@ jobs:
 
       - name: Build the sdk for wasm32
         run: cargo build -p asciimural-sdk --target wasm32-unknown-unknown
+
+      - name: Example wallpapers are up to date
+        run: cargo run -p asciimural-core --example gen-examples -- --check
