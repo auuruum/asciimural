@@ -768,7 +768,13 @@ impl LayerShellHandler for State {
                 height,
             };
             log::info!("{}: {width} × {height}", screen.name);
+            let (id, covered) = (v.id, v.covered);
             self.host.screen(&screen);
+            // Covered state may have been found before the host knew this
+            // screen; repeat it so a fullscreen app at start-up pauses it.
+            if covered {
+                self.host.covered(id, true);
+            }
             if self.hyprland.is_some() {
                 self.refresh_hyprland_covered();
             }
