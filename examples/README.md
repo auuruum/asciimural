@@ -19,5 +19,22 @@ Render one to a picture:
 asciimural render examples/fire.asc --out fire.png --size 1920x1080 --time 1.5 --fit fit
 ```
 
-Coming in milestone 3: script wallpapers (`planet`, `fire`) as small Rust
-crates, each with its packed `.asc` file built by `asciimural build`.
+## Script wallpapers
+
+| Wallpaper | Source | Interaction |
+|---|---|---|
+| [Planet](scripts/planet.asc) | [Rust crate](scripts/planet/) | Move the mouse to move the light. Space changes the palette when keyboard input is permitted and the wallpaper has focus. |
+| [Fire](scripts/fire.asc) | [Rust crate](scripts/fire/) | Move the mouse to fan the fire. The original `fire.asc` above is the frames example. |
+
+```sh
+asciimural build examples/scripts/planet
+asciimural build examples/scripts/fire
+asciimural render examples/scripts/planet.asc --out planet.png --size 640x360 --time 4 --cursor 560,100
+```
+
+These commands rebuild the packaged scripts in place. If you intentionally
+change their appearance, regenerate and inspect the golden PNGs:
+
+```sh
+ASCIIMURAL_UPDATE_SCRIPT_GOLDENS=1 cargo test -p asciimural --test script_goldens
+```

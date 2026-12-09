@@ -10,3 +10,12 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+asciimural-core.workspace = true
+asciimural-sdk.workspace = true
+log.workspace = true
+wasmtime.workspace = true
+
+[dev-dependencies]
+wat.workspace = true

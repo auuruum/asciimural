@@ -20,6 +20,9 @@ pub const DEFAULT_WALLPAPER: &str = "fire";
 pub const DEFAULT_FPS_CAP: u32 = 60;
 /// The frame rate used on battery when `save_battery` is on.
 pub const BATTERY_FPS: u32 = 10;
+/// Default font size in pixels for a script's grid.
+pub const DEFAULT_CHARACTER_SIZE: u8 = 12;
+pub const CHARACTER_SIZES: std::ops::RangeInclusive<u8> = 6..=24;
 
 /// How the wallpaper reacts to the mouse.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,6 +108,8 @@ pub struct ScreenConfig {
     /// A built-in wallpaper's name (`fire`) or a path to an `.asc` file.
     pub wallpaper: String,
     pub fit: Fit,
+    /// Font size in pixels (script wallpapers only).
+    pub character_size: u8,
     /// Playback speed; `None` uses the wallpaper's own.
     pub fps: Option<f32>,
     /// Character color: the wallpaper's, or one color for every character.
@@ -118,6 +123,7 @@ impl Default for ScreenConfig {
         ScreenConfig {
             wallpaper: DEFAULT_WALLPAPER.into(),
             fit: Fit::Fill,
+            character_size: DEFAULT_CHARACTER_SIZE,
             fps: None,
             color: ColorChoice::Wallpaper,
             background: ColorChoice::Wallpaper,
@@ -131,10 +137,25 @@ impl Default for ScreenConfig {
 pub struct ScreenOverride {
     pub wallpaper: Option<String>,
     pub fit: Option<Fit>,
+    pub character_size: Option<u8>,
     pub fps: Option<f32>,
     pub color: Option<ColorChoice>,
     pub background: Option<ColorChoice>,
     pub effects: Option<Effects>,
+}
+
+/// Both switches must agree before a script can receive keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyboardConfig {
+    pub enabled: bool,
+    /// Exact `wallpaper` settings; never names taken from an untrusted header.
+    pub allow: Vec<String>,
+}
+
+impl KeyboardConfig {
+    pub fn allows(&self, wallpaper: &str) -> bool {
+        self.enabled && self.allow.iter().any(|entry| entry == wallpaper)
+    }
 }
 
 /// Everything in `config.toml`.
@@ -142,6 +163,7 @@ pub struct ScreenOverride {
 pub struct Config {
     pub playback: Playback,
     pub mouse: MouseMode,
+    pub keyboard: KeyboardConfig,
     /// `[screens.default]`: what every screen shows unless overridden.
     pub default_screen: ScreenConfig,
     /// `[screens."NAME"]`, keyed by the output's connector name (`DP-1`).
@@ -207,6 +229,32 @@ impl Config {
             p.unknown("mouse", t);
         }
 
+        if let Some(v) = table.remove("keyboard") {
+            let mut t = p.table("keyboard", v)?;
+            if let Some(v) = t.remove("enabled") {
+                config.keyboard.enabled = p.bool("keyboard.enabled", v)?;
+            }
+            if let Some(v) = t.remove("allow") {
+                let bad = || {
+                    p.err(
+                        "keyboard.allow",
+                        "`keyboard.allow` must be a list of wallpaper names or paths",
+                    )
+                };
+                let Value::Array(entries) = v else {
+                    return Err(bad());
+                };
+                for entry in &entries {
+                    let spec = entry
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(bad)?;
+                    config.keyboard.allow.push(spec.to_owned());
+                }
+            }
+            p.unknown("keyboard", t);
+        }
+
         if let Some(v) = table.remove("screens") {
             let mut t = p.table("screens", v)?;
             if let Some(v) = t.remove("default") {
@@ -255,6 +303,7 @@ impl ScreenConfig {
                 .clone()
                 .unwrap_or_else(|| self.wallpaper.clone()),
             fit: o.fit.unwrap_or(self.fit),
+            character_size: o.character_size.unwrap_or(self.character_size),
             fps: o.fps.or(self.fps),
             color: o.color.unwrap_or(self.color),
             background: o.background.unwrap_or(self.background),
@@ -350,6 +399,19 @@ impl Parser<'_> {
             let s = self.string(&key("fit"), v)?;
             o.fit = Some(s.parse().map_err(|e: String| self.err(&key("fit"), e))?);
         }
+        if let Some(v) = t.remove("character_size") {
+            o.character_size = Some(
+                v.as_integer()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .filter(|n| CHARACTER_SIZES.contains(n))
+                    .ok_or_else(|| {
+                        self.err(
+                            &key("character_size"),
+                            "`character_size` must be a whole number from 6 to 24",
+                        )
+                    })?,
+            );
+        }
         if let Some(v) = t.remove("fps") {
             let f = match v {
                 Value::Integer(i) => i as f64,
@@ -418,6 +480,27 @@ mod tests {
         let p = Config::parse(text).unwrap();
         assert!(p.warnings.is_empty(), "{:?}", p.warnings);
         p.config
+    }
+
+    #[test]
+    fn script_size_and_keyboard_settings() {
+        let c = Config::parse(
+            "[screens.default]\ncharacter_size = 8\n[screens.\"DP-1\"]\ncharacter_size = 24\n[keyboard]\nenabled = true\nallow = ['~/demo.asc']\n"
+        ).unwrap().config;
+        assert_eq!(c.screen("DP-1").character_size, 24);
+        assert_eq!(c.screen("DP-2").character_size, 8);
+        assert!(c.keyboard.allows("~/demo.asc"));
+        assert!(!c.keyboard.allows("demo.asc"));
+
+        let c = Config::parse("[keyboard]\nallow = ['demo.asc']\n")
+            .unwrap()
+            .config;
+        assert!(!c.keyboard.allows("demo.asc"));
+        for invalid in ["5", "25", "12.5"] {
+            let text = format!("[screens.default]\ncharacter_size = {invalid}");
+            let err = Config::parse(&text).unwrap_err();
+            assert_eq!(err.line, Some(2));
+        }
     }
 
     #[test]

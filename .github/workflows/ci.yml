@@ -32,6 +32,10 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
 
+      - name: Install Wayland keyboard dependency
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Format
@@ -46,5 +50,14 @@ jobs:
       - name: Build the sdk for wasm32
         run: cargo build -p asciimural-sdk --target wasm32-unknown-unknown
 
-      - name: Example wallpapers are up to date
+      - name: Static and frames examples are up to date
         run: cargo run -p asciimural-core --example gen-examples -- --check
+
+      - name: Format and rebuild script examples
+        run: |
+          cargo fmt --manifest-path examples/scripts/fire/Cargo.toml --check
+          cargo fmt --manifest-path examples/scripts/planet/Cargo.toml --check
+          cargo run --locked -p asciimural -- build examples/scripts/fire --out target/ci-fire.asc
+          cargo run --locked -p asciimural -- build examples/scripts/planet --out target/ci-planet.asc
+          cargo run --locked -p asciimural -- render target/ci-fire.asc --out target/ci-fire.png --size 640x360
+          cargo run --locked -p asciimural -- render target/ci-planet.asc --out target/ci-planet.png --size 640x360

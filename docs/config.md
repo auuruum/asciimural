@@ -26,9 +26,14 @@ fps_cap = 60
 [mouse]
 mode = "desktop"
 
+[keyboard]
+enabled = false
+allow = []
+
 [screens.default]
 wallpaper = "fire"
 fit = "fill"
+character_size = 12
 color = "wallpaper"
 background = "wallpaper"
 effects = ["glow", "ripple"]
@@ -52,6 +57,26 @@ fit = "fit"
 |---|---|---|
 | `mode` | `"desktop"` | `desktop`: effects react while the cursor is over the bare desktop. `everywhere`: also over windows, where the platform allows it (Hyprland; elsewhere it acts like `desktop`). `off`: ignore the mouse; clicks pass through to desktop widgets below. |
 
+## `[keyboard]`
+
+Keyboard input is off by default. To allow it, set `enabled = true` and add
+the exact `wallpaper` setting (a path or built-in name, not the name in the
+wallpaper's header) to `allow`. The script must declare `"keyboard"` in
+its header too:
+
+```toml
+[keyboard]
+enabled = true
+allow = ["~/art/planet.asc"]
+```
+
+On Wayland, click the wallpaper itself to give it keyboard focus. Keys stop
+going to it as soon as the compositor focuses another app. This requires
+layer-shell v4 and a compositor that supports on-demand focus for background
+surfaces. It is unavailable when mouse mode is `off`, or on platforms without
+a backend that can track wallpaper keyboard focus. Only allow wallpapers you
+trust, and remove the entry when you no longer want it to receive keys.
+
 ## `[screens.default]` and `[screens."NAME"]`
 
 `[screens.default]` says what every screen shows. A table named after a
@@ -62,8 +87,9 @@ daemon logs each screen's name when it starts ("DP-1: 1920 × 1080").
 | Setting | Default | Meaning |
 |---|---|---|
 | `wallpaper` | `"fire"` | A built-in wallpaper (`fire`, `moon`, `donut`) or the path to an `.asc` file. `~/` means your home folder. |
-| `fit` | `"fill"` | `fill`: cover the whole screen, cropping the edges. `fit`: show the whole picture, with borders. |
-| `fps` | the wallpaper's | Playback speed of a `frames` wallpaper, in frames per second (above 0, up to 240). |
+| `fit` | `"fill"` | Static and frames only: `fill` covers the screen, cropping the edges; `fit` shows the whole picture. |
+| `character_size` | `12` | Font size (6–24 px) for a script's grid. The grid covers the whole screen; `fit` does not apply. |
+| `fps` | the wallpaper's | Playback speed of a frames or script wallpaper (above 0, up to 240). |
 | `color` | `"wallpaper"` | `"wallpaper"` keeps the wallpaper's colors; a color such as `"#ededed"` draws every character in it. |
 | `background` | `"wallpaper"` | `"wallpaper"` or a color such as `"#0b0d14"`. |
 | `effects` | `["glow", "ripple"]` | Any of `"glow"`, `"ripple"` and `"lens"`; `[]` for none. |
@@ -73,8 +99,9 @@ replaced by an error wallpaper that says what went wrong. Saving the config
 file also re-reads every wallpaper file, so after editing an `.asc` file,
 save `config.toml` to see the change.
 
-Script wallpapers run from milestone 3; until then they show the error
-wallpaper.
+A script that crashes, runs too long, or exceeds its memory budget is stopped
+on that screen and replaced by an error wallpaper. The other screens keep
+drawing. Saving the config starts a new instance.
 
 ## Logs
 

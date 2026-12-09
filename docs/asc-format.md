@@ -170,7 +170,7 @@ use asciimural_sdk::*;
   source; it is for people. `asciimural build` writes it unless told not to.
 - `abi` is required in the header for scripts.
 - The module must be valid WebAssembly and may import only the host API for
-  its `abi` version (documented with the sdk in milestone 3). The loader
+  its [ABI version](script-abi.md) (ABI 1 has no imports). The loader
   checks this before running anything; see `docs/adr/0009-script-sandbox.md`.
 
 ## 7. Markers and escaping

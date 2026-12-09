@@ -23,6 +23,8 @@ see what the user types into other apps.
 
 ## Consequences
 
-- On layer-shell, keyboard interactivity is `none` unless enabled, then
-  `on_demand`.
+- On layer-shell v4, keyboard interactivity is `none` unless enabled, then
+  `on_demand`. A script needs both a click on its surface and compositor
+  keyboard focus for that surface. The host does not forward keys already
+  held when the wallpaper receives focus.
 - The app shows the focus-only hint next to the keyboard switch.

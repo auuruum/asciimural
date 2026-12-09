@@ -8,14 +8,17 @@ mod watch;
 use std::collections::HashMap;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use asciimural_core::asc::Content;
 use asciimural_core::config::ScreenConfig;
-use asciimural_core::{Config, Kind, Wallpaper, builtin};
-use asciimural_platform::{Host, MouseMode, PointerEvent, Screen, ScreenId, Waker, power};
+use asciimural_core::{Config, Wallpaper, builtin};
+use asciimural_platform::{
+    Host, KeyboardEvent, MouseMode, PointerEvent, Screen, ScreenId, Waker, power,
+};
 use asciimural_render_cpu::{Font, Renderer};
+use asciimural_script::{Engine, Program, ScriptError};
 
 use scene::{Prepared, View};
 
@@ -130,12 +133,28 @@ fn load_wallpaper(spec: &str) -> Result<Wallpaper, String> {
     for w in &parsed.warnings {
         log::warn!("{name}: {w}");
     }
-    if parsed.wallpaper.kind() == Kind::Script {
-        return Err(format!(
-            "{name}: script wallpapers can't run yet (planned: milestone 3, feat/scripts)"
-        ));
-    }
     Ok(parsed.wallpaper)
+}
+
+struct Loaded {
+    wallpaper: Wallpaper,
+    program: Option<Program>,
+}
+
+fn load(spec: &str, engine: &mut Option<Result<Engine, ScriptError>>) -> Result<Loaded, String> {
+    let wallpaper = load_wallpaper(spec)?;
+    let program = match &wallpaper.content {
+        Content::Script(s) => Some(
+            engine
+                .get_or_insert_with(Engine::new)
+                .as_ref()
+                .map_err(|e| format!("{spec}: {e}"))?
+                .compile(&s.wasm)
+                .map_err(|e| format!("{spec}: {e}"))?,
+        ),
+        _ => None,
+    };
+    Ok(Loaded { wallpaper, program })
 }
 
 /// The daemon as the platform backend sees it.
@@ -149,7 +168,8 @@ struct Daemon {
     views: HashMap<ScreenId, View>,
     /// Loaded wallpapers by `wallpaper` setting; cleared on every reload so
     /// edited files are read again.
-    cache: HashMap<String, Result<Arc<Wallpaper>, String>>,
+    cache: HashMap<String, Result<Loaded, String>>,
+    engine: Option<Result<Engine, ScriptError>>,
     start: Instant,
     last_report: Instant,
     watcher: Option<notify::RecommendedWatcher>,
@@ -168,6 +188,7 @@ impl Daemon {
             renderer: Renderer::new(Font::bundled()),
             views: HashMap::new(),
             cache: HashMap::new(),
+            engine: None,
             start: now,
             last_report: now,
             watcher: None,
@@ -178,31 +199,42 @@ impl Daemon {
         now.saturating_duration_since(self.start).as_secs_f64()
     }
 
-    fn prepare(&mut self, settings: &ScreenConfig) -> Arc<Prepared> {
+    fn prepare(&mut self, settings: &ScreenConfig) -> Prepared {
         let spec = &settings.wallpaper;
         let loaded = self
             .cache
             .entry(spec.clone())
-            .or_insert_with(|| load_wallpaper(spec).map(Arc::new));
-        match loaded {
-            Ok(w) => Arc::new(Prepared::new(w, settings)),
-            Err(e) => {
-                log::error!("{e}");
-                Arc::new(Prepared::error(e))
-            }
-        }
+            .or_insert_with(|| load(spec, &mut self.engine));
+        let result = match loaded {
+            Ok(w) => Prepared::new(&w.wallpaper, settings, w.program.as_ref())
+                .map_err(|e| format!("{spec}: {e}")),
+            Err(e) => Err(e.clone()),
+        };
+        result.unwrap_or_else(|e| {
+            log::error!("{e}");
+            Prepared::error(&e)
+        })
     }
 
     fn describe(v: &View) {
         let w = &v.wallpaper;
-        log::info!(
-            "{}: showing {} ({}, {} frame{})",
-            v.screen.name,
-            w.name,
-            v.settings.fit,
-            w.frames.len(),
-            if w.frames.len() == 1 { "" } else { "s" }
-        );
+        if w.is_script() {
+            log::info!(
+                "{}: showing {} (script, {} fps)",
+                v.screen.name,
+                w.name,
+                w.fps
+            );
+        } else {
+            log::info!(
+                "{}: showing {} ({}, {} frame{})",
+                v.screen.name,
+                w.name,
+                v.settings.fit,
+                w.frames().len(),
+                if w.frames().len() == 1 { "" } else { "s" }
+            );
+        }
     }
 
     fn reload(&mut self) {
@@ -222,7 +254,7 @@ impl Daemon {
             let settings = self.config.screen(&name);
             let prepared = self.prepare(&settings);
             let v = self.views.get_mut(&id).expect("listed above");
-            v.set_wallpaper(settings, prepared, &self.renderer);
+            v.set_wallpaper(settings, prepared);
             Self::describe(v);
         }
     }
@@ -284,7 +316,7 @@ impl Host for Daemon {
 
     fn screen(&mut self, screen: &Screen) {
         if let Some(v) = self.views.get_mut(&screen.id) {
-            v.set_screen(screen.clone(), &self.renderer);
+            v.set_screen(screen.clone());
             return;
         }
         let settings = self.config.screen(&screen.name);
@@ -311,6 +343,21 @@ impl Host for Daemon {
         }
     }
 
+    fn wants_keyboard(&self, id: ScreenId) -> bool {
+        self.config.mouse != MouseMode::Off
+            && self.views.get(&id).is_some_and(|v| {
+                v.declares_keyboard() && self.config.keyboard.allows(&v.settings.wallpaper)
+            })
+    }
+
+    fn keyboard(&mut self, id: ScreenId, event: KeyboardEvent) {
+        if self.wants_keyboard(id)
+            && let Some(v) = self.views.get_mut(&id)
+        {
+            v.keyboard(event);
+        }
+    }
+
     fn next_frame(&mut self, id: ScreenId, now: Instant) -> Option<Instant> {
         let t = self.seconds(now);
         let limit = self.config.fps_limit(self.on_battery);
@@ -327,6 +374,9 @@ impl Host for Daemon {
         self.report(now);
     }
 }
+
+#[cfg(test)]
+mod script_tests;
 
 #[cfg(test)]
 mod tests {

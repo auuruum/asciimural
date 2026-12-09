@@ -1,11 +1,16 @@
 //! The command line. With no subcommand, `asciimural` opens the app.
 
+mod build;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use asciimural_core::{Effects, Fit, Wallpaper};
-use asciimural_render_cpu::{Font, Renderer, Still};
+use asciimural_core::asc::{Content, Input};
+use asciimural_core::config::{CHARACTER_SIZES, DEFAULT_CHARACTER_SIZE};
+use asciimural_core::{Effects, Fit, Placement, Wallpaper};
+use asciimural_render_cpu::{Canvas, Font, Renderer, Still, render_grid_still, render_still};
+use asciimural_script::{Engine, Event, Instance, Limits};
 use clap::{Parser, Subcommand};
 
 /// Live ASCII wallpapers for every desktop.
@@ -46,8 +51,14 @@ pub enum Command {
     Status,
     /// Compile a script wallpaper and pack it into an .asc file.
     Build {
-        /// The script's source file or crate folder.
+        /// A trusted .rs file, script crate folder, or Cargo.toml.
         script: PathBuf,
+        /// Where to write the .asc (default: next to the file or crate folder).
+        #[arg(long, value_name = "ASC")]
+        out: Option<PathBuf>,
+        /// Leave author source files out of the .asc.
+        #[arg(long)]
+        no_source: bool,
     },
     /// Render one frame of a wallpaper to a PNG file.
     Render {
@@ -62,7 +73,10 @@ pub enum Command {
         /// Time in seconds since the wallpaper started.
         #[arg(long, value_name = "SECONDS", default_value_t = 0.0)]
         time: f64,
-        /// How the art is scaled: fill (cover the screen) or fit (show all).
+        /// Font size in pixels for an .asc script (6–24).
+        #[arg(long, default_value_t = DEFAULT_CHARACTER_SIZE, value_parser = clap::value_parser!(u8).range(6..=24))]
+        character_size: u8,
+        /// How static or frames art is scaled: fill or fit.
         #[arg(long, value_name = "MODE", default_value = "fill")]
         fit: Fit,
         /// Mouse effects to draw: glow, ripple, lens (comma-separated), or none.
@@ -131,11 +145,17 @@ pub fn main() -> ExitCode {
         Some(Command::Daemon { config }) => {
             asciimural_daemon::run(asciimural_daemon::Options { config })
         }
+        Some(Command::Build {
+            script,
+            out,
+            no_source,
+        }) => build::pack(&script, out.as_deref(), !no_source),
         Some(Command::Render {
             file,
             out,
             size,
             time,
+            character_size,
             fit,
             effects,
             cursor,
@@ -152,6 +172,7 @@ pub fn main() -> ExitCode {
                 cursor: cursor.map(|p| (p.x, p.y)),
                 ripple_age,
             },
+            character_size,
         ),
         Some(cmd) => Err(not_yet(&cmd).into()),
     };
@@ -177,16 +198,61 @@ fn load(path: &Path) -> Result<Wallpaper, BoxError> {
     Ok(parsed.wallpaper)
 }
 
-fn render(file: &Path, out: &Path, still: &Still) -> Result<(), BoxError> {
+fn render(file: &Path, out: &Path, still: &Still, character_size: u8) -> Result<(), BoxError> {
     let wallpaper = load(file)?;
-    let mut renderer = Renderer::new(Font::bundled());
-    let canvas = asciimural_render_cpu::render_still(&mut renderer, &wallpaper, still)
+    let canvas = render_frame(&wallpaper, still, character_size)
         .map_err(|e| format!("{}: {e}", file.display()))?;
     let f = std::fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
     canvas
         .write_png(std::io::BufWriter::new(f))
         .map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(())
+}
+
+fn render_frame(
+    wallpaper: &Wallpaper,
+    still: &Still,
+    character_size: u8,
+) -> Result<Canvas, BoxError> {
+    if !still.time.is_finite() || still.time < 0.0 {
+        return Err("time must be finite and at least zero".into());
+    }
+    if still
+        .ripple_age
+        .is_some_and(|age| !age.is_finite() || age < 0.0)
+    {
+        return Err("ripple age must be finite and at least zero".into());
+    }
+    let mut renderer = Renderer::new(Font::bundled());
+    let Content::Script(script) = &wallpaper.content else {
+        return Ok(render_still(&mut renderer, wallpaper, still)?);
+    };
+    if still.width == 0 || still.height == 0 || !CHARACTER_SIZES.contains(&character_size) {
+        return Err("invalid size for a script render".into());
+    }
+    let p = Placement::covering(
+        f32::from(character_size),
+        still.width,
+        still.height,
+        renderer.cell_metrics(),
+    );
+    let program = Engine::new()?.compile(&script.wasm)?;
+    let mut instance = Instance::start(&program, 0, Limits::default())?;
+    instance.resize(p.cols, p.rows, p.cell_aspect())?;
+    if let Some((x, y)) = still.cursor
+        && wallpaper.meta.input.contains(&Input::Mouse)
+    {
+        let (col, row) = p.cell_at(x, y);
+        instance.event(Event::MouseMove { col, row })?;
+    }
+    let grid = instance.frame(still.time)?;
+    Ok(render_grid_still(
+        &mut renderer,
+        grid,
+        p,
+        &wallpaper.meta,
+        still,
+    ))
 }
 
 fn not_yet(cmd: &Command) -> String {
@@ -198,7 +264,7 @@ fn not_yet(cmd: &Command) -> String {
         Command::Resume => ("resume", "milestone 5, feat/ipc-cli"),
         Command::List => ("list", "milestone 5, feat/ipc-cli"),
         Command::Status => ("status", "milestone 5, feat/ipc-cli"),
-        Command::Build { .. } => ("build", "milestone 3, feat/scripts"),
+        Command::Build { .. } => unreachable!("handled above"),
         Command::Render { .. } => ("render", "milestone 1, feat/core"),
     };
     format!("`{name}` is not implemented yet (planned: {when})")
@@ -268,12 +334,24 @@ mod tests {
             cursor: Some((40.0, 30.0)),
             ..Still::new(80, 60)
         };
-        render(&root.join("examples/moon.asc"), &out, &still).unwrap();
+        render(
+            &root.join("examples/moon.asc"),
+            &out,
+            &still,
+            DEFAULT_CHARACTER_SIZE,
+        )
+        .unwrap();
         let bytes = std::fs::read(&out).unwrap();
         std::fs::remove_file(&out).unwrap();
         assert!(bytes.starts_with(b"\x89PNG"));
 
-        let err = render(&root.join("README.md"), &out, &still).unwrap_err();
+        let err = render(
+            &root.join("README.md"),
+            &out,
+            &still,
+            DEFAULT_CHARACTER_SIZE,
+        )
+        .unwrap_err();
         assert!(
             err.to_string()
                 .contains("README.md: line 1: not an asciimural wallpaper")

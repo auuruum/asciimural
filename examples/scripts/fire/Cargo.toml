@@ -1,0 +1,24 @@
+[package]
+name = "asciimural-example-fire"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+asciimural-sdk = { path = "../../../crates/sdk" }
+
+[package.metadata.asciimural]
+name = "Fire"
+description = "A campfire that leans toward the mouse."
+accent = "#ff9d31"
+bg = "#0b0809"
+fps = 30
+input = ["mouse"]
+
+[workspace]
+
+[profile.release]
+strip = "symbols"

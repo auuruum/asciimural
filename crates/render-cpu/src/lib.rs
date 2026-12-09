@@ -353,7 +353,7 @@ pub fn render_still(
     }
     let frame = wallpaper
         .frame_at(still.time)
-        .ok_or("script wallpapers can't be rendered yet (planned: milestone 3, feat/scripts)")?;
+        .ok_or("use the script host to draw this wallpaper's grid first")?;
     let placement = Placement::for_art(
         frame.cols(),
         frame.rows(),
@@ -363,6 +363,23 @@ pub fn render_still(
         still.fit,
     );
 
+    Ok(render_grid_still(
+        renderer,
+        frame,
+        placement,
+        &wallpaper.meta,
+        still,
+    ))
+}
+
+/// Renders an already-drawn grid (including script output) with still effects.
+pub fn render_grid_still(
+    renderer: &mut Renderer,
+    frame: &Grid,
+    placement: Placement,
+    meta: &asciimural_core::asc::Meta,
+    still: &Still,
+) -> Canvas {
     let to_cell = |(x, y): (f32, f32)| placement.cell_at(x, y);
     let input = InputState {
         pointer: still.cursor.map(to_cell).map(|(col, row)| Pointer {
@@ -384,7 +401,7 @@ pub fn render_still(
     };
 
     let mut canvas = Canvas::new(still.width, still.height, PixelFormat::Rgba);
-    let bg = wallpaper.meta.bg();
+    let bg = meta.bg();
     if still.effects.visible(&input) {
         let mut out = frame.clone();
         effects::apply(
@@ -394,13 +411,13 @@ pub fn render_still(
             &input,
             placement.cell_aspect(),
             still.time,
-            wallpaper.meta.fg(),
+            meta.fg(),
         );
         renderer.draw(&out, &placement, bg, &mut canvas);
     } else {
         renderer.draw(frame, &placement, bg, &mut canvas);
     }
-    Ok(canvas)
+    canvas
 }
 
 #[cfg(test)]
