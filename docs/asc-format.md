@@ -29,8 +29,9 @@ name = "Moon"
    Anything else on the first line means "not an asciimural wallpaper".
 3. **Header**: every line after the magic line up to the first line that is
    exactly `---` (trailing spaces and tabs allowed) is a
-   [TOML 1.0](https://toml.io/en/v1.0.0) document. A file without a `---`
-   line is invalid.
+   [TOML](https://toml.io) document. Readers accept TOML 1.1 (which
+   includes every TOML 1.0 document); the writer only emits TOML 1.0. A file
+   without a `---` line is invalid.
 4. **Body**: everything after the `---` line. What it contains depends on
    `kind` (sections 4 to 6).
 
@@ -47,8 +48,9 @@ name = "Moon"
 | `input` | array of strings | no | `[]` | what it reacts to: `"mouse"`, `"keyboard"` |
 | `fg` | color | no | `"#d8d8d8"` | default foreground (character) color |
 | `bg` | color | no | `"#000000"` | default background color, also used outside the art |
-| `palette` | table | no | `{}` | color keys for per-cell colors, see section 3 |
+| `size` | `[cols, rows]` | no | inferred from the art | `static`/`frames` only: the grid size, at least the art's size (section 8) |
 | `abi` | integer | `script` only | | host API version the script was built for, currently `1` |
+| `palette` | table | no | `{}` | color keys for per-cell colors, see section 3 |
 
 Rules:
 
@@ -63,6 +65,8 @@ Rules:
     bare desktop has focus (see `docs/adr/0010-input.md`). Static and frames
     wallpapers cannot use the keyboard, so `"keyboard"` is invalid for them.
   - Unknown values are an error.
+- Keys that don't apply to the kind (`fps` for static, `size` for scripts,
+  `abi` for non-scripts) are ignored with a warning.
 - Unknown top-level keys are ignored with a warning, so newer files still open
   in older versions when the change is harmless. Incompatible changes bump the
   version on the magic line instead.
@@ -90,16 +94,17 @@ color and a background color.
   1 = "#202020"
   ```
 
-  Keys are a single character other than a space or `.`. A key that is
-  longer, or one of those two, is an error.
+  Keys are a single character that is allowed in a cell (section 3) and is
+  not a space or `.`. Anything else is an error. Keys that need it are
+  quoted, as TOML requires: `"#" = "#ff0000"`. At most 4,096 entries.
 - **Color layers**: a frame may be followed by an `@fg` block and/or an `@bg`
   block (in that order). Each is a grid of palette keys laid over the frame's
   art, row by row and column by column:
   - a space or `.` means "default" (`fg` or `bg` from the header)
   - any other character must be a palette key; an unknown key is an error
-  - a layer may have fewer rows or shorter rows than the art; missing cells
-    are default. More rows, or a row longer than the frame's width, is an
-    error.
+  - missing cells are default. A layer may also be longer or wider than the
+    art (for example a colored background behind spaces); the frame then
+    grows to fit it (section 8).
 
 ## 4. Body of a `static` wallpaper
 
@@ -136,6 +141,7 @@ and optional `@fg` / `@bg` layers, exactly like a static body:
 
 - Lines before the first `@frame` must be empty.
 - At least 1 frame, at most 10,000.
+- A frames wallpaper may not use `"keyboard"` input (only scripts can).
 - Frames are played in order and loop, each shown for `1 / fps` seconds.
 
 ## 6. Body of a `script` wallpaper
@@ -157,10 +163,11 @@ use asciimural_sdk::*;
   inside it are ignored. Writers wrap it at 76 characters.
 - After it, zero or more `@source <path>` sections carry the script's source,
   so people can read or modify it. `<path>` is a relative path with `/`
-  separators, no `..` and no leading `/`. The text runs until the next
-  `@source` line or the end of the file and is kept verbatim (minus the
-  final newline). The player never compiles or runs the source; it is for
-  people. `asciimural build` writes it unless told not to.
+  separators, no `.` or `..` parts, no `\` and no leading `/`. Each path
+  appears at most once. The text runs until the next `@source` line or the
+  end of the file and is kept verbatim, every line ending with a newline
+  (a missing final newline is added). The player never compiles or runs the
+  source; it is for people. `asciimural build` writes it unless told not to.
 - `abi` is required in the header for scripts.
 - The module must be valid WebAssembly and may import only the host API for
   its `abi` version (documented with the sdk in milestone 3). The loader
@@ -182,15 +189,23 @@ word (for example `@@frame` or `@@@source x`) is a normal line with its first
 
 ## 8. Size and layout
 
-- A frame's **width** is its longest row in cells; its **height** is its
-  number of rows. All frames of a `frames` wallpaper are padded with empty
-  cells (on the right and bottom) to the largest width and height among them.
+- A frame's **width** is its longest row in cells, counting its color
+  layers; its **height** is its number of rows, again counting the layers.
+  All frames of a wallpaper are padded with empty cells (on the right and
+  bottom) to the largest width and height among them.
+- If the header has `size = [cols, rows]`, every frame is padded to that size
+  instead. Art larger than `size` is an error. `size` keeps trailing empty
+  rows and columns that the writer leaves out of the text.
+- An empty picture is one empty cell.
 - Limits: width and height at most 4,096 cells each; a WebAssembly module at
   most 16 MiB after decoding; the whole file at most 64 MiB.
-- How the grid is placed on a screen (fill or fit, character size, centering)
-  is a user setting, not part of the file. Space outside the art is painted
-  with the header's `bg`.
-- Scripts have no fixed size: they draw a grid as big as the screen.
+- How the grid is placed on a screen is a user setting, not part of the
+  file. For `static` and `frames`, the character size is scaled so the art
+  either covers the screen (**fill**, the edges may be cropped) or is fully
+  visible (**fit**). The art is always centered, and space outside it is
+  painted with the header's `bg`.
+- Scripts have no fixed size: they draw a grid that covers the screen at
+  the user's character size.
 
 ## 9. Writing
 
@@ -199,15 +214,23 @@ written again is unchanged:
 
 - LF line endings, a final newline.
 - Header keys in the order of the table in section 2; `palette` last as a
-  `[palette]` table; keys with default values left out.
-- Art rows with trailing spaces removed (they are implied).
-- Color layers only when they contain a non-default cell, with trailing
-  spaces and `.` removed.
+  `[palette]` table after an empty line. Optional keys are written only when
+  set.
+- `size` is always written for `static` and `frames`.
+- Art rows with trailing spaces removed (`size` keeps the grid size), and
+  trailing empty rows left out.
+- Color layers only when they contain a non-default cell, using spaces for
+  default cells, with trailing spaces removed. Spaces in the art always get
+  a default foreground.
+- The palette holds exactly the colors used, sorted by key. Keys from the
+  file that was read are kept; new colors get the first free key from
+  `a`–`z`, `A`–`Z`, `0`–`9`, then punctuation, then other letters.
+- Lines that would read as markers are escaped (section 7).
 
 ## 10. Errors
 
 The reader reports the line number and a plain-English reason, for example
-`fire.asc:14: palette key "q" is not defined`. A broken file never stops the
+`fire.asc: line 14: palette key "q" is not defined`. A broken file never stops the
 daemon: it shows the error wallpaper instead.
 
 ## 11. Examples

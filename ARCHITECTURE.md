@@ -52,10 +52,10 @@ are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
 
 1. **Load.** `core` parses the `.asc` file into a `Wallpaper`: header plus a
    list of frames, or a WASM module.
-2. **Grid.** For each screen, the daemon computes the grid size from the
-   screen size and the character size. Static and frames wallpapers are
-   placed on it with fill or fit; scripts draw directly at the screen's grid
-   size.
+2. **Grid.** Static and frames art keeps its own grid; `core::layout`
+   scales the character size so it covers the screen (fill) or fits on it
+   (fit), centered. Scripts get a grid that covers the screen at the user's
+   character size and draw directly into it.
 3. **Effects.** Glow, ripple and lens are pure functions
    `(grid, input state, time) → grid`, so they work on every kind and every
    platform.

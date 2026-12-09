@@ -10,6 +10,16 @@ once it has releases.
 
 ### Added
 
+- `asciimural-core`: grid and cells, the `.asc` reader and canonical writer
+  (all three kinds; scripts are stored but not run yet), fill/fit layout,
+  and the glow, ripple and lens effects.
+- `asciimural-render-cpu`: CPU renderer with the bundled JetBrains Mono,
+  PNG output.
+- `asciimural render`: render one frame of a wallpaper to PNG, with optional
+  simulated cursor, click and effects.
+- Example wallpapers: `moon` (static), `fire` and `donut` (frames).
+- Golden-image tests for the CPU renderer.
+
 - Repository skeleton: workspace with all crates, CLI with subcommand stubs,
   bundled fonts, CI on Linux, Windows and macOS, and the project docs
   (architecture, `.asc` format, platforms, design, ADRs, roadmap).

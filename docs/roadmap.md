@@ -12,14 +12,15 @@ owner tests it and merges it; only then does the next one start.
 
 ## Milestone 1: `feat/core`
 
-- [ ] Grid and cells (character, foreground, background)
-- [ ] `.asc` reader and writer for `static` and `frames`
-- [ ] Fill/fit layout
-- [ ] Effects as pure functions: glow, ripple, lens
-- [ ] CPU renderer
-- [ ] `asciimural render`
-- [ ] Golden-image tests
-- [ ] Example `static` and `frames` wallpapers in `examples/`
+- [x] Grid and cells (character, foreground, background)
+- [x] `.asc` reader and writer for `static` and `frames` (and `script`
+      containers; running scripts is milestone 3)
+- [x] Fill/fit layout
+- [x] Effects as pure functions: glow, ripple, lens
+- [x] CPU renderer
+- [x] `asciimural render`
+- [x] Golden-image tests
+- [x] Example `static` and `frames` wallpapers in `examples/`
 
 ## Milestone 2: `feat/wayland`
 

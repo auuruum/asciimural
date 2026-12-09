@@ -22,7 +22,12 @@ asciimural-daemon = { path = "crates/daemon" }
 asciimural-ui = { path = "crates/ui" }
 asciimural-cli = { path = "crates/cli" }
 
+base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
+fontdue = "0.9.5"
+png = "0.18"
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }
+unicode-width = { version = "0.2", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

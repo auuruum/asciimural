@@ -6,7 +6,8 @@ reacting to your mouse. A manager app lets you browse your library, pick a
 wallpaper per screen and change every setting live. A command line does the
 same from the terminal.
 
-**Status: early development.** Nothing runs yet. The plan is in
+**Status: early development.** It can't set your wallpaper yet: today it
+reads wallpapers and renders frames to PNG. The plan is in
 [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Platforms
@@ -37,7 +38,14 @@ cargo build --release
 
 ## Quick start
 
-Coming with the first working version. It will look like this:
+Today you can render a frame of a wallpaper to a picture:
+
+```sh
+asciimural render examples/fire.asc --out fire.png --size 1920x1080 --time 1.5
+asciimural render examples/donut.asc --out donut.png --effects glow,ripple --cursor 960,540 --ripple-age 0.3
+```
+
+Setting the wallpaper comes with the first working version. It will look like this:
 
 ```sh
 asciimural daemon &          # start the wallpaper (autostart is set up later)

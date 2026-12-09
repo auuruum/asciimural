@@ -44,9 +44,28 @@ Rendering is tested by comparing pictures:
 - UI snapshots: each app screen rendered with `egui_kittest` at 1280×800.
 
 If you change how something looks **on purpose**, regenerate the pictures in
-the same pull request and say why in the description. The exact command will
-be documented here when the first golden tests land (milestone 1). Never
-update goldens just to make a failing test pass.
+the same pull request and say why in the description:
+
+```sh
+ASCIIMURAL_UPDATE_GOLDENS=1 cargo test -p asciimural-render-cpu --test golden
+```
+
+Wallpaper goldens live in `crates/render-cpu/tests/golden/`. When a golden
+test fails, it prints the path of the actual image and of a diff image
+(changed pixels in magenta) so you can look before deciding. Never update
+goldens just to make a failing test pass.
+
+## Example wallpapers
+
+`examples/moon.asc`, `fire.asc` and `donut.asc` are generated:
+
+```sh
+cargo run -p asciimural-core --example gen-examples            # regenerate
+cargo run -p asciimural-core --example gen-examples -- --check # CI check
+```
+
+Change the generator (`crates/core/examples/gen-examples.rs`), not the files,
+then regenerate the goldens too.
 
 ## Reporting platform results
 
