@@ -11,8 +11,7 @@ use asciimural_core::effects;
 use asciimural_core::input::Tracker;
 use asciimural_core::layout::CellMetrics;
 use asciimural_core::{Cell, Grid, Placement, Rgb, Wallpaper};
-use asciimural_platform::{Button, KeyboardEvent, PointerEvent, Screen};
-use asciimural_render_cpu::{PixelFormat, Renderer, Target};
+use asciimural_platform::{Button, Frame, KeyboardEvent, PointerEvent, Screen};
 
 use asciimural_script::{Event, Instance, Limits, Program, ScriptError};
 
@@ -209,11 +208,11 @@ impl View {
         screen: Screen,
         settings: ScreenConfig,
         wallpaper: Prepared,
-        renderer: &Renderer,
+        metrics: CellMetrics,
     ) -> View {
         let mut v = View {
-            placement: Placement::covering(1.0, 1, 1, renderer.cell_metrics()),
-            metrics: renderer.cell_metrics(),
+            placement: Placement::covering(1.0, 1, 1, metrics),
+            metrics,
             recolored: Grid::new(0, 0, Cell::blank(Rgb::BLACK, Rgb::BLACK)),
             screen,
             settings,
@@ -274,6 +273,10 @@ impl View {
     pub fn set_screen(&mut self, screen: Screen) {
         self.screen = screen;
         self.relayout();
+    }
+
+    pub fn redraw(&mut self) {
+        self.dirty = true;
     }
 
     pub fn set_wallpaper(&mut self, settings: ScreenConfig, wallpaper: Prepared) {
@@ -386,13 +389,8 @@ impl View {
         Some(due.max(earliest))
     }
 
-    /// Draws the screen at `t` into BGRX `pixels`.
-    pub fn draw(&mut self, renderer: &mut Renderer, now: Instant, t: f64, pixels: &mut [u8]) {
-        let (w, h) = (self.screen.width, self.screen.height);
-        let Some(mut target) = Target::new(pixels, w, h, PixelFormat::Bgra) else {
-            log::error!("{}: buffer has the wrong size", self.screen.name);
-            return;
-        };
+    /// Prepares the grid at `t`, advancing any script and applying effects.
+    pub fn frame(&mut self, now: Instant, t: f64) -> Frame<'_> {
         self.tracker.update(t);
         if let Art::Script {
             instance,
@@ -446,7 +444,7 @@ impl View {
         } else {
             self.settings.effects
         };
-        if fx.visible(&input) {
+        let grid = if fx.visible(&input) {
             effects::apply(
                 fx,
                 grid,
@@ -456,14 +454,18 @@ impl View {
                 t,
                 self.wallpaper.dust,
             );
-            renderer.draw_into(&self.scratch, &p, self.wallpaper.background, &mut target);
+            &self.scratch
         } else {
-            renderer.draw_into(grid, &p, self.wallpaper.background, &mut target);
-        }
+            grid
+        };
         self.last_draw = Some(now);
         self.last_frame = index;
         self.dirty = false;
-        self.drawn += 1;
+        Frame {
+            grid,
+            placement: p,
+            background: self.wallpaper.background,
+        }
     }
 }
 
@@ -471,7 +473,7 @@ impl View {
 mod tests {
     use super::*;
     use asciimural_core::builtin;
-    use asciimural_render_cpu::Font;
+    use asciimural_render_cpu::{Canvas, Font, PixelFormat, Renderer};
 
     fn screen() -> Screen {
         Screen {
@@ -483,11 +485,10 @@ mod tests {
         }
     }
 
-    fn view(name: &str, settings: ScreenConfig) -> (View, Renderer) {
-        let r = Renderer::new(Font::bundled());
+    fn view(name: &str, settings: ScreenConfig) -> View {
         let w = builtin::get(name).unwrap();
         let p = Prepared::new(&w, &settings, None).unwrap();
-        (View::new(screen(), settings, p, &r), r)
+        View::new(screen(), settings, p, Font::bundled().cell_metrics())
     }
 
     #[test]
@@ -496,22 +497,34 @@ mod tests {
             effects: asciimural_core::Effects::NONE,
             ..ScreenConfig::default()
         };
-        let (mut v, mut r) = view("moon", settings);
+        let mut v = view("moon", settings);
         let start = Instant::now();
         assert_eq!(v.next_frame(start, start, 0.0, 60, false), Some(start));
-        let mut px = vec![0; 320 * 200 * 4];
-        v.draw(&mut r, start, 0.0, &mut px);
+        let frame = v.frame(start, 0.0);
+        let mut canvas = Canvas::new(320, 200, PixelFormat::Bgra);
+        Renderer::new(Font::bundled()).draw(
+            frame.grid,
+            &frame.placement,
+            frame.background,
+            &mut canvas,
+        );
+        assert!(
+            canvas
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| *p != [0, 0, 0, 255])
+        );
         assert_eq!(v.next_frame(start, start, 0.0, 60, false), None);
-        assert!(px.chunks(4).any(|p| p != [0, 0, 0, 255]));
     }
 
     #[test]
     fn frames_follow_the_wallpaper_fps_under_the_cap() {
-        let (mut v, mut r) = view("fire", ScreenConfig::default());
+        let mut v = view("fire", ScreenConfig::default());
         assert_eq!(v.wallpaper.fps, 12.0);
         let start = Instant::now();
-        let mut px = vec![0; 320 * 200 * 4];
-        v.draw(&mut r, start, 0.0, &mut px);
+        v.frame(start, 0.0);
         let next = v.next_frame(start, start, 0.0, 60, false).unwrap();
         assert_eq!(next - start, Duration::from_secs_f64(1.0 / 12.0));
         // A cap below the wallpaper's fps spaces frames further apart.
@@ -523,10 +536,9 @@ mod tests {
 
     #[test]
     fn mouse_wakes_a_static_wallpaper() {
-        let (mut v, mut r) = view("moon", ScreenConfig::default());
+        let mut v = view("moon", ScreenConfig::default());
         let start = Instant::now();
-        let mut px = vec![0; 320 * 200 * 4];
-        v.draw(&mut r, start, 0.0, &mut px);
+        v.frame(start, 0.0);
         assert_eq!(v.next_frame(start, start, 0.0, 60, false), None);
         v.pointer(PointerEvent::Moved { x: 100.0, y: 80.0 }, 0.5);
         let now = start + Duration::from_millis(500);

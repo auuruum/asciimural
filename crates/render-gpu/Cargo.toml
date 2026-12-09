@@ -10,3 +10,10 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+asciimural-core.workspace = true
+asciimural-render-cpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+wgpu.workspace = true

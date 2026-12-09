@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::{Arc, OnceLock};
 
 use asciimural_core::effects::{self, InputState, Pointer, Ripple};
 use asciimural_core::{CellMetrics, Effects, Fit, Grid, Placement, Rgb, Wallpaper};
@@ -14,8 +15,9 @@ use asciimural_core::{CellMetrics, Effects, Fit, Grid, Placement, Rgb, Wallpaper
 pub const BUNDLED_FONT: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMonoNL-Regular.ttf");
 
 /// A monospace font and its cell metrics.
+#[derive(Clone)]
 pub struct Font {
-    font: fontdue::Font,
+    font: Arc<fontdue::Font>,
     metrics: CellMetrics,
     /// Ascent at a font size of 1 px.
     ascent: f32,
@@ -24,7 +26,9 @@ pub struct Font {
 impl Font {
     /// The bundled JetBrains Mono.
     pub fn bundled() -> Font {
-        Font::from_bytes(BUNDLED_FONT).expect("the bundled font loads")
+        static FONT: OnceLock<Font> = OnceLock::new();
+        FONT.get_or_init(|| Font::from_bytes(BUNDLED_FONT).expect("the bundled font loads"))
+            .clone()
     }
 
     /// Loads a TrueType or OpenType font.
@@ -41,13 +45,23 @@ impl Font {
                 height: line.ascent - line.descent,
             },
             ascent: line.ascent,
-            font,
+            font: Arc::new(font),
         })
     }
 
     /// Cell size at a font size of 1 px.
     pub fn cell_metrics(&self) -> CellMetrics {
         self.metrics
+    }
+
+    /// Ascent in pixels at the given font size.
+    pub fn ascent(&self, px: f32) -> f32 {
+        self.ascent * px
+    }
+
+    /// Coverage and placement at the given font size.
+    pub fn rasterize(&self, ch: char, px: f32) -> (fontdue::Metrics, Vec<u8>) {
+        self.font.rasterize(ch, px)
     }
 }
 
@@ -251,18 +265,10 @@ impl Renderer {
             self.glyphs.clear();
         }
         let p = placement;
-        let (w, h) = (canvas.width as f32, canvas.height as f32);
-        // Only cells that touch the canvas.
-        let visible = |off: f32, size: f32, limit: f32, count: usize| {
-            let first = ((-off / size).floor().max(0.0) as usize).min(count);
-            let last = (((limit - off) / size).ceil().max(0.0) as usize).min(count);
-            first..last
-        };
-        let cols = visible(p.off_x, p.cell_w, w, grid.cols());
-        let rows = visible(p.off_y, p.cell_h, h, grid.rows());
+        let (cols, rows) = p.visible_cells(grid, canvas.width, canvas.height);
         let edge_x = |c: usize| (p.off_x + c as f32 * p.cell_w).round() as i32;
         let edge_y = |r: usize| (p.off_y + r as f32 * p.cell_h).round() as i32;
-        let ascent = self.font.ascent * p.font_px;
+        let ascent = self.font.ascent(p.font_px);
         let px_key = p.font_px.to_bits();
 
         for r in rows {
@@ -277,7 +283,7 @@ impl Renderer {
                 if cell.is_blank() {
                     continue;
                 }
-                let font = &self.font.font;
+                let font = &self.font;
                 let g = self.glyphs.entry((cell.ch, px_key)).or_insert_with(|| {
                     let (metrics, coverage) = font.rasterize(cell.ch, p.font_px);
                     Glyph { metrics, coverage }

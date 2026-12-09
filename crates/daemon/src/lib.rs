@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 
 use asciimural_core::asc::Content;
 use asciimural_core::config::ScreenConfig;
-use asciimural_core::{Config, Wallpaper, builtin};
+use asciimural_core::{CellMetrics, Config, Wallpaper, builtin};
 use asciimural_platform::{
-    Host, KeyboardEvent, MouseMode, PointerEvent, Screen, ScreenId, Waker, power,
+    Frame, Host, KeyboardEvent, MouseMode, PointerEvent, RendererMode, Screen, ScreenId, Waker,
+    power,
 };
-use asciimural_render_cpu::{Font, Renderer};
+use asciimural_render_cpu::Font;
 use asciimural_script::{Engine, Program, ScriptError};
 
 use scene::{Prepared, View};
@@ -164,7 +165,7 @@ struct Daemon {
     on_battery: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
-    renderer: Renderer,
+    metrics: CellMetrics,
     views: HashMap<ScreenId, View>,
     /// Loaded wallpapers by `wallpaper` setting; cleared on every reload so
     /// edited files are read again.
@@ -185,7 +186,7 @@ impl Daemon {
             on_battery: power::on_battery(),
             tx,
             rx,
-            renderer: Renderer::new(Font::bundled()),
+            metrics: Font::bundled().cell_metrics(),
             views: HashMap::new(),
             cache: HashMap::new(),
             engine: None,
@@ -314,6 +315,16 @@ impl Host for Daemon {
         self.config.mouse
     }
 
+    fn renderer_mode(&self) -> RendererMode {
+        self.config.renderer
+    }
+
+    fn redraw(&mut self, id: ScreenId) {
+        if let Some(v) = self.views.get_mut(&id) {
+            v.redraw();
+        }
+    }
+
     fn screen(&mut self, screen: &Screen) {
         if let Some(v) = self.views.get_mut(&screen.id) {
             v.set_screen(screen.clone());
@@ -321,7 +332,7 @@ impl Host for Daemon {
         }
         let settings = self.config.screen(&screen.name);
         let prepared = self.prepare(&settings);
-        let v = View::new(screen.clone(), settings, prepared, &self.renderer);
+        let v = View::new(screen.clone(), settings, prepared, self.metrics);
         Self::describe(&v);
         self.views.insert(screen.id, v);
     }
@@ -366,10 +377,14 @@ impl Host for Daemon {
         v.next_frame(self.start, now, t, limit, pause && v.covered)
     }
 
-    fn draw(&mut self, id: ScreenId, now: Instant, pixels: &mut [u8]) {
+    fn frame(&mut self, id: ScreenId, now: Instant) -> Option<Frame<'_>> {
         let t = self.seconds(now);
+        Some(self.views.get_mut(&id)?.frame(now, t))
+    }
+
+    fn presented(&mut self, id: ScreenId, now: Instant) {
         if let Some(v) = self.views.get_mut(&id) {
-            v.draw(&mut self.renderer, now, t, pixels);
+            v.drawn += 1;
         }
         self.report(now);
     }

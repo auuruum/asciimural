@@ -7,9 +7,9 @@ wallpaper per screen and change every setting live. A command line does the
 same from the terminal.
 
 **Status: early development.** The live wallpaper works on wlr-layer-shell
-compositors (Hyprland, sway, niri, KDE Plasma, COSMIC) for still and
-frame-animated wallpapers. Scripts, the GPU renderer, the CLI commands and the
-app are next. The plan is in [`docs/roadmap.md`](docs/roadmap.md).
+compositors (Hyprland, sway, niri, KDE Plasma, COSMIC) for still, animated and
+script wallpapers, with GPU rendering and a CPU fallback. The CLI controls
+and app are next. The plan is in [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Platforms
 
@@ -51,6 +51,9 @@ in `~/.config/asciimural/config.toml` (created on first run). Saved changes
 apply at once. Every setting is in [`docs/config.md`](docs/config.md), and
 starting at login is in [`docs/autostart.md`](docs/autostart.md). Stop any
 other wallpaper tool first (hyprpaper, Noctalia's wallpaper and so on).
+The daemon tries the GPU by default. Put `renderer = "cpu"` before the first
+section of the config to disable GPU rendering, or `renderer = "gpu"` to
+require it.
 
 You can also render a frame of a wallpaper to a picture:
 

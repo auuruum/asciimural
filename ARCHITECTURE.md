@@ -30,12 +30,12 @@ are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
 |---|---|---|
 | `core` | | grid, cells, `.asc` reader/writer, fill/fit layout, effects. Pure functions, no I/O. |
 | `render-cpu` | core | grid → RGBA pixels with fontdue and a glyph cache |
-| `render-gpu` | core | grid → GPU texture with wgpu: glyph atlas + one instance per cell |
+| `render-gpu` | core, render-cpu (font) | grid → GPU texture with wgpu: glyph atlas + one instance per cell |
 | `script` | core, sdk | loads a script's WASM module in wasmtime and calls it each frame |
 | `sdk` | | the script author's API; builds for `wasm32-unknown-unknown` |
 | `ipc` | | request/response/event types and the line framing |
-| `platform` | core, sdk | one module per desktop backend (Wayland, X11, GNOME, Windows, macOS), behind `cfg` |
-| `daemon` | core, renderers, script, ipc, platform | the background process |
+| `platform` | core, sdk, render-cpu/gpu | draws and presents frames for each desktop backend, behind `cfg` |
+| `daemon` | core, render-cpu (font metrics), script, ipc, platform | the background process |
 | `ui` | core, render-cpu/gpu, ipc | the egui app |
 | `cli` | core, daemon, ui, render-cpu, script | argument parsing (clap) and commands |
 | `asciimural` | cli | `main()` |
@@ -59,10 +59,9 @@ are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
 3. **Effects.** Glow, ripple and lens are pure functions
    `(grid, input state, time) → grid`, so they work on every kind and every
    platform.
-4. **Render.** The GPU renderer (or the CPU renderer as fallback) turns the
-   grid into pixels.
-5. **Present.** The platform backend puts the pixels on the screen's
-   wallpaper surface.
+4. **Render and present.** The backend draws the prepared grid onto the
+   wallpaper surface. On Wayland, a shared GPU device renders straight to a
+   swapchain per output. The CPU path draws into Wayland shared memory.
 
 ## Daemon and backends
 
@@ -74,9 +73,14 @@ The daemon implements `asciimural_platform::Host`, and the backend calls it:
 - `covered`: a fullscreen app starts or stops covering a screen.
 - `next_frame`: when a screen next needs drawing (`None` = not until
   something changes).
-- `draw`: fill this screen's pixels (B, G, R, X bytes).
+- `frame` / `presented`: prepare the grid, then report a successful presentation.
 - `woken`: the config watcher or the power watcher (threads in the daemon)
   called the `Waker`; reload.
+
+The backend follows the daemon's `renderer` setting. In `auto`, a GPU surface
+failure switches that output to the CPU; device failure switches every output
+using that device. A config change to `renderer` replaces the presentation
+path without restarting the daemon.
 
 The backend draws a screen when `next_frame` says it is due **and** the
 desktop is ready for a new frame (on Wayland, the previous frame callback

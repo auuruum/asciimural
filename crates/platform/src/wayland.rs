@@ -14,6 +14,7 @@
 //! - Keyboard interactivity is opt-in and on demand; the compositor must
 //!   focus our surface after a desktop click before keys reach a script.
 
+mod gpu;
 mod keyboard;
 
 use std::collections::HashMap;
@@ -22,8 +23,9 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use asciimural_render_cpu::{Font, PixelFormat, Renderer, Target};
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
+    compositor::{CompositorHandler, CompositorState, Region},
     delegate_dispatch2, delegate_registry,
     dispatch2::Dispatch2,
     output::{OutputHandler, OutputState},
@@ -53,14 +55,17 @@ use wayland_client::{
     Connection, Proxy, QueueHandle,
     backend::{ObjectData, ObjectId},
     globals::registry_queue_init,
-    protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    protocol::{wl_callback, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
 };
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1 as handle, zwlr_foreign_toplevel_manager_v1 as manager,
 };
 
 use crate::hyprland::{self, Hyprland};
-use crate::{Button, Error, Host, MouseMode, NotSupported, PointerEvent, Screen, ScreenId, Waker};
+use crate::{
+    Button, Error, Host, MouseMode, NotSupported, PointerEvent, RendererMode, Screen, ScreenId,
+    Waker,
+};
 
 /// The layer-shell namespace, visible in `hyprctl layers`.
 const NAMESPACE: &str = "asciimural";
@@ -70,6 +75,8 @@ const POLL_MOVING: Duration = Duration::from_millis(16);
 const POLL_RESTING: Duration = Duration::from_millis(100);
 /// How long after the last movement polling stays fast.
 const MOVING_FOR: Duration = Duration::from_secs(1);
+/// Back off after an unavailable swapchain image instead of spinning.
+const RETRY_AFTER: Duration = Duration::from_millis(50);
 
 /// Runs the wallpaper until the compositor goes away.
 pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
@@ -110,7 +117,7 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
     let mut event_loop: EventLoop<State> =
         EventLoop::try_new().map_err(|e| failed("event loop", &e))?;
     let handle = event_loop.handle();
-    WaylandSource::new(conn, queue)
+    WaylandSource::new(conn.clone(), queue)
         .insert(handle.clone())
         .map_err(|e| failed("event loop", &e.error))?;
 
@@ -145,7 +152,9 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
         }
     }
 
+    let renderer_mode = host.renderer_mode();
     let mut state = State {
+        conn,
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
         seats: SeatState::new(&globals, &qh),
@@ -154,7 +163,11 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
         shm,
         qh: qh.clone(),
         host,
+        waker: waker.clone(),
         views: Vec::new(),
+        renderer_mode,
+        gpu: None,
+        cpu: None,
         next_id: 1,
         pointer: None,
         keyboard: keyboard::Keyboard::default(),
@@ -170,17 +183,24 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
     state.apply_mouse_mode();
 
     loop {
+        state.update_renderer()?;
         let now = Instant::now();
         let mut next: Option<Instant> = None;
         for i in 0..state.views.len() {
             let v = &state.views[i];
-            if !v.configured || v.frame_pending {
+            if !v.configured || v.frame_pending.is_some() {
                 continue;
             }
-            match state.host.next_frame(v.id, now) {
-                Some(at) if at <= now => state.draw(i, now),
-                Some(at) => next = Some(next.map_or(at, |n| n.min(at))),
-                None => {}
+            if let Some(at) = state.host.next_frame(v.id, now) {
+                let at = v.retry_at.map_or(at, |retry| at.max(retry));
+                if at <= now {
+                    state.draw(i, now)?;
+                    if let Some(retry) = state.views[i].retry_at {
+                        next = Some(next.map_or(retry, |n| n.min(retry)));
+                    }
+                } else {
+                    next = Some(next.map_or(at, |n| n.min(at)));
+                }
             }
         }
         if state.polling() {
@@ -197,18 +217,26 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
     }
 }
 
+enum Paint {
+    Pending,
+    Cpu,
+    Gpu(Box<gpu::Surface>),
+}
+
 /// One output and its wallpaper surface.
 struct View {
     id: ScreenId,
     output: wl_output::WlOutput,
     layer: LayerSurface,
     pool: Option<SlotPool>,
+    paint: Paint,
+    retry_at: Option<Instant>,
     /// Surface size in logical pixels, from the last configure.
     size: (u32, u32),
     scale: i32,
     configured: bool,
     keyboard_on: bool,
-    frame_pending: bool,
+    frame_pending: Option<wl_callback::WlCallback>,
     covered: bool,
     name: String,
 }
@@ -230,6 +258,7 @@ struct Toplevel {
 }
 
 struct State {
+    conn: Connection,
     registry: RegistryState,
     outputs: OutputState,
     seats: SeatState,
@@ -238,7 +267,11 @@ struct State {
     shm: Shm,
     qh: QueueHandle<State>,
     host: Box<dyn Host>,
+    waker: Waker,
     views: Vec<View>,
+    renderer_mode: RendererMode,
+    gpu: Option<gpu::Gpu>,
+    cpu: Option<Renderer>,
     next_id: ScreenId,
     pointer: Option<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
     keyboard: keyboard::Keyboard,
@@ -260,49 +293,140 @@ impl State {
             .position(|v| v.layer.wl_surface() == surface)
     }
 
-    fn draw(&mut self, i: usize, now: Instant) {
-        let State {
-            views,
-            host,
-            shm,
-            qh,
-            ..
-        } = self;
-        let v = &mut views[i];
-        let (w, h) = v.pixels();
-        if w == 0 || h == 0 {
-            return;
+    fn update_renderer(&mut self) -> Result<(), Error> {
+        let mode = self.host.renderer_mode();
+        if mode != self.renderer_mode {
+            self.renderer_mode = mode;
+            for v in &mut self.views {
+                v.paint = Paint::Pending;
+                v.retry_at = None;
+                v.frame_pending = None;
+                self.host.redraw(v.id);
+            }
+            self.gpu = None;
+            self.cpu = None;
         }
-        let len = w as usize * h as usize * 4;
-        if v.pool.is_none() {
-            match SlotPool::new(len, shm) {
-                Ok(p) => v.pool = Some(p),
-                Err(e) => {
-                    log::error!("{}: can't allocate shared memory: {e}", v.name);
-                    return;
+        if let Some(Err(e)) = self.gpu.as_ref().map(gpu::Gpu::check) {
+            for i in 0..self.views.len() {
+                if matches!(self.views[i].paint, Paint::Gpu(_)) {
+                    self.gpu_failed(i, &e)?;
                 }
             }
+            self.gpu = None;
         }
-        let pool = v.pool.as_mut().expect("just created");
-        let (buffer, canvas) =
-            match pool.create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Xrgb8888) {
-                Ok(b) => b,
-                Err(e) => {
-                    log::error!("{}: can't allocate a buffer: {e}", v.name);
-                    return;
-                }
-            };
-        host.draw(v.id, now, &mut canvas[..len]);
+        Ok(())
+    }
+
+    fn gpu_failed(&mut self, i: usize, error: &str) -> Result<(), Error> {
+        let v = &mut self.views[i];
+        if self.renderer_mode == RendererMode::Gpu {
+            return Err(Error::Failed(format!(
+                "{}: GPU renderer required: {error}",
+                v.name
+            )));
+        }
+        log::warn!(
+            "{}: GPU renderer failed ({error}); using CPU renderer",
+            v.name
+        );
+        v.paint = Paint::Cpu;
+        v.retry_at = None;
+        v.frame_pending = None;
+        self.host.redraw(v.id);
+        Ok(())
+    }
+
+    fn start_gpu(&mut self, i: usize) -> Result<(), String> {
+        let v = &mut self.views[i];
+        let surface = if let Some(gpu) = &self.gpu {
+            gpu.surface(&self.conn, &v.layer)?
+        } else {
+            let (gpu, surface) = gpu::Gpu::new(&self.conn, &v.layer, &self.waker)?;
+            self.gpu = Some(gpu);
+            surface
+        };
+        v.paint = Paint::Gpu(Box::new(surface));
+        v.pool = None;
+        log::info!("{}: using GPU renderer", v.name);
+        Ok(())
+    }
+
+    fn draw(&mut self, i: usize, now: Instant) -> Result<(), Error> {
+        let v = &mut self.views[i];
+        v.retry_at = None;
+        if matches!(v.paint, Paint::Pending) {
+            if self.renderer_mode == RendererMode::Cpu {
+                log::info!("{}: using CPU renderer", v.name);
+                v.paint = Paint::Cpu;
+            } else if let Err(e) = self.start_gpu(i) {
+                self.gpu_failed(i, &e)?;
+            }
+        }
+        if matches!(self.views[i].paint, Paint::Gpu(_)) {
+            match self.draw_gpu(i, now) {
+                Ok(()) => return Ok(()),
+                Err(e) => self.gpu_failed(i, &e)?,
+            }
+        }
+        self.draw_cpu(i, now)
+    }
+
+    fn draw_gpu(&mut self, i: usize, now: Instant) -> Result<(), String> {
+        let v = &mut self.views[i];
+        let size = v.pixels();
+        let gpu = self.gpu.as_mut().expect("GPU surface has a device");
+        let Paint::Gpu(surface) = &mut v.paint else {
+            unreachable!()
+        };
+        let Some(texture) = surface.acquire(gpu, size)? else {
+            v.retry_at = Some(Instant::now() + RETRY_AFTER);
+            return Ok(());
+        };
+        let Some(frame) = self.host.frame(v.id, now) else {
+            return Ok(());
+        };
+        gpu.draw(frame, &texture, surface.format(), size)?;
+
+        let wl = v.layer.wl_surface();
+        v.frame_pending = Some(wl.frame(&self.qh, FrameDone(v.id)));
+        gpu.present(texture)?;
+        self.host.presented(v.id, now);
+        Ok(())
+    }
+
+    fn draw_cpu(&mut self, i: usize, now: Instant) -> Result<(), Error> {
+        let v = &mut self.views[i];
+        let (w, h) = v.pixels();
+        let len = w as usize * h as usize * 4;
+        let error = |e: &dyn std::fmt::Display| {
+            Error::Failed(format!("{}: shared memory buffer: {e}", v.name))
+        };
+        if v.pool.is_none() {
+            v.pool = Some(SlotPool::new(len, &self.shm).map_err(|e| error(&e))?);
+        }
+        let (buffer, canvas) = v
+            .pool
+            .as_mut()
+            .expect("just created")
+            .create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Xrgb8888)
+            .map_err(|e| error(&e))?;
+        let Some(frame) = self.host.frame(v.id, now) else {
+            return Ok(());
+        };
+        let mut target = Target::new(&mut canvas[..len], w, h, PixelFormat::Bgra)
+            .expect("buffer is sized for the output");
+        let cpu = self
+            .cpu
+            .get_or_insert_with(|| Renderer::new(Font::bundled()));
+        cpu.draw_into(frame.grid, &frame.placement, frame.background, &mut target);
 
         let surface = v.layer.wl_surface();
+        buffer.attach_to(surface).map_err(|e| error(&e))?;
         surface.damage_buffer(0, 0, w as i32, h as i32);
-        surface.frame(qh, FrameCallbackData(surface.clone()));
-        if let Err(e) = buffer.attach_to(surface) {
-            log::error!("{}: can't attach the buffer: {e}", v.name);
-            return;
-        }
+        v.frame_pending = Some(surface.frame(&self.qh, FrameDone(v.id)));
         v.layer.commit();
-        v.frame_pending = true;
+        self.host.presented(v.id, now);
+        Ok(())
     }
 
     /// Applies the host's mouse mode to every surface.
@@ -481,7 +605,8 @@ impl CompositorHandler for State {
         }
         v.scale = factor.max(1);
         surface.set_buffer_scale(v.scale);
-        v.frame_pending = false;
+        v.frame_pending = None;
+        v.retry_at = None;
         if v.configured {
             let (width, height) = v.pixels();
             let screen = Screen {
@@ -504,17 +629,7 @@ impl CompositorHandler for State {
     ) {
     }
 
-    fn frame(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        surface: &wl_surface::WlSurface,
-        _: u32,
-    ) {
-        if let Some(i) = self.view_of(surface) {
-            self.views[i].frame_pending = false;
-        }
-    }
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
 
     fn surface_enter(
         &mut self,
@@ -568,11 +683,13 @@ impl OutputHandler for State {
             output,
             layer,
             pool: None,
+            paint: Paint::Pending,
+            retry_at: None,
             size: (0, 0),
             scale,
             configured: false,
             keyboard_on: false,
-            frame_pending: false,
+            frame_pending: None,
             covered: false,
             name,
         };
@@ -636,8 +753,11 @@ impl LayerShellHandler for State {
         let changed = !v.configured || v.size != (w, h);
         v.size = (w, h);
         v.configured = true;
-        // A configure must be answered with a new buffer.
-        v.frame_pending = false;
+        // A configure must be answered with a new buffer, even if a frame
+        // for the previous configuration is still pending.
+        v.frame_pending = None;
+        v.retry_at = None;
+        self.host.redraw(v.id);
         if changed {
             let (width, height) = v.pixels();
             let screen = Screen {
@@ -795,6 +915,28 @@ impl ProvidesRegistryState for State {
 }
 
 /// User data of the `wlr-foreign-toplevel-management` manager.
+struct FrameDone(ScreenId);
+
+impl Dispatch2<wl_callback::WlCallback, State> for FrameDone {
+    fn event(
+        &self,
+        state: &mut State,
+        callback: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
+        // A callback from before a resize or renderer switch must not
+        // release the frame currently in flight.
+        if matches!(event, wl_callback::Event::Done { .. })
+            && let Some(view) = state.views.iter_mut().find(|v| v.id == self.0)
+            && view.frame_pending.as_ref() == Some(callback)
+        {
+            view.frame_pending = None;
+        }
+    }
+}
+
 struct ToplevelManager;
 
 /// User data of one toplevel handle.

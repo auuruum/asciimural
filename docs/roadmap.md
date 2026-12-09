@@ -42,8 +42,8 @@ owner tests it and merges it; only then does the next one start.
 
 ## Milestone 4: `feat/gpu`
 
-- [ ] wgpu renderer, auto fallback and the `renderer` setting
-- [ ] Parity test against the CPU renderer within a tolerance
+- [x] wgpu renderer, auto fallback and the `renderer` setting
+- [x] Parity test against the CPU renderer within a tolerance
 
 ## Milestone 5: `feat/ipc-cli`
 

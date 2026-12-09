@@ -23,6 +23,7 @@ asciimural-ui = { path = "crates/ui" }
 asciimural-cli = { path = "crates/cli" }
 
 base64 = "0.23"
+bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4.6", features = ["derive"] }
 directories = "6"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
@@ -31,6 +32,9 @@ notify = { version = "9", default-features = false, features = ["macos_fsevent"]
 serde_json = "1"
 smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop"] }
 wayland-client = "0.31"
+raw-window-handle = "0.6"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "gles", "metal", "dx12"] }
+pollster = "1"
 xkbcommon = "0.8"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 fontdue = "0.9.5"
