@@ -1,0 +1,104 @@
+# Architecture
+
+How asciimural is put together. Decisions and their reasons are in
+[`docs/adr/`](docs/adr/). This file describes the target design; parts that
+are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
+
+## Process model
+
+```text
+ ┌──────────────┐   JSON lines over       ┌──────────────────────────┐
+ │ asciimural   │   Unix socket / named   │ asciimural daemon         │
+ │ (egui app)   │ ◄─────────────────────► │  owns the wallpaper       │
+ └──────────────┘        pipe             │  writes config.toml       │
+ ┌──────────────┐                         │  one surface per screen   │
+ │ asciimural   │ ◄─────────────────────► │                           │
+ │ set/next/... │                         └──────────────────────────┘
+ └──────────────┘
+```
+
+- One binary, three roles (`docs/adr/0004-one-binary.md`). With no arguments
+  it opens the app; `daemon` runs the wallpaper; other subcommands are the CLI.
+- The **daemon** is the only process that draws the wallpaper and the only one
+  that writes the config. It keeps running when the app closes.
+- The **app** and the **CLI** are clients. If the daemon isn't running they
+  say so and can start it.
+
+## Crates
+
+| crate | depends on | role |
+|---|---|---|
+| `core` | | grid, cells, `.asc` reader/writer, fill/fit layout, effects. Pure functions, no I/O. |
+| `render-cpu` | core | grid → RGBA pixels with fontdue and a glyph cache |
+| `render-gpu` | core | grid → GPU texture with wgpu: glyph atlas + one instance per cell |
+| `script` | core | loads a script's WASM module in wasmtime and calls it each frame |
+| `sdk` | | the script author's API; builds for `wasm32-unknown-unknown` |
+| `ipc` | | request/response/event types and the line framing |
+| `platform` | core | one module per desktop backend (Wayland, X11, GNOME, Windows, macOS), behind `cfg` |
+| `daemon` | core, renderers, script, ipc, platform | the background process |
+| `ui` | core, render-cpu/gpu, ipc | the egui app |
+| `cli` | daemon, ui, ipc | argument parsing (clap) and commands |
+| `asciimural` | cli | `main()` |
+
+## Data flow
+
+```text
+ .asc file ──► Wallpaper ──► Grid (per screen, per frame) ──► effects ──► renderer ──► surface
+                 │            ▲                                   ▲
+                 │            │ script: host calls the module     │ mouse position,
+                 │            │ with time, size, input            │ clicks (per screen)
+                 └ static / frames: pick frame by time × fps
+```
+
+1. **Load.** `core` parses the `.asc` file into a `Wallpaper`: header plus a
+   list of frames, or a WASM module.
+2. **Grid.** For each screen, the daemon computes the grid size from the
+   screen size and the character size. Static and frames wallpapers are
+   placed on it with fill or fit; scripts draw directly at the screen's grid
+   size.
+3. **Effects.** Glow, ripple and lens are pure functions
+   `(grid, input state, time) → grid`, so they work on every kind and every
+   platform.
+4. **Render.** The GPU renderer (or the CPU renderer as fallback) turns the
+   grid into pixels.
+5. **Present.** The platform backend puts the pixels on the screen's
+   wallpaper surface and tells the daemon when the next frame is wanted
+   (frame callbacks on Wayland, timers elsewhere).
+
+The app's previews use the same `core` code and a renderer, so a preview is
+exactly what the wallpaper will look like.
+
+## Frame scheduling and saving resources
+
+Each screen is scheduled at the wallpaper's fps, limited by the global cap and
+the battery limit. A screen covered by a fullscreen app, or a static wallpaper
+with no active effect, draws nothing. Mouse effects raise the rate while the
+mouse moves, then drop back.
+
+## IPC
+
+- Transport: a Unix socket (Linux, macOS) or a named pipe (Windows), via
+  `interprocess`, at a per-user path.
+- Framing: one JSON object per line, UTF-8.
+- Every message carries the protocol version (`asciimural_ipc::PROTOCOL_VERSION`).
+  A client with a different major version gets a clear error.
+- Requests: set wallpaper, next, pause/resume, list, status, get/set settings.
+  Events (pushed to the app): screen added/removed, wallpaper changed, fps.
+
+## Config
+
+- `config.toml` in the OS config folder (the `directories` crate), for example
+  `~/.config/asciimural/config.toml`.
+- The daemon watches the file and applies changes live. The app and CLI
+  change settings by asking the daemon, which writes the file.
+- A broken file is reported and the last good config stays in use.
+
+## Script host
+
+- Scripts are WASM modules built from Rust with `asciimural-sdk`.
+- The host gives them only: time, screen grid size, input events (mouse
+  always if declared; keyboard only under the rules in
+  `docs/adr/0010-input.md`) and a random seed. No WASI.
+- Limits: a memory cap and a per-frame time limit (epoch interruption or
+  fuel). A script that breaks a limit or traps is stopped and replaced by an
+  error wallpaper; the daemon keeps running.

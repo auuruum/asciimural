@@ -1,0 +1,6 @@
+/target/
+**/*.rs.bk
+*.pdb
+.DS_Store
+# local test output (golden-image failures write here)
+/target-test-output/

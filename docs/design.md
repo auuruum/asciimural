@@ -1,0 +1,250 @@
+# asciimural design
+
+This file is the source of truth for how the asciimural app looks and behaves.
+Every UI change must follow it. If something here is wrong or missing, change
+this file first in the same pull request, and say why.
+
+The approved mockups are in `docs/design/mockups/` (`Gallery`, `Screens`,
+`Customize`, `Settings`). They are HTML. Read them for exact values. They are a
+reference, not code to port: the app is built in egui.
+
+## Principles
+
+1. **The wallpapers are the interface.** Live previews are the biggest thing on
+   every screen. Chrome is quiet: black, grey and one accent.
+2. **The accent comes from the wallpaper.** The selected or active wallpaper's
+   color becomes the accent. Nothing else in the app is colored.
+3. **What you see is what you get.** Previews are rendered by the same code as
+   the real wallpaper (`asciimural-core`, plus a renderer). There are no fake
+   preview images.
+4. **No default egui look.** Every visible widget is styled or custom painted
+   to match this file. Reviewers reject stock egui sliders, combo arrows, frames
+   or fonts.
+5. **Dark only.** There is no light theme, and none is planned.
+6. **No AI-slop tropes.** No purple, no gradient washes, no glassmorphism, no
+   emoji, no left-border "callout" cards, no drop shadows on cards. The one
+   gradient allowed is the black scrim under text on the hero preview.
+
+## Tokens
+
+### Color
+
+| token | value | use |
+|---|---|---|
+| `bg` | `#050505` | window background |
+| `well` | `#000000` | preview wells, hero, screen diagram panel |
+| `surface-1` | `#0b0b0b` | settings section cards |
+| `surface-2` | `#111111` | segmented-control track (Customize) |
+| `surface-3` | `#141414` | small header buttons, segmented track (Settings) |
+| `selected` | `#262626` (Customize) / `#2e2e2e` (Settings) | active segment |
+| `hairline` | `#161616` | header bottom border, card borders, row dividers |
+| `border` | `#262626` | small button borders |
+| `ghost-bg` | `rgba(255,255,255,0.08)` | secondary button fill |
+| `ghost-border` | `rgba(255,255,255,0.16)` | secondary button border |
+| `switch-off` | `#2a2a2a` | switch track when off |
+| `text` | `#ededed` | primary text |
+| `text-2` | `#a8a8a8` | secondary text, breadcrumbs, meta |
+| `text-3` | `#8a8a8a` | captions, inactive tabs, hints |
+| `text-disabled` | `#5c5c5c` | disabled items (Playlists tab until built) |
+| `on-accent` | `#050505` | text and knobs on accent fills |
+| `accent` | dynamic | see below |
+
+**Accent rules**
+
+- Accent = the `accent` color declared in the selected wallpaper's `.asc`
+  header. If it has none, use its dominant foreground color.
+- Which wallpaper counts as "selected" on each screen:
+  - Library: the selected tile.
+  - Screens: the wallpaper on the selected monitor.
+  - Customize: the wallpaper being edited.
+  - Settings: the wallpaper on the primary monitor.
+- Fallback when nothing is selected: `#ededed`.
+- The accent must reach a contrast of 4.5:1 against `bg`. If it is darker,
+  lighten it in OKLCH until it passes. Text on accent fills is always
+  `on-accent`.
+- The accent is used only for:
+  - the active tab underline
+  - the "mural" half of the wordmark
+  - the status dot
+  - the primary button fill
+  - selection outlines
+  - switch-on tracks
+  - slider fill
+  - the selected wallpaper's name in sentences ("DP-1 is showing **Planet**")
+
+### Type
+
+Bundled fonts (both SIL OFL 1.1, license texts shipped in `assets/fonts/`):
+**Inter** (400, 500, 700, 800) for the interface, and **JetBrains Mono** (400,
+600) for ASCII, labels, the wordmark and technical values. Never rely on system
+fonts.
+
+| role | font | size / weight | notes |
+|---|---|---|---|
+| hero title | Inter | 44 / 800 | letter-spacing −0.02em |
+| page title | Inter | 32 / 800 | −0.02em (Settings, Screens sentence) |
+| detail title | Inter | 30 / 800 | Customize wallpaper name |
+| section title | Inter | 18 / 700 | "Library" |
+| body, tabs, rows | Inter | 14 / 500 (labels) or 400 | |
+| secondary | Inter | 13 / 400 | hints, buttons in tight spots |
+| overline | JetBrains Mono | 11–12 / 400 | UPPERCASE, letter-spacing +0.08em ("NOW ON DP-1 + DP-2", "PLAYBACK") |
+| meta | JetBrains Mono | 10–12 / 400 | kinds, monitor specs, paths, cell counts |
+| wordmark | JetBrains Mono | 14 / 600 | `ascii` in `text`, `mural` in accent |
+| ASCII previews | JetBrains Mono | per preview, line-height = font size | |
+
+### Space and shape
+
+- Header: height 56, horizontal padding 32, gap 28 between groups, gap 22
+  between tabs. A 1px `hairline` bottom border.
+- Page horizontal padding: 32. Vertical rhythm: 24 to 28 between blocks.
+- Library grid:
+  - columns: auto-fill, minimum tile width 300
+  - gaps: 20 vertical, 16 horizontal
+  - tile preview height 150
+- Screens wallpaper strip: minimum tile width 176, preview height 84.
+- Radii:
+  - hero and diagram panel: 10
+  - tiles and settings cards: 8–10
+  - buttons: 8
+  - segmented: outer 8, inner 6
+  - small header buttons: 6
+  - switches: full pill
+- Minimum hit target: 44px tall for primary actions. Segments and small
+  buttons are at least 34px.
+- Selection: a 2px accent outline, offset 3px from the preview, with no fill
+  change.
+- Focus: a 2px `text` outline, offset 2px, on every focusable element.
+
+## Components
+
+- **Header**:
+  - wordmark
+  - tabs: Library · Screens · Playlists · Settings. Playlists is disabled
+    (`text-disabled`) until that milestone. The active tab has
+    `text` + a 2px accent underline; inactive tabs are `text-3`.
+  - on the right: a status dot + text ("running on 3 screens", "paused"),
+    then a Pause/Resume button (`surface-3`, `border`)
+- **Hero** (Library):
+  - a full-width `well`, height 330, radius 10, showing the live preview of the
+    selected wallpaper
+  - a bottom scrim (`#000` → transparent) carrying:
+    - an overline: "NOW ON <screens>" or "NOT ON ANY SCREEN"
+    - the title (44/800)
+    - meta: kind · what it reacts to · fps
+    - a primary button, "Set on all screens"
+    - a ghost button, "Customize"
+- **Tile**:
+  - a live preview in a `well` (radius 8)
+  - under it: the name (Inter 600) on the left, the kind in mono `text-3` on
+    the right
+  - selected: an accent outline. No hover lift and no shadow.
+  - a hover brightens the name to `#fff`
+- **Filter pills**: All · Static · Frames · Script. Each is a text button; the
+  active one gets `#1c1c1c` fill + `text`.
+- **Primary button**: accent fill, `on-accent` 700 text, radius 8, 44 tall.
+- **Ghost button**: `ghost-bg` fill, `ghost-border`, `text` 500, radius 8.
+- **Segmented control**:
+  - a track (`surface-2` or `surface-3`, radius 8, padding 4)
+  - segments are radius 6; the active one gets the `selected` fill + `text`,
+    inactive ones `text-3`
+- **Switch**: 44×26 pill, accent when on, `switch-off` when off, knob 18px
+  `on-accent`. The whole row is the label; the switch has an accessible name.
+- **Slider**:
+  - a thin track; the filled part is accent
+  - the value is shown on the right of the label row in mono `text-2`
+    ("10 px", "30 fps")
+- **Settings section**:
+  - a mono overline title
+  - a `surface-1` card, radius 10, 1px `hairline` border, padding 0 20
+  - rows separated by `hairline`, padding 14 0
+  - each row: label (500) + hint (13, `text-3`) on the left, the control on
+    the right, wrapping under on narrow widths
+- **Screen diagram** (Screens):
+  - a `well` panel showing the real monitor arrangement from the compositor or
+    OS, scaled to fit, with gaps of about 10px between screens
+  - each screen shows its live wallpaper
+  - the selected screen gets an accent outline (offset 4)
+  - a mono label under each screen
+  - caption: "ARRANGED AS IN YOUR COMPOSITOR · CLICK A SCREEN"
+- **Breadcrumb**: mono 12 UPPERCASE `text-3`, for example
+  `← LIBRARY / FIRE / CUSTOMIZE`.
+
+## Screens
+
+1. **Library** (home):
+   - header, then hero, then "Library" + count + filter pills, then the tile
+     grid
+   - clicking a tile selects it (hero and accent update)
+   - double-click or Enter opens Customize
+   - dropping `.asc` files onto the window imports them
+2. **Screens**:
+   - the screen diagram, then a sentence "<SCREEN> is showing <Wallpaper>"
+     (title size) with "Use on all screens" (ghost) and "Customize" (primary)
+   - then the wallpaper strip; clicking a tile assigns it to the selected
+     screen
+   - each tile shows which screens use it (mono, `text-3`)
+3. **Customize**:
+   - a breadcrumb, then a large live preview on the left that reacts
+     instantly to every control
+   - under the preview, a mono caption: the target screen and resolution,
+     and the resulting grid ("320 × 108 CELLS · 30 FPS")
+   - the right column (320–380 wide), in this order:
+     - wallpaper name and description
+     - TEXT: character size slider (6–24 px) and frame rate slider (1–60)
+     - LAYOUT · COLOR: Fill/Fit, then Wallpaper colors / One color, then
+       background swatches
+     - EFFECTS · PERMISSIONS: switches for Glow, Ripple and Lens, and
+       Keyboard input (off by default, with the focus-only hint)
+     - at the bottom: "Apply to <screen>" (primary) and "Reset" (ghost)
+4. **Settings**:
+   - a centered column, max width 780
+   - "Settings" title, then the subtitle "Changes apply instantly. The daemon
+     never restarts."
+   - sections:
+     - PLAYBACK: pause behind fullscreen apps, save battery, frame rate cap
+       (30/60/120/144)
+     - RENDERING: Auto/GPU/CPU, with a hint that changes per choice
+     - MOUSE · KEYBOARD: Desktop/Everywhere/Off, with a hint per choice; allow
+       keyboard input
+     - SYSTEM: start at login, tray icon, config file path + "Open folder"
+5. **Playlists**: no design yet. Design it, get approval, and add it here
+   before building it.
+
+## Behavior
+
+- Window: default 1280×800, minimum 960×640. The grid reflows, and side
+  columns wrap under the main column on narrow windows.
+- Previews animate at the wallpaper's fps, capped at 30 in the app. They stop
+  completely when the window is hidden or minimized: this was measured at about
+  0% CPU with egui, and it must stay that way.
+- Only previews that are on screen are rendered.
+- Every change in the app is sent to the daemon immediately and saved to the
+  config. There is no Save button anywhere.
+- No modal dialogs except to confirm deleting a wallpaper.
+- No animations longer than 150ms. Selection and hover changes are instant
+  or 100ms fades.
+- Keyboard:
+  - Tab and arrow keys move through tiles
+  - Enter opens Customize; Esc goes back
+  - Ctrl+1 to Ctrl+4 switch tabs
+  - Space pauses and resumes
+- Accessibility: AccessKit stays enabled, every control has a name, and text
+  contrast is at least 4.5:1 (disabled items excepted).
+
+## egui implementation notes
+
+- Fonts: load both fonts from `include_bytes!` at startup. Proportional family
+  = Inter, Monospace family = JetBrains Mono.
+- Set `Visuals` completely from the tokens above (panel fill, window fill,
+  widget colors, selection color = accent, corner radii, strokes). Then
+  custom paint the tile, switch, segmented control, slider and header tabs,
+  because egui's single `Visuals` can't express them. The ui-spike showed this
+  takes about 150 lines.
+- The accent is recomputed each frame from the current selection and pushed
+  into the style.
+- Previews:
+  - use the shared renderer (CPU renderer into a texture, or the GPU renderer
+    through an egui wgpu paint callback)
+  - never re-lay out text strings every frame for large previews
+- UI picture tests use `egui_kittest`. Each screen has a snapshot test at
+  1280×800, so UI changes show up as image diffs in pull requests.

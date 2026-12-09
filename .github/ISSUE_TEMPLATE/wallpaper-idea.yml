@@ -1,0 +1,30 @@
+name: Wallpaper idea
+description: Suggest a built-in wallpaper or an effect.
+labels: [wallpaper]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: The idea
+      description: What does it look like, and how does it move?
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - static
+        - frames
+        - script
+        - not sure
+  - type: textarea
+    id: input
+    attributes:
+      label: Reaction to input
+      description: Should it react to the mouse? (Keyboard input is off by default and only works while the desktop has focus.)
+  - type: textarea
+    id: refs
+    attributes:
+      label: References
+      description: Sketches, ASCII art you made, links. Only share art you have the right to share.

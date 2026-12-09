@@ -1,0 +1,27 @@
+# Architecture decision records
+
+One file per decision: Context, Decision, Consequences. To change a decision,
+add a new ADR that supersedes the old one and mark the old one
+"superseded by NNNN". Don't rewrite history.
+
+| # | Decision |
+|---|---|
+| [0001](0001-name.md) | Name: asciimural |
+| [0002](0002-license.md) | License: MIT only |
+| [0003](0003-language.md) | Language: Rust stable, edition 2024 |
+| [0004](0004-one-binary.md) | One binary |
+| [0005](0005-process-model.md) | Process model: daemon plus clients over local IPC |
+| [0006](0006-workspace-crates.md) | Workspace crates |
+| [0007](0007-asc-format.md) | One wallpaper format: .asc |
+| [0008](0008-wasm-scripts.md) | Scripts are Rust compiled to WebAssembly, run by wasmtime |
+| [0009](0009-script-sandbox.md) | Script sandbox |
+| [0010](0010-input.md) | Input for scripts and effects; keyboard off by default |
+| [0011](0011-rendering.md) | Rendering: wgpu, with a CPU fallback |
+| [0012](0012-saving-resources.md) | Saving resources |
+| [0013](0013-config.md) | Config: one TOML file, applied live |
+| [0014](0014-autostart-tray.md) | Autostart and tray |
+| [0015](0015-ui-egui.md) | UI: egui, following docs/design.md |
+| [0016](0016-platform-tiers.md) | Platforms and tiers |
+| [0017](0017-picture-tests.md) | Picture tests |
+| [0018](0018-git-workflow.md) | Git workflow |
+| [0019](0019-not-now.md) | Not now: publishing and releases |

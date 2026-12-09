@@ -1,0 +1,78 @@
+# Roadmap
+
+Each milestone is one branch and one pull request. After each pull request the
+owner tests it and merges it; only then does the next one start.
+
+## Milestone 0: repository
+
+- [x] Workspace with all crates, binary with help and subcommand stubs
+- [x] Bundled fonts with licenses
+- [x] Docs, ADRs, design, platform notes, `.asc` format spec
+- [x] CI on Linux, Windows and macOS
+
+## Milestone 1: `feat/core`
+
+- [ ] Grid and cells (character, foreground, background)
+- [ ] `.asc` reader and writer for `static` and `frames`
+- [ ] Fill/fit layout
+- [ ] Effects as pure functions: glow, ripple, lens
+- [ ] CPU renderer
+- [ ] `asciimural render`
+- [ ] Golden-image tests
+- [ ] Example `static` and `frames` wallpapers in `examples/`
+
+## Milestone 2: `feat/wayland`
+
+- [ ] `asciimural daemon` on layer-shell compositors, every output, hotplug
+- [ ] Frame scheduling at the wallpaper's fps
+- [ ] Mouse effects, including click-through mode
+- [ ] Config load and live reload
+- [ ] Fullscreen pause and battery saving
+- [ ] systemd user unit and autostart docs
+
+## Milestone 3: `feat/scripts`
+
+- [ ] `sdk`, the wasmtime host and the sandbox
+- [ ] Input events and the keyboard permission flow
+- [ ] `asciimural build`
+- [ ] `planet` and `fire` as script examples
+- [ ] Golden tests at fixed times
+- [ ] Crash/timeout test: the daemon survives a bad script
+
+## Milestone 4: `feat/gpu`
+
+- [ ] wgpu renderer, auto fallback and the `renderer` setting
+- [ ] Parity test against the CPU renderer within a tolerance
+
+## Milestone 5: `feat/ipc-cli`
+
+- [ ] IPC protocol and the CLI commands
+- [ ] `status`: each screen, its wallpaper, the renderer and the fps
+
+## Milestone 6: `feat/ui`
+
+- [ ] The egui app per `docs/design.md`: Library, Screens, Customize, Settings
+- [ ] `.asc` import by drag and drop
+- [ ] Tray icon
+- [ ] `egui_kittest` snapshot tests for each screen
+- [ ] Owner approves the look on their machine
+
+**First working version**: runs on Hyprland, KDE and COSMIC. Update the README
+quick start and this roadmap.
+
+## After the first version
+
+Same workflow, one prompt each:
+
+- [ ] GNOME fallback
+- [ ] Windows 10/11
+- [ ] macOS
+- [ ] X11
+- [ ] Image/GIF import
+- [ ] Playlists (design and approve in `docs/design.md` first)
+
+## v2 ideas (not planned)
+
+- One wallpaper spanning all screens
+- A built-in script editor with live preview
+- Online sharing

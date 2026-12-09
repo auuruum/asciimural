@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/auuruum/asciimural"
+publish = false
+
+[workspace.dependencies]
+asciimural-core = { path = "crates/core" }
+asciimural-render-cpu = { path = "crates/render-cpu" }
+asciimural-render-gpu = { path = "crates/render-gpu" }
+asciimural-script = { path = "crates/script" }
+asciimural-sdk = { path = "crates/sdk" }
+asciimural-ipc = { path = "crates/ipc" }
+asciimural-platform = { path = "crates/platform" }
+asciimural-daemon = { path = "crates/daemon" }
+asciimural-ui = { path = "crates/ui" }
+asciimural-cli = { path = "crates/cli" }
+
+clap = { version = "4.6", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "thin"

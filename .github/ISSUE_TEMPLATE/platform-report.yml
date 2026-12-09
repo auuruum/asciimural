@@ -1,0 +1,51 @@
+name: Platform report
+description: Tell us how asciimural runs on your desktop (works or not).
+labels: [platform]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. Reports from real machines decide what we call supported.
+        Please follow the checklist for your desktop in `docs/platforms.md`.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Desktop
+      options:
+        - Hyprland
+        - sway
+        - niri
+        - KDE Plasma (Wayland)
+        - COSMIC
+        - GNOME
+        - X11 (say which window manager below)
+        - Windows 10
+        - Windows 11
+        - macOS
+        - Other (say below)
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: OS, desktop/compositor, GPU and driver, asciimural commit.
+    validations:
+      required: true
+  - type: input
+    id: monitors
+    attributes:
+      label: Monitors
+      placeholder: "3: 1920x1080 portrait, 2560x1440 @ 360 Hz, ..."
+  - type: textarea
+    id: checklist
+    attributes:
+      label: Checklist results
+      description: Paste the checklist from docs/platforms.md and tick what worked.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes, CPU use, logs
+      render: text

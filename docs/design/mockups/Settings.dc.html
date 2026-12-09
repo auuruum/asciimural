@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>asciimural · Settings</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700;800&amp;family=JetBrains+Mono:wght@400;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#050505}
+a{color:#ededed;text-decoration:none}a:hover{color:#fff}
+button{font:inherit;cursor:pointer}
+button:focus-visible,a:focus-visible{outline:2px solid #ededed;outline-offset:2px}
+</style>
+</helmet>
+<div style="min-height: 1100px; background: #050505; color: #ededed; font-family: Inter, system-ui, sans-serif; font-size: 14px; display: flex; flex-direction: column">
+
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 28px; padding: 0 32px; height: 56px; border-bottom: 1px solid #161616">
+    <span style="font-family: 'JetBrains Mono', monospace; font-weight: 600; font-size: 14px; letter-spacing: 0.02em">ascii<span style="color: {{accent}}">mural</span></span>
+    <nav style="display: flex; gap: 22px; align-self: stretch">
+      <a href="Gallery.dc.html" style="display: flex; align-items: center; border-bottom: 2px solid transparent; color: #8a8a8a; font-weight: 500">Library</a>
+      <a href="Screens.dc.html" style="display: flex; align-items: center; border-bottom: 2px solid transparent; color: #8a8a8a; font-weight: 500">Screens</a>
+      <span style="display: flex; align-items: center; color: #5c5c5c; font-weight: 500">Playlists</span>
+      <a href="Settings.dc.html" style="display: flex; align-items: center; border-bottom: 2px solid {{accent}}; color: #ededed; font-weight: 500">Settings</a>
+    </nav>
+    <span style="margin-left: auto; display: flex; align-items: center; gap: 14px; font-size: 13px; color: #9a9a9a">
+      <span><span style="color: {{accent}}">●</span> running on 3 screens</span>
+      <button style="background: #141414; color: #ededed; border: 1px solid #262626; border-radius: 6px; padding: 7px 14px; font-size: 13px">Pause</button>
+    </span>
+  </header>
+
+  <main style="width: 100%; max-width: 780px; box-sizing: border-box; margin: 0 auto; padding: 36px 24px 48px; display: flex; flex-direction: column; gap: 28px">
+    <div>
+      <h1 style="margin: 0; font-size: 32px; font-weight: 800; letter-spacing: -0.02em">Settings</h1>
+      <div style="color: #a8a8a8; margin-top: 6px">Changes apply instantly. The daemon never restarts.</div>
+    </div>
+
+    <sc-for list="{{sections}}" as="sec" hint-placeholder-count="4">
+      <section style="display: flex; flex-direction: column; gap: 8px">
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #8a8a8a; letter-spacing: 0.08em">{{sec.title}}</span>
+        <div style="background: #0b0b0b; border: 1px solid #161616; border-radius: 10px; padding: 0 20px">
+          <sc-for list="{{sec.rows}}" as="r" hint-placeholder-count="3">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; padding: 14px 0; border-bottom: 1px solid {{r.line}}">
+              <span style="flex: 1 1 260px; display: flex; flex-direction: column; gap: 3px">
+                <span style="font-weight: 500">{{r.label}}</span>
+                <span style="font-size: 13px; color: #8a8a8a">{{r.hint}}</span>
+              </span>
+              <sc-if value="{{r.isSwitch}}" hint-placeholder-val="{{true}}">
+                <button onClick="{{r.flip}}" role="switch" aria-checked="{{r.on}}" aria-label="{{r.label}}" style="flex: none; width: 44px; height: 26px; border-radius: 13px; background: {{r.track}}; border: 0; display: flex; align-items: center; justify-content: {{r.side}}; padding: 0 4px"><span style="width: 18px; height: 18px; border-radius: 50%; background: #050505; display: block"></span></button>
+              </sc-if>
+              <sc-if value="{{r.isSeg}}" hint-placeholder-val="{{false}}">
+                <span style="flex: none; display: flex; gap: 4px; background: #141414; border-radius: 8px; padding: 4px">
+                  <sc-for list="{{r.opts}}" as="o" hint-placeholder-count="3">
+                    <button onClick="{{o.pick}}" style="background: {{o.bg}}; color: {{o.fg}}; border: 0; border-radius: 6px; padding: 0 14px; min-height: 34px; font-size: 13px; font-weight: 500">{{o.label}}</button>
+                  </sc-for>
+                </span>
+              </sc-if>
+              <sc-if value="{{r.isPath}}" hint-placeholder-val="{{false}}">
+                <span style="flex: none; display: flex; align-items: center; gap: 12px">
+                  <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #c8c8c8">{{r.path}}</span>
+                  <button style="background: rgba(255,255,255,0.08); color: #ededed; border: 1px solid rgba(255,255,255,0.16); border-radius: 8px; padding: 0 14px; min-height: 34px; font-size: 13px">{{r.action}}</button>
+                </span>
+              </sc-if>
+            </div>
+          </sc-for>
+        </div>
+      </section>
+    </sc-for>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1100}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { fullscreen: true, battery: true, cap: '60', renderer: 'Auto', mouse: 'Desktop', kbd: false, login: true, tray: true };
+  }
+  renderVals() {
+    const s = this.state; const accent = '#8dc5ff';
+    const sw = (k, label, hint) => ({ isSwitch: true, isSeg: false, isPath: false, label, hint, on: s[k] ? 'true' : 'false', track: s[k] ? accent : '#2a2a2a', side: s[k] ? 'flex-end' : 'flex-start', flip: () => this.setState({ [k]: !s[k] }) });
+    const seg = (k, label, hint, opts) => ({ isSwitch: false, isSeg: true, isPath: false, label, hint, opts: opts.map((v) => ({ label: v, bg: s[k] === v ? '#2e2e2e' : 'transparent', fg: s[k] === v ? '#ededed' : '#8a8a8a', pick: () => this.setState({ [k]: v }) })) });
+    const path = (label, hint, p, action) => ({ isSwitch: false, isSeg: false, isPath: true, label, hint, path: p, action });
+    const rendererHint = { Auto: 'Uses the GPU, falls back to CPU if it fails', GPU: 'Vulkan, Metal or DirectX. Errors if unavailable', CPU: 'Slower on big screens, works everywhere' }[s.renderer];
+    const mouseHint = { Desktop: 'Effects react while the cursor is over bare desktop', Everywhere: 'Also reacts over windows, where the platform allows', Off: 'Clicks pass through to desktop widgets below' }[s.mouse];
+    const line = (rows) => rows.map((r, i) => ({ ...r, line: i === rows.length - 1 ? 'transparent' : '#161616' }));
+    return {
+      accent,
+      sections: [
+        { title: 'PLAYBACK', rows: line([
+          sw('fullscreen', 'Pause behind fullscreen apps', 'Stops drawing when a game or video covers the screen'),
+          sw('battery', 'Save battery', 'Drops to 10 fps when unplugged'),
+          seg('cap', 'Frame rate cap', 'Upper limit for every screen', ['30', '60', '120', '144'])
+        ]) },
+        { title: 'RENDERING', rows: line([
+          seg('renderer', 'Renderer', rendererHint, ['Auto', 'GPU', 'CPU'])
+        ]) },
+        { title: 'MOUSE · KEYBOARD', rows: line([
+          seg('mouse', 'Mouse reacts', mouseHint, ['Desktop', 'Everywhere', 'Off']),
+          sw('kbd', 'Allow keyboard input', 'Wallpapers that ask can read keys only while the desktop itself is focused. Off by default.')
+        ]) },
+        { title: 'SYSTEM', rows: line([
+          sw('login', 'Start at login', 'Runs the wallpaper daemon when you sign in'),
+          sw('tray', 'Tray icon', 'Pause, next and settings from the tray'),
+          path('Config file', 'Plain TOML, safe to edit by hand', '~/.config/asciimural/config.toml', 'Open folder')
+        ]) }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+[package]
+name = "asciimural"
+description = "Live ASCII wallpapers for every desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+asciimural-cli.workspace = true
+
+[lints]
+workspace = true

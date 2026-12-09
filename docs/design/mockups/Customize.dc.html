@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>asciimural · Customize wallpaper</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700;800&amp;family=JetBrains+Mono:wght@400;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#050505}
+a{color:#ededed;text-decoration:none}a:hover{color:#fff}
+button{font:inherit;cursor:pointer}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #ededed;outline-offset:2px}
+</style>
+</helmet>
+<div style="min-height: 920px; background: #050505; color: #ededed; font-family: Inter, system-ui, sans-serif; font-size: 14px; display: flex; flex-direction: column">
+
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 28px; padding: 0 32px; height: 56px; border-bottom: 1px solid #161616">
+    <span style="font-family: 'JetBrains Mono', monospace; font-weight: 600; font-size: 14px; letter-spacing: 0.02em">ascii<span style="color: {{accent}}">mural</span></span>
+    <nav style="display: flex; gap: 22px; align-self: stretch">
+      <a href="Gallery.dc.html" style="display: flex; align-items: center; border-bottom: 2px solid {{accent}}; color: #ededed; font-weight: 500">Library</a>
+      <a href="Screens.dc.html" style="display: flex; align-items: center; border-bottom: 2px solid transparent; color: #8a8a8a; font-weight: 500">Screens</a>
+      <span style="display: flex; align-items: center; color: #5c5c5c; font-weight: 500">Playlists</span>
+      <a href="Settings.dc.html" style="display: flex; align-items: center; border-bottom: 2px solid transparent; color: #8a8a8a; font-weight: 500">Settings</a>
+    </nav>
+    <span style="margin-left: auto; font-size: 13px; color: #9a9a9a"><span style="color: {{accent}}">●</span> running on 3 screens</span>
+  </header>
+
+  <div style="display: flex; align-items: baseline; gap: 10px; padding: 22px 32px 16px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #8a8a8a; letter-spacing: 0.06em">
+    <a href="Gallery.dc.html" style="color: #a8a8a8">← LIBRARY</a><span>/</span><span style="color: #ededed">FIRE</span><span>/</span><span>CUSTOMIZE</span>
+  </div>
+
+  <div style="display: flex; flex-wrap: wrap; gap: 28px; padding: 0 32px 36px; flex: 1">
+    <section style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 12px">
+      <div style="height: 470px; background: {{bg}}; border-radius: 10px; overflow: hidden; display: flex; align-items: center; justify-content: center">
+        <span style="display: block; white-space: pre; font-family: 'JetBrains Mono', monospace; font-size: {{fs}}px; line-height: {{fs}}px; color: {{fg}}; max-width: {{artW}}; max-height: {{artH}}; overflow: hidden">{{art}}</span>
+      </div>
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #8a8a8a; letter-spacing: 0.06em">
+        <span>LIVE PREVIEW · DP-1 · 1920×1080, SCALED</span>
+        <span>{{gridInfo}}</span>
+      </div>
+    </section>
+
+    <aside style="flex: 1 1 320px; max-width: 380px; display: flex; flex-direction: column; gap: 22px">
+      <div>
+        <div style="font-size: 30px; font-weight: 800; letter-spacing: -0.02em">Fire</div>
+        <div style="color: #a8a8a8; margin-top: 2px">Live script · click the desktop to stoke it</div>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 14px">
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #8a8a8a; letter-spacing: 0.08em">TEXT</span>
+        <label style="display: flex; flex-direction: column; gap: 6px">
+          <span style="display: flex; justify-content: space-between"><span>Character size</span><span style="font-family: 'JetBrains Mono', monospace; color: #a8a8a8">{{fs}} px</span></span>
+          <input type="range" min="6" max="24" value="{{fs}}" onChange="{{setFs}}" style="accent-color: {{accent}}; width: 100%">
+        </label>
+        <label style="display: flex; flex-direction: column; gap: 6px">
+          <span style="display: flex; justify-content: space-between"><span>Frame rate</span><span style="font-family: 'JetBrains Mono', monospace; color: #a8a8a8">{{fps}} fps</span></span>
+          <input type="range" min="1" max="60" value="{{fps}}" onChange="{{setFps}}" style="accent-color: {{accent}}; width: 100%">
+        </label>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 10px">
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #8a8a8a; letter-spacing: 0.08em">LAYOUT · COLOR</span>
+        <div style="display: flex; gap: 4px; background: #111; border-radius: 8px; padding: 4px">
+          <sc-for list="{{modes}}" as="md" hint-placeholder-count="2">
+            <button onClick="{{md.pick}}" style="flex: 1; background: {{md.bg}}; color: {{md.fg}}; border: 0; border-radius: 6px; min-height: 36px; font-size: 13px; font-weight: 500">{{md.label}}</button>
+          </sc-for>
+        </div>
+        <div style="display: flex; gap: 4px; background: #111; border-radius: 8px; padding: 4px">
+          <sc-for list="{{colorModes}}" as="cm" hint-placeholder-count="2">
+            <button onClick="{{cm.pick}}" style="flex: 1; background: {{cm.bg}}; color: {{cm.fg}}; border: 0; border-radius: 6px; min-height: 36px; font-size: 13px; font-weight: 500">{{cm.label}}</button>
+          </sc-for>
+        </div>
+        <div style="display: flex; gap: 10px; align-items: center">
+          <span style="font-size: 13px; color: #a8a8a8; width: 92px">Background</span>
+          <sc-for list="{{bgs}}" as="b" hint-placeholder-count="4">
+            <button onClick="{{b.pick}}" aria-label="{{b.name}}" style="width: 30px; height: 30px; border-radius: 50%; background: {{b.hex}}; border: 1px solid #333; outline: 2px solid {{b.ring}}; outline-offset: 2px; padding: 0"></button>
+          </sc-for>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 2px">
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #8a8a8a; letter-spacing: 0.08em; margin-bottom: 6px">EFFECTS · PERMISSIONS</span>
+        <sc-for list="{{switches}}" as="sw" hint-placeholder-count="4">
+          <button onClick="{{sw.flip}}" role="switch" aria-checked="{{sw.on}}" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; background: none; border: 0; padding: 9px 0; color: inherit; text-align: left">
+            <span style="display: flex; flex-direction: column; gap: 2px"><span>{{sw.label}}</span><span style="font-size: 12px; color: #8a8a8a">{{sw.hint}}</span></span>
+            <span style="flex: none; width: 40px; height: 24px; border-radius: 12px; background: {{sw.track}}; display: flex; align-items: center; justify-content: {{sw.side}}; padding: 0 3px; box-sizing: border-box"><span style="width: 18px; height: 18px; border-radius: 50%; background: #050505; display: block"></span></span>
+          </button>
+        </sc-for>
+      </div>
+
+      <div style="display: flex; gap: 10px; margin-top: auto">
+        <button style="flex: 1; background: {{accent}}; color: #050505; border: 0; border-radius: 8px; min-height: 44px; font-weight: 700">Apply to DP-1</button>
+        <button onClick="{{reset}}" style="background: rgba(255,255,255,0.08); color: #ededed; border: 1px solid rgba(255,255,255,0.16); border-radius: 8px; padding: 0 18px; min-height: 44px; font-weight: 500">Reset</button>
+      </div>
+    </aside>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":920}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = this.defaults();
+    this.state.t = 0;
+  }
+  defaults() { return { fs: 10, fps: 30, mode: 'Fill', color: 'Wallpaper colors', bg: '#000000', glow: true, ripple: true, lens: false, kbd: false }; }
+  componentDidMount() { this.tick(); }
+  componentWillUnmount() { clearTimeout(this.timer); }
+  tick() { this.timer = setTimeout(() => { this.setState({ t: this.state.t + 2.7 / this.state.fps }); this.tick(); }, 1000 / this.state.fps); }
+  hash(x, y) { const h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return h - Math.floor(h); }
+  fire(cols, rows, t) {
+    const R = ' .:-=+*#%@'; const out = [];
+    for (let y = 0; y < rows; y++) {
+      let s = '';
+      for (let x = 0; x < cols; x++) {
+        const h = (rows - y) / rows; const fx = x * 40 / cols, fy = y * 14 / rows;
+        const v = 1.15 - h * 1.5 + 0.35 * Math.sin(fx * 0.35 + t * 5 + fy * 0.5) * Math.sin(fx * 0.17 - t * 3) + 0.15 * this.hash(x, Math.floor(t * 8) + y);
+        s += R[Math.max(0, Math.min(9, Math.floor(v * 9.99)))];
+      }
+      out.push(s);
+    }
+    return out.join('\n');
+  }
+  renderVals() {
+    const s = this.state; const accent = '#ff9d4d';
+    const scale = s.mode === 'Fit' ? 0.72 : 1;
+    const cols = Math.floor(900 * scale / (s.fs * 0.6)), rows = Math.floor(470 * scale / s.fs);
+    const flip = (k) => () => this.setState({ [k]: !s[k] });
+    const seg = (cur, v, key) => ({ label: v, bg: cur === v ? '#262626' : 'transparent', fg: cur === v ? '#ededed' : '#8a8a8a', pick: () => this.setState({ [key]: v }) });
+    const sw = (k, label, hint) => ({ label, hint, on: s[k] ? 'true' : 'false', track: s[k] ? accent : '#2a2a2a', side: s[k] ? 'flex-end' : 'flex-start', flip: flip(k) });
+    return {
+      accent, fs: s.fs, fps: s.fps, bg: s.bg,
+      fg: s.color === 'One color' ? '#ededed' : accent,
+      art: this.fire(cols, rows, s.t),
+      artW: s.mode === 'Fit' ? '72%' : '100%', artH: s.mode === 'Fit' ? '72%' : '100%',
+      gridInfo: Math.round(1920 / (s.fs * 0.6)) + ' × ' + Math.round(1080 / s.fs) + ' CELLS · ' + s.fps + ' FPS',
+      setFs: (e) => this.setState({ fs: Number(e.target.value) }),
+      setFps: (e) => this.setState({ fps: Number(e.target.value) }),
+      modes: ['Fill', 'Fit'].map((v) => seg(s.mode, v, 'mode')),
+      colorModes: ['Wallpaper colors', 'One color'].map((v) => seg(s.color, v, 'color')),
+      bgs: [['Black', '#000000'], ['Ink', '#0b0d14'], ['Graphite', '#161616'], ['Ember', '#140904']].map(([name, hex]) => ({ name, hex, ring: s.bg === hex ? accent : 'transparent', pick: () => this.setState({ bg: hex }) })),
+      switches: [
+        sw('glow', 'Glow', 'Brightens characters under the cursor'),
+        sw('ripple', 'Ripple', 'Clicks send a shockwave'),
+        sw('lens', 'Lens', 'Magnifies around the cursor'),
+        sw('kbd', 'Keyboard input', 'Only while the desktop itself is focused')
+      ],
+      reset: () => this.setState(this.defaults())
+    };
+  }
+}
+</script>
+</body>
+</html>
