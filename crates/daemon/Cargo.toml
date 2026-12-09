@@ -13,3 +13,9 @@ workspace = true
 
 [dependencies]
 asciimural-platform.workspace = true
+asciimural-core.workspace = true
+asciimural-render-cpu.workspace = true
+directories.workspace = true
+env_logger.workspace = true
+log.workspace = true
+notify.workspace = true

@@ -24,12 +24,12 @@ owner tests it and merges it; only then does the next one start.
 
 ## Milestone 2: `feat/wayland`
 
-- [ ] `asciimural daemon` on layer-shell compositors, every output, hotplug
-- [ ] Frame scheduling at the wallpaper's fps
-- [ ] Mouse effects, including click-through mode
-- [ ] Config load and live reload
-- [ ] Fullscreen pause and battery saving
-- [ ] systemd user unit and autostart docs
+- [x] `asciimural daemon` on layer-shell compositors, every output, hotplug
+- [x] Frame scheduling at the wallpaper's fps
+- [x] Mouse effects, including click-through mode
+- [x] Config load and live reload
+- [x] Fullscreen pause and battery saving
+- [x] systemd user unit and autostart docs
 
 ## Milestone 3: `feat/scripts`
 

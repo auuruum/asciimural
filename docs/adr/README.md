@@ -25,3 +25,4 @@ add a new ADR that supersedes the old one and mark the old one
 | [0017](0017-picture-tests.md) | Picture tests |
 | [0018](0018-git-workflow.md) | Git workflow |
 | [0019](0019-not-now.md) | Not now: publishing and releases |
+| [0020](0020-fullscreen-detection.md) | Fullscreen detection on layer-shell compositors |

@@ -105,6 +105,67 @@ impl Canvas {
         }
     }
 
+    /// The canvas as a drawing target.
+    pub fn target(&mut self) -> Target<'_> {
+        Target {
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            pixels: &mut self.pixels,
+        }
+    }
+
+    /// The image as RGBA bytes.
+    pub fn to_rgba(&self) -> Vec<u8> {
+        match self.format {
+            PixelFormat::Rgba => self.pixels.clone(),
+            PixelFormat::Bgra => {
+                let mut v = self.pixels.clone();
+                for p in v.as_chunks_mut::<4>().0 {
+                    p.swap(0, 2);
+                }
+                v
+            }
+        }
+    }
+
+    /// Encodes the canvas as an 8-bit RGBA PNG.
+    pub fn write_png(&self, out: impl Write) -> Result<(), String> {
+        let mut enc = png::Encoder::new(out, self.width, self.height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().map_err(|e| e.to_string())?;
+        w.write_image_data(&self.to_rgba())
+            .map_err(|e| e.to_string())?;
+        w.finish().map_err(|e| e.to_string())
+    }
+}
+
+/// Pixels owned by someone else, such as a Wayland shared-memory buffer:
+/// rows of `width` pixels, 4 bytes each, with no padding between rows.
+pub struct Target<'a> {
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    pixels: &'a mut [u8],
+}
+
+impl<'a> Target<'a> {
+    /// `None` unless `pixels` is exactly `width × height × 4` bytes.
+    pub fn new(
+        pixels: &'a mut [u8],
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+    ) -> Option<Target<'a>> {
+        (pixels.len() == width as usize * height as usize * 4).then_some(Target {
+            width,
+            height,
+            format,
+            pixels,
+        })
+    }
+
     fn bytes(&self, c: Rgb) -> [u8; 4] {
         match self.format {
             PixelFormat::Rgba => [c.r, c.g, c.b, 255],
@@ -135,31 +196,6 @@ impl Canvas {
                 *p = px;
             }
         }
-    }
-
-    /// The image as RGBA bytes.
-    pub fn to_rgba(&self) -> Vec<u8> {
-        match self.format {
-            PixelFormat::Rgba => self.pixels.clone(),
-            PixelFormat::Bgra => {
-                let mut v = self.pixels.clone();
-                for p in v.as_chunks_mut::<4>().0 {
-                    p.swap(0, 2);
-                }
-                v
-            }
-        }
-    }
-
-    /// Encodes the canvas as an 8-bit RGBA PNG.
-    pub fn write_png(&self, out: impl Write) -> Result<(), String> {
-        let mut enc = png::Encoder::new(out, self.width, self.height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut w = enc.write_header().map_err(|e| e.to_string())?;
-        w.write_image_data(&self.to_rgba())
-            .map_err(|e| e.to_string())?;
-        w.finish().map_err(|e| e.to_string())
     }
 }
 
@@ -198,6 +234,17 @@ impl Renderer {
         placement: &Placement,
         background: Rgb,
         canvas: &mut Canvas,
+    ) {
+        self.draw_into(grid, placement, background, &mut canvas.target());
+    }
+
+    /// Like [`Renderer::draw`], into pixels owned by someone else.
+    pub fn draw_into(
+        &mut self,
+        grid: &Grid,
+        placement: &Placement,
+        background: Rgb,
+        canvas: &mut Target<'_>,
     ) {
         canvas.fill(background);
         if self.glyphs.len() > Self::CACHE_LIMIT {
@@ -244,7 +291,7 @@ impl Renderer {
 }
 
 /// Blends `fg` into the canvas through the glyph's coverage.
-fn blend(canvas: &mut Canvas, g: &Glyph, gx: i32, gy: i32, fg: Rgb) {
+fn blend(canvas: &mut Target<'_>, g: &Glyph, gx: i32, gy: i32, fg: Rgb) {
     let (cw, ch) = (canvas.width as i32, canvas.height as i32);
     let (gw, gh) = (g.metrics.width as i32, g.metrics.height as i32);
     let fgb = canvas.bytes(fg);
@@ -408,9 +455,30 @@ mod tests {
     }
 
     #[test]
+    fn target_needs_the_exact_size() {
+        let mut px = vec![0; 4 * 3 * 2];
+        assert!(Target::new(&mut px, 3, 2, PixelFormat::Bgra).is_some());
+        assert!(Target::new(&mut px, 3, 3, PixelFormat::Bgra).is_none());
+    }
+
+    #[test]
+    fn draw_into_matches_draw() {
+        let mut grid = Grid::new(4, 2, Cell::blank(Rgb::new(200, 0, 0), Rgb::new(0, 0, 0)));
+        grid.put_str(0, 0, "a#", Rgb::new(255, 255, 255), Rgb::new(0, 0, 40));
+        let mut r = Renderer::new(Font::bundled());
+        let p = Placement::for_art(4, 2, 40, 30, r.cell_metrics(), Fit::Fit);
+        let mut canvas = Canvas::new(40, 30, PixelFormat::Bgra);
+        r.draw(&grid, &p, Rgb::new(9, 9, 9), &mut canvas);
+        let mut px = vec![0; 40 * 30 * 4];
+        let mut t = Target::new(&mut px, 40, 30, PixelFormat::Bgra).unwrap();
+        r.draw_into(&grid, &p, Rgb::new(9, 9, 9), &mut t);
+        assert_eq!(canvas.pixels(), &px[..]);
+    }
+
+    #[test]
     fn png_round_trip() {
         let mut c = Canvas::new(3, 2, PixelFormat::Bgra);
-        c.fill(Rgb::new(1, 2, 3));
+        c.target().fill(Rgb::new(1, 2, 3));
         let mut bytes = Vec::new();
         c.write_png(&mut bytes).unwrap();
         let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))

@@ -21,7 +21,11 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Run the wallpaper in the background (started at login).
-    Daemon,
+    Daemon {
+        /// Settings file to use instead of the default one.
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
+    },
     /// Show a wallpaper, on every screen or on one.
     Set {
         /// Wallpaper name from the library, or a path to an .asc file.
@@ -124,7 +128,9 @@ pub fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         None => asciimural_ui::run(),
-        Some(Command::Daemon) => asciimural_daemon::run(),
+        Some(Command::Daemon { config }) => {
+            asciimural_daemon::run(asciimural_daemon::Options { config })
+        }
         Some(Command::Render {
             file,
             out,
@@ -185,7 +191,7 @@ fn render(file: &Path, out: &Path, still: &Still) -> Result<(), BoxError> {
 
 fn not_yet(cmd: &Command) -> String {
     let (name, when) = match cmd {
-        Command::Daemon => ("daemon", "milestone 2, feat/wayland"),
+        Command::Daemon { .. } => ("daemon", "milestone 2, feat/wayland"),
         Command::Set { .. } => ("set", "milestone 5, feat/ipc-cli"),
         Command::Next => ("next", "milestone 5, feat/ipc-cli"),
         Command::Pause => ("pause", "milestone 5, feat/ipc-cli"),

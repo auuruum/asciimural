@@ -7,11 +7,11 @@ test it. Tiers are decided in `docs/adr/0016-platform-tiers.md`.
 
 | Desktop | Tier | Backend | Status | Tested by |
 |---|---|---|---|---|
-| Hyprland | 1 | wlr-layer-shell | planned (milestone 2) | owner (NVIDIA, 3 monitors) |
-| sway | 1 | wlr-layer-shell | planned (milestone 2) | needs community testers |
-| niri | 1 | wlr-layer-shell | planned (milestone 2) | needs community testers |
-| KDE Plasma (Wayland) | 1 | wlr-layer-shell | planned (milestone 2) | owner |
-| COSMIC | 1 | wlr-layer-shell | planned (milestone 2) | owner |
+| Hyprland | 1 | wlr-layer-shell | works (milestone 2) | owner (NVIDIA, 3 monitors) |
+| sway | 1 | wlr-layer-shell | built, untested (milestone 2) | needs community testers |
+| niri | 1 | wlr-layer-shell | built, untested (milestone 2) | needs community testers |
+| KDE Plasma (Wayland) | 1 | wlr-layer-shell | built, untested (milestone 2) | owner |
+| COSMIC | 1 | wlr-layer-shell | built, untested (milestone 2) | owner |
 | X11 (EWMH window managers) | 1 | desktop window per monitor | after the first version | needs community testers |
 | Windows 10 (1809+) | 1 | WorkerW | after the first version | owner |
 | Windows 11 | 1 | WorkerW (24H2 changes) | after the first version | needs community testers |
@@ -44,17 +44,32 @@ surprises in an ADR.
 
 ### wlr-layer-shell (Hyprland, sway, niri, KDE, COSMIC)
 
+Code: `crates/platform/src/wayland.rs` and `hyprland.rs`.
+
 | Note | Verified |
 |---|---|
-| One `background`-layer surface per output; outputs added and removed at runtime (hotplug) are handled. | not yet (milestone 2) |
-| Keyboard interactivity `none`; `on_demand` only while keyboard input is enabled. | not yet (milestone 2) |
-| Click-through mouse mode (so desktop widgets below, such as Noctalia, get clicks): set an empty input region. | not yet (milestone 2) |
-| Other wallpaper tools also live on the background layer: hyprpaper (Hyprland), cosmic-bg (COSMIC), plasmashell's desktop (KDE). Find out how each compositor stacks surfaces on the same layer; document "stop your other wallpaper tool" or a better fix, and test it. | not yet (milestone 2) |
-| Fullscreen detection: Hyprland IPC; elsewhere `wlr-foreign-toplevel-management` or `ext-foreign-toplevel-list`. | not yet (milestone 2) |
-| Hyprland 0.57 uses a **Lua config**: `hyprctl dispatch` takes Lua expressions (`hl.exec_cmd(...)`), not the old `exec [rules] cmd` syntax. Check the current Hyprland docs before writing any snippet here. | owner-confirmed; snippets to be checked in milestone 2 |
+| One `background`-layer surface per output (namespace `asciimural`), anchored to all edges, exclusive zone −1. Outputs added and removed at runtime get or lose a surface. | 2026-12-09: Hyprland 0.57.2, 3 monitors incl. a rotated one (`hyprctl layers`). Hotplug: owner to test. |
+| Drawing waits for the compositor's frame callback, so a compositor that stops sending callbacks for hidden surfaces also stops our drawing there. | 2026-12-09: code; frame rates measured per screen in the debug log. |
+| Keyboard interactivity `none`. `on_demand` only while keyboard input is enabled (milestone 3). | 2026-12-09: `none` set; `on_demand` comes with milestone 3. |
+| Click-through mouse mode (`mouse.mode = "off"`, so desktop widgets below, such as Noctalia, get clicks): an empty input region. | 2026-12-09: code; owner to test with Noctalia. |
+| `mouse.mode = "everywhere"` (react over windows) needs the global cursor position. Wayland has no protocol for it; Hyprland's IPC `cursorpos` gives it (polled every 16 ms while moving, 100 ms at rest). Other compositors fall back to `desktop`, with a log line. | 2026-12-09: Hyprland 0.57.2 `cursorpos` replies `x, y`. |
+| Stacking with other wallpaper tools: surfaces on the same layer stack in the order they were created, newest on top. asciimural started after the other tool covers it; if the other tool restarts later, it covers asciimural. The reliable fix is to turn the other tool's wallpaper off (see below). | 2026-12-09: Hyprland 0.57.2 with Noctalia's `noctalia-wallpaper` (`hyprctl layers` lists ours above it). KDE (plasmashell) and COSMIC (cosmic-bg): owner to test. |
+| Fullscreen detection, Hyprland: IPC. `j/monitors` + `j/clients`, re-read after `fullscreen`, `workspace`, `openwindow`, `closewindow`, `movewindow`, `activespecial`, `monitoradded`/`removed` and related events on `.socket2.sock`. A monitor is covered when a mapped, visible client on its shown workspace (or shown special workspace) has bit 2 (fullscreen) in `fullscreen`; maximized (bit 1) alone doesn't count. | 2026-12-09: Hyprland 0.57.2, live (a fullscreen app on DP-1 paused it and un-fullscreening resumed it). |
+| Fullscreen detection, other compositors: `wlr-foreign-toplevel-management` where offered (sway, niri). It has no "which workspace is visible", so only the **activated** fullscreen window counts, so we never pause a screen you can see. `ext-foreign-toplevel-list` carries no window state, so it can't be used; KDE and COSMIC rely on frame callbacks stopping. See `docs/adr/0020-fullscreen-detection.md`. | 2026-12-09: protocol docs. Compositors: needs testers. |
+| Scale: integer `wl_output` scale via `set_buffer_scale`. Fractional scales (1.25, 1.5) get the next integer scale and are downscaled by the compositor: sharp, at some CPU cost. `wp_fractional_scale_v1` is a later improvement. | 2026-12-09: owner runs scale 1. |
 
-The `exec-once` autostart instructions for Hyprland are added in milestone 2,
-after checking the current Hyprland docs.
+#### Other wallpaper tools
+
+Run one wallpaper tool at a time:
+
+- **Hyprland + hyprpaper:** stop hyprpaper (remove it from your autostart).
+- **Hyprland + Noctalia:** turn off Noctalia's wallpaper in its settings, or
+  make sure asciimural starts after Noctalia.
+- **KDE Plasma** and **COSMIC:** to be documented after the owner's test.
+
+#### Autostart
+
+See `docs/autostart.md`.
 
 ### X11
 
@@ -103,7 +118,7 @@ Copy the checklist for your desktop into a
 
 - [ ] `asciimural daemon` shows the wallpaper on every monitor
 - [ ] Unplugging and plugging a monitor adds/removes its wallpaper without a restart
-- [ ] The animation runs at the wallpaper's fps (`asciimural status`)
+- [ ] The animation runs at the wallpaper's fps (`asciimural status`; until milestone 5, run with `RUST_LOG=asciimural_daemon=debug` and read the log)
 - [ ] Glow follows the mouse over the bare desktop; ripple on click
 - [ ] Click-through mode: desktop widgets below still get clicks
 - [ ] A fullscreen app pauses drawing on its monitor (CPU drops)

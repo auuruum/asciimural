@@ -1,0 +1,37 @@
+# asciimural settings. Changes apply as soon as you save; the daemon never
+# restarts. Every setting is described in docs/config.md:
+# https://github.com/auuruum/asciimural/blob/main/docs/config.md
+
+[playback]
+# Stop drawing a screen while a fullscreen app covers it.
+pause_behind_fullscreen = true
+# Drop to 10 fps while running on battery.
+save_battery = true
+# No screen draws faster than this.
+fps_cap = 60
+
+[mouse]
+# desktop:    effects react while the cursor is over the bare desktop
+# everywhere: also over windows, where the platform allows (Hyprland)
+# off:        ignore the mouse; clicks pass through to desktop widgets below
+mode = "desktop"
+
+# What every screen shows.
+[screens.default]
+# A built-in wallpaper (fire, moon, donut) or the path to an .asc file.
+wallpaper = "fire"
+# fill: cover the whole screen, cropping the edges. fit: show all of it.
+fit = "fill"
+# "wallpaper" keeps the wallpaper's colors; a color like "#ededed" draws
+# every character in that color.
+color = "wallpaper"
+background = "wallpaper"
+# Any of "glow", "ripple" and "lens".
+effects = ["glow", "ripple"]
+# Uncomment to change the playback speed (frames per second).
+# fps = 12
+
+# Settings for one screen, by connector name. Anything left out comes from
+# [screens.default]. `asciimural daemon` prints the names when it starts.
+# [screens."DP-1"]
+# wallpaper = "moon"

@@ -62,8 +62,26 @@ are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
 4. **Render.** The GPU renderer (or the CPU renderer as fallback) turns the
    grid into pixels.
 5. **Present.** The platform backend puts the pixels on the screen's
-   wallpaper surface and tells the daemon when the next frame is wanted
-   (frame callbacks on Wayland, timers elsewhere).
+   wallpaper surface.
+
+## Daemon and backends
+
+A backend (`asciimural_platform::run`) owns the event loop and the screens.
+The daemon implements `asciimural_platform::Host`, and the backend calls it:
+
+- `screen` / `screen_removed`: monitors come and go or change size.
+- `pointer`: mouse events, in the screen's pixels.
+- `covered`: a fullscreen app starts or stops covering a screen.
+- `next_frame`: when a screen next needs drawing (`None` = not until
+  something changes).
+- `draw`: fill this screen's pixels (B, G, R, X bytes).
+- `woken`: the config watcher or the power watcher (threads in the daemon)
+  called the `Waker`; reload.
+
+The backend draws a screen when `next_frame` says it is due **and** the
+desktop is ready for a new frame (on Wayland, the previous frame callback
+has arrived). The daemon keeps one `View` per screen (wallpaper prepared with
+that screen's colors, mouse tracker, timing) in `crates/daemon/src/scene.rs`.
 
 The app's previews use the same `core` code and a renderer, so a preview is
 exactly what the wallpaper will look like.
@@ -73,7 +91,8 @@ exactly what the wallpaper will look like.
 Each screen is scheduled at the wallpaper's fps, limited by the global cap and
 the battery limit. A screen covered by a fullscreen app, or a static wallpaper
 with no active effect, draws nothing. Mouse effects raise the rate while the
-mouse moves, then drop back.
+mouse moves (up to the cap), and fade out 1.5 s after it stops, after which
+the screen drops back to the wallpaper's own rate (`core::input::Tracker`).
 
 ## IPC
 
