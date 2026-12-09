@@ -10,6 +10,21 @@ once it has releases.
 
 ### Added
 
+- `asciimural daemon`: the live wallpaper on wlr-layer-shell compositors
+  (Hyprland, sway, niri, KDE Plasma, COSMIC). It covers every monitor and
+  follows monitors being plugged in and out. Frames are timed to the
+  wallpaper's fps under a global cap, and drawing waits for the compositor.
+  - Mouse effects: `desktop` and `everywhere` (Hyprland) modes, plus
+    click-through `off`.
+  - Drawing pauses behind fullscreen apps (Hyprland IPC, or
+    `wlr-foreign-toplevel-management`) and drops to 10 fps on battery.
+- `config.toml`: playback, mouse and per-screen settings, applied live when
+  saved; a commented starter file on first run (`docs/config.md`).
+- Built-in wallpapers inside the binary (`fire`, `moon`, `donut`), and an
+  error wallpaper when the configured one can't load.
+- Autostart: a systemd user unit, an XDG autostart entry, and Hyprland Lua
+  instructions (`docs/autostart.md`).
+
 - `asciimural-core`: grid and cells, the `.asc` reader and canonical writer
   (all three kinds; scripts are stored but not run yet), fill/fit layout,
   and the glow, ripple and lens effects.

@@ -1,0 +1,26 @@
+# systemd user unit for the asciimural daemon. Install it with:
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp dist/linux/asciimural.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now asciimural.service
+#
+# It starts with your graphical session, so your compositor must start
+# graphical-session.target (uwsm, KDE Plasma, COSMIC and GNOME do). See
+# docs/autostart.md for compositors that don't.
+
+[Unit]
+Description=asciimural live ASCII wallpaper
+Documentation=https://github.com/auuruum/asciimural
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+
+[Service]
+# `cargo install` puts the binary here; change the path if yours differs.
+ExecStart=%h/.cargo/bin/asciimural daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

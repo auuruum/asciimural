@@ -6,15 +6,16 @@ reacting to your mouse. A manager app lets you browse your library, pick a
 wallpaper per screen and change every setting live. A command line does the
 same from the terminal.
 
-**Status: early development.** It can't set your wallpaper yet: today it
-reads wallpapers and renders frames to PNG. The plan is in
-[`docs/roadmap.md`](docs/roadmap.md).
+**Status: early development.** The live wallpaper works on wlr-layer-shell
+compositors (Hyprland, sway, niri, KDE Plasma, COSMIC) for still and
+frame-animated wallpapers. Scripts, the GPU renderer, the CLI commands and the
+app are next. The plan is in [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Platforms
 
 | Desktop | Tier | Status |
 |---|---|---|
-| Hyprland, sway, niri, KDE Plasma (Wayland), COSMIC | 1 | planned for the first version |
+| Hyprland, sway, niri, KDE Plasma (Wayland), COSMIC | 1 | works on Hyprland; others built, waiting for tests |
 | X11 (EWMH window managers) | 1 | planned after the first version |
 | Windows 10 (1809+) and 11 | 1 | planned after the first version |
 | macOS 13+ | 1 | planned after the first version |
@@ -38,20 +39,28 @@ cargo build --release
 
 ## Quick start
 
-Today you can render a frame of a wallpaper to a picture:
+Install, then start the wallpaper:
+
+```sh
+cargo install --path crates/asciimural   # puts asciimural in ~/.cargo/bin
+asciimural daemon
+```
+
+It shows the built-in `fire` on every monitor. Change what each screen shows
+in `~/.config/asciimural/config.toml` (created on first run). Saved changes
+apply at once. Every setting is in [`docs/config.md`](docs/config.md), and
+starting at login is in [`docs/autostart.md`](docs/autostart.md). Stop any
+other wallpaper tool first (hyprpaper, Noctalia's wallpaper and so on).
+
+You can also render a frame of a wallpaper to a picture:
 
 ```sh
 asciimural render examples/fire.asc --out fire.png --size 1920x1080 --time 1.5
 asciimural render examples/donut.asc --out donut.png --effects glow,ripple --cursor 960,540 --ripple-age 0.3
 ```
 
-Setting the wallpaper comes with the first working version. It will look like this:
-
-```sh
-asciimural daemon &          # start the wallpaper (autostart is set up later)
-asciimural set fire          # show a wallpaper on every screen
-asciimural                   # open the app
-```
+Coming later: `asciimural set fire`, `asciimural status` (milestone 5) and the
+app, opened by running `asciimural` alone (milestone 6).
 
 ## Writing a script wallpaper
 

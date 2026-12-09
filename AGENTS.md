@@ -101,6 +101,15 @@ Run the first three before every push. The toolchain is pinned in
   smithay-client-toolkit change often: read docs.rs or the crate source in
   `~/.cargo/registry`. Same for protocols and OS behavior. Hyprland 0.57 uses
   a Lua config; check its docs before writing any Hyprland snippet.
+- smithay-client-toolkit 0.21 replaced the `delegate_*!` macros with one
+  `delegate_dispatch2!`; protocols it doesn't wrap get user-data types that
+  implement `Dispatch2` (see the foreign-toplevel code in
+  `crates/platform/src/wayland.rs`).
+- Try the daemon on a real desktop only briefly, with a scratch config:
+  `timeout 10 ./target/release/asciimural daemon --config /path/to/test.toml`.
+  Check it with logs (`RUST_LOG=asciimural_daemon=debug` prints fps per
+  screen) and `hyprctl layers`, never screenshots. To measure its CPU use,
+  find it with `pgrep -x asciimural`; `pgrep -f` also matches `timeout`.
 - `wasmtime::Error` does not convert into `anyhow::Error` with `?`; use
   `wasmtime::Result` at that boundary.
 - When something can't be done as specified, stop and ask the owner. Never
@@ -113,4 +122,5 @@ Run the first three before every push. The toolchain is pinned in
   changes).
 - Architecture: `ARCHITECTURE.md`. Wallpaper format: `docs/asc-format.md`.
 - Design: `docs/design.md` and `docs/design/mockups/`.
-- Platforms: `docs/platforms.md`. Plan: `docs/roadmap.md`.
+- Platforms: `docs/platforms.md`. Settings: `docs/config.md`. Autostart:
+  `docs/autostart.md` and `dist/`. Plan: `docs/roadmap.md`.

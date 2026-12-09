@@ -1,0 +1,518 @@
+//! The settings file, `config.toml`: its model, its parser and the file a new
+//! user starts with. The format is described in `docs/config.md`.
+//!
+//! Like the rest of this crate, nothing here touches the disk: callers pass
+//! the text in and get a [`Config`] (plus warnings) back.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
+
+use toml::de::{DeTable, DeValue};
+use toml::{Table, Value};
+
+use crate::asc::{MAX_FPS, Problem};
+use crate::{Effects, Fit, Rgb};
+
+/// The wallpaper every screen shows until the user picks one.
+pub const DEFAULT_WALLPAPER: &str = "fire";
+/// Frame rate cap when the file doesn't set one.
+pub const DEFAULT_FPS_CAP: u32 = 60;
+/// The frame rate used on battery when `save_battery` is on.
+pub const BATTERY_FPS: u32 = 10;
+
+/// How the wallpaper reacts to the mouse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MouseMode {
+    /// React while the cursor is over the bare desktop.
+    #[default]
+    Desktop,
+    /// Also react while the cursor is over windows, where the platform
+    /// allows it (Hyprland). Elsewhere this behaves like `Desktop`.
+    Everywhere,
+    /// Ignore the mouse; clicks pass through to desktop widgets below.
+    Off,
+}
+
+impl FromStr for MouseMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "desktop" => Ok(MouseMode::Desktop),
+            "everywhere" => Ok(MouseMode::Everywhere),
+            "off" => Ok(MouseMode::Off),
+            _ => Err(format!(
+                "unknown mouse mode \"{s}\" (expected desktop, everywhere or off)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for MouseMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            MouseMode::Desktop => "desktop",
+            MouseMode::Everywhere => "everywhere",
+            MouseMode::Off => "off",
+        })
+    }
+}
+
+/// A color the user can leave to the wallpaper or fix to one value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorChoice {
+    /// Keep the wallpaper's own colors.
+    #[default]
+    Wallpaper,
+    /// Use this color instead.
+    Fixed(Rgb),
+}
+
+impl fmt::Display for ColorChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ColorChoice::Wallpaper => f.write_str("wallpaper"),
+            ColorChoice::Fixed(c) => write!(f, "{c}"),
+        }
+    }
+}
+
+/// Settings that apply to every screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Playback {
+    /// Stop drawing a screen while a fullscreen app covers it.
+    pub pause_behind_fullscreen: bool,
+    /// Drop to [`BATTERY_FPS`] while running on battery.
+    pub save_battery: bool,
+    /// No screen draws faster than this.
+    pub fps_cap: u32,
+}
+
+impl Default for Playback {
+    fn default() -> Self {
+        Playback {
+            pause_behind_fullscreen: true,
+            save_battery: true,
+            fps_cap: DEFAULT_FPS_CAP,
+        }
+    }
+}
+
+/// What one screen shows, and how.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScreenConfig {
+    /// A built-in wallpaper's name (`fire`) or a path to an `.asc` file.
+    pub wallpaper: String,
+    pub fit: Fit,
+    /// Playback speed; `None` uses the wallpaper's own.
+    pub fps: Option<f32>,
+    /// Character color: the wallpaper's, or one color for every character.
+    pub color: ColorChoice,
+    pub background: ColorChoice,
+    pub effects: Effects,
+}
+
+impl Default for ScreenConfig {
+    fn default() -> Self {
+        ScreenConfig {
+            wallpaper: DEFAULT_WALLPAPER.into(),
+            fit: Fit::Fill,
+            fps: None,
+            color: ColorChoice::Wallpaper,
+            background: ColorChoice::Wallpaper,
+            effects: Effects::default(),
+        }
+    }
+}
+
+/// Per-screen settings that differ from `[screens.default]`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScreenOverride {
+    pub wallpaper: Option<String>,
+    pub fit: Option<Fit>,
+    pub fps: Option<f32>,
+    pub color: Option<ColorChoice>,
+    pub background: Option<ColorChoice>,
+    pub effects: Option<Effects>,
+}
+
+/// Everything in `config.toml`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Config {
+    pub playback: Playback,
+    pub mouse: MouseMode,
+    /// `[screens.default]`: what every screen shows unless overridden.
+    pub default_screen: ScreenConfig,
+    /// `[screens."NAME"]`, keyed by the output's connector name (`DP-1`).
+    pub screens: Vec<(String, ScreenOverride)>,
+}
+
+/// A parsed config and anything in it that was ignored.
+#[derive(Clone, Debug)]
+pub struct ParsedConfig {
+    pub config: Config,
+    pub warnings: Vec<Problem>,
+}
+
+impl Config {
+    /// The file written for a new user. It parses to [`Config::default`].
+    pub const STARTER: &'static str = include_str!("config-starter.toml");
+
+    /// Parses `config.toml`. Unknown keys are warnings, so a newer file still
+    /// loads; bad values are errors.
+    pub fn parse(text: &str) -> Result<ParsedConfig, Problem> {
+        let mut table: Table = text.parse().map_err(|e: toml::de::Error| {
+            let line = e.span().map_or(1, |s| line_of(text, s.start));
+            Problem::at(line, e.message().trim().to_string())
+        })?;
+        let lines = key_lines(text);
+        let mut p = Parser {
+            lines: &lines,
+            warnings: Vec::new(),
+        };
+        let mut config = Config::default();
+
+        if let Some(v) = table.remove("playback") {
+            let mut t = p.table("playback", v)?;
+            let pb = &mut config.playback;
+            if let Some(v) = t.remove("pause_behind_fullscreen") {
+                pb.pause_behind_fullscreen = p.bool("playback.pause_behind_fullscreen", v)?;
+            }
+            if let Some(v) = t.remove("save_battery") {
+                pb.save_battery = p.bool("playback.save_battery", v)?;
+            }
+            if let Some(v) = t.remove("fps_cap") {
+                let path = "playback.fps_cap";
+                let n = match v {
+                    Value::Integer(n) if n >= 1 && n <= MAX_FPS as i64 => n as u32,
+                    _ => {
+                        return Err(p.err(
+                            path,
+                            format!("`fps_cap` must be a whole number from 1 to {MAX_FPS}"),
+                        ));
+                    }
+                };
+                pb.fps_cap = n;
+            }
+            p.unknown("playback", t);
+        }
+
+        if let Some(v) = table.remove("mouse") {
+            let mut t = p.table("mouse", v)?;
+            if let Some(v) = t.remove("mode") {
+                let s = p.string("mouse.mode", v)?;
+                config.mouse = s.parse().map_err(|e| p.err("mouse.mode", e))?;
+            }
+            p.unknown("mouse", t);
+        }
+
+        if let Some(v) = table.remove("screens") {
+            let mut t = p.table("screens", v)?;
+            if let Some(v) = t.remove("default") {
+                let o = p.screen("screens.default", v)?;
+                config.default_screen = config.default_screen.with(&o);
+            }
+            for (name, v) in t {
+                let path = format!("screens.{name}");
+                let o = p.screen(&path, v)?;
+                config.screens.push((name, o));
+            }
+        }
+
+        p.unknown("", table);
+        p.warnings.sort_by_key(|w| w.line);
+        Ok(ParsedConfig {
+            config,
+            warnings: p.warnings,
+        })
+    }
+
+    /// The settings for the screen with connector name `name`.
+    pub fn screen(&self, name: &str) -> ScreenConfig {
+        match self.screens.iter().find(|(n, _)| n == name) {
+            Some((_, o)) => self.default_screen.with(o),
+            None => self.default_screen.clone(),
+        }
+    }
+
+    /// The frame rate limit right now.
+    pub fn fps_limit(&self, on_battery: bool) -> u32 {
+        if on_battery && self.playback.save_battery {
+            self.playback.fps_cap.min(BATTERY_FPS)
+        } else {
+            self.playback.fps_cap
+        }
+    }
+}
+
+impl ScreenConfig {
+    /// These settings with `o` applied on top.
+    pub fn with(&self, o: &ScreenOverride) -> ScreenConfig {
+        ScreenConfig {
+            wallpaper: o
+                .wallpaper
+                .clone()
+                .unwrap_or_else(|| self.wallpaper.clone()),
+            fit: o.fit.unwrap_or(self.fit),
+            fps: o.fps.or(self.fps),
+            color: o.color.unwrap_or(self.color),
+            background: o.background.unwrap_or(self.background),
+            effects: o.effects.unwrap_or(self.effects),
+        }
+    }
+}
+
+/// The 1-based line of byte offset `at`.
+fn line_of(text: &str, at: usize) -> usize {
+    text[..at.min(text.len())].matches('\n').count() + 1
+}
+
+/// The line of every key, by dotted path (`playback.fps_cap`).
+fn key_lines(text: &str) -> HashMap<String, usize> {
+    fn walk(text: &str, table: &DeTable<'_>, prefix: &str, out: &mut HashMap<String, usize>) {
+        for (k, v) in table.iter() {
+            let path = if prefix.is_empty() {
+                k.get_ref().to_string()
+            } else {
+                format!("{prefix}.{}", k.get_ref())
+            };
+            out.insert(path.clone(), line_of(text, k.span().start));
+            if let DeValue::Table(t) = v.get_ref() {
+                walk(text, t, &path, out);
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    if let Ok(t) = DeTable::parse(text) {
+        walk(text, t.get_ref(), "", &mut out);
+    }
+    out
+}
+
+struct Parser<'a> {
+    lines: &'a HashMap<String, usize>,
+    warnings: Vec<Problem>,
+}
+
+impl Parser<'_> {
+    fn err(&self, path: &str, msg: impl Into<String>) -> Problem {
+        match self.lines.get(path) {
+            Some(&l) => Problem::at(l, msg),
+            None => Problem::general(msg),
+        }
+    }
+
+    fn table(&self, path: &str, v: Value) -> Result<Table, Problem> {
+        match v {
+            Value::Table(t) => Ok(t),
+            _ => Err(self.err(path, format!("`{path}` must be a table"))),
+        }
+    }
+
+    fn bool(&self, path: &str, v: Value) -> Result<bool, Problem> {
+        v.as_bool()
+            .ok_or_else(|| self.err(path, format!("`{path}` must be true or false")))
+    }
+
+    fn string(&self, path: &str, v: Value) -> Result<String, Problem> {
+        match v {
+            Value::String(s) => Ok(s),
+            _ => Err(self.err(path, format!("`{path}` must be a string"))),
+        }
+    }
+
+    fn color(&self, path: &str, v: Value) -> Result<ColorChoice, Problem> {
+        let s = self.string(path, v)?;
+        if s == "wallpaper" {
+            return Ok(ColorChoice::Wallpaper);
+        }
+        Rgb::from_hex(&s).map(ColorChoice::Fixed).ok_or_else(|| {
+            self.err(
+                path,
+                format!("`{path}` must be \"wallpaper\" or a color like \"#ededed\""),
+            )
+        })
+    }
+
+    fn screen(&mut self, path: &str, v: Value) -> Result<ScreenOverride, Problem> {
+        let mut t = self.table(path, v)?;
+        let mut o = ScreenOverride::default();
+        let key = |k: &str| format!("{path}.{k}");
+        if let Some(v) = t.remove("wallpaper") {
+            let s = self.string(&key("wallpaper"), v)?;
+            if s.trim().is_empty() {
+                return Err(self.err(&key("wallpaper"), "`wallpaper` must not be empty"));
+            }
+            o.wallpaper = Some(s);
+        }
+        if let Some(v) = t.remove("fit") {
+            let s = self.string(&key("fit"), v)?;
+            o.fit = Some(s.parse().map_err(|e: String| self.err(&key("fit"), e))?);
+        }
+        if let Some(v) = t.remove("fps") {
+            let f = match v {
+                Value::Integer(i) => i as f64,
+                Value::Float(f) => f,
+                _ => return Err(self.err(&key("fps"), "`fps` must be a number")),
+            };
+            if !(f > 0.0 && f <= MAX_FPS as f64) {
+                return Err(self.err(
+                    &key("fps"),
+                    format!("`fps` must be greater than 0 and at most {MAX_FPS}"),
+                ));
+            }
+            o.fps = Some(f as f32);
+        }
+        if let Some(v) = t.remove("color") {
+            o.color = Some(self.color(&key("color"), v)?);
+        }
+        if let Some(v) = t.remove("background") {
+            o.background = Some(self.color(&key("background"), v)?);
+        }
+        if let Some(v) = t.remove("effects") {
+            let bad = || {
+                self.err(
+                    &key("effects"),
+                    "`effects` must be a list such as [\"glow\", \"ripple\"]",
+                )
+            };
+            let Value::Array(items) = v else {
+                return Err(bad());
+            };
+            let mut names = Vec::new();
+            for item in items {
+                names.push(item.as_str().ok_or_else(bad)?.to_string());
+            }
+            o.effects = Some(
+                names
+                    .join(",")
+                    .parse()
+                    .map_err(|e: String| self.err(&key("effects"), e))?,
+            );
+        }
+        self.unknown(path, t);
+        Ok(o)
+    }
+
+    /// Warns about every key left in `t`.
+    fn unknown(&mut self, prefix: &str, t: Table) {
+        for k in t.keys() {
+            let path = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            let msg = format!("unknown setting `{path}` is ignored");
+            let w = self.err(&path, msg);
+            self.warnings.push(w);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Config {
+        let p = Config::parse(text).unwrap();
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        p.config
+    }
+
+    #[test]
+    fn starter_file_is_the_default() {
+        assert_eq!(parse(Config::STARTER), Config::default());
+    }
+
+    #[test]
+    fn empty_file_is_the_default() {
+        assert_eq!(parse(""), Config::default());
+    }
+
+    #[test]
+    fn full_file() {
+        let c = parse(
+            r##"
+[playback]
+pause_behind_fullscreen = false
+save_battery = false
+fps_cap = 144
+
+[mouse]
+mode = "everywhere"
+
+[screens.default]
+wallpaper = "moon"
+fit = "fit"
+effects = ["lens"]
+
+[screens."DP-1"]
+wallpaper = "/home/me/art/cat.asc"
+fps = 24
+color = "#ededed"
+background = "#0b0d14"
+effects = []
+"##,
+        );
+        assert_eq!(
+            c.playback,
+            Playback {
+                pause_behind_fullscreen: false,
+                save_battery: false,
+                fps_cap: 144
+            }
+        );
+        assert_eq!(c.mouse, MouseMode::Everywhere);
+        let other = c.screen("HDMI-A-1");
+        assert_eq!(other.wallpaper, "moon");
+        assert_eq!(other.fit, Fit::Fit);
+        assert_eq!(other.effects, "lens".parse().unwrap());
+        let dp1 = c.screen("DP-1");
+        assert_eq!(dp1.wallpaper, "/home/me/art/cat.asc");
+        assert_eq!(dp1.fit, Fit::Fit);
+        assert_eq!(dp1.fps, Some(24.0));
+        assert_eq!(dp1.color, ColorChoice::Fixed(Rgb::new(0xed, 0xed, 0xed)));
+        assert_eq!(
+            dp1.background,
+            ColorChoice::Fixed(Rgb::new(0x0b, 0x0d, 0x14))
+        );
+        assert_eq!(dp1.effects, Effects::NONE);
+    }
+
+    #[test]
+    fn errors_name_the_line() {
+        let e = Config::parse("[playback]\nsave_battery = true\nfps_cap = 0\n").unwrap_err();
+        assert_eq!(e.line, Some(3), "{e}");
+        assert!(e.to_string().contains("fps_cap"), "{e}");
+
+        let e = Config::parse("[mouse]\nmode = \"sometimes\"\n").unwrap_err();
+        assert_eq!(e.line, Some(2), "{e}");
+
+        let e = Config::parse("[screens.\"DP-1\"]\n\ncolor = \"red\"\n").unwrap_err();
+        assert_eq!(e.line, Some(3), "{e}");
+
+        let e = Config::parse("[playback\n").unwrap_err();
+        assert_eq!(e.line, Some(1), "{e}");
+    }
+
+    #[test]
+    fn unknown_keys_warn() {
+        let p = Config::parse("future = 1\n[playback]\nturbo = true\n").unwrap();
+        assert_eq!(p.config, Config::default());
+        let lines: Vec<_> = p.warnings.iter().map(|w| w.line).collect();
+        assert_eq!(lines, [Some(1), Some(3)]);
+    }
+
+    #[test]
+    fn battery_limit() {
+        let mut c = Config::default();
+        assert_eq!(c.fps_limit(false), 60);
+        assert_eq!(c.fps_limit(true), BATTERY_FPS);
+        c.playback.save_battery = false;
+        assert_eq!(c.fps_limit(true), 60);
+        c.playback.fps_cap = 5;
+        c.playback.save_battery = true;
+        assert_eq!(c.fps_limit(true), 5);
+    }
+}

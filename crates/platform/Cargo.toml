@@ -10,3 +10,13 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+asciimural-core.workspace = true
+log.workspace = true
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+serde_json.workspace = true
+smithay-client-toolkit.workspace = true
+wayland-client.workspace = true
+wayland-protocols-wlr.workspace = true

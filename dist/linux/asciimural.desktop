@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=asciimural
+Comment=Live ASCII wallpaper
+Exec=asciimural daemon
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
