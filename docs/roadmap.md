@@ -47,8 +47,9 @@ owner tests it and merges it; only then does the next one start.
 
 ## Milestone 5: `feat/ipc-cli`
 
-- [ ] IPC protocol and the CLI commands
-- [ ] `status`: each screen, its wallpaper, the renderer and the fps
+- [x] [Local IPC protocol](ipc.md) with settings requests and pushed events
+- [x] `set`, `next`, `pause`, `resume`, `list`, and `status`
+- [x] `status`: each screen, its displayed wallpaper, active renderer and measured fps
 
 ## Milestone 6: `feat/ui`
 

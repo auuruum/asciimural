@@ -14,13 +14,17 @@ workspace = true
 [dependencies]
 asciimural-platform.workspace = true
 asciimural-core.workspace = true
+asciimural-ipc.workspace = true
 asciimural-render-cpu.workspace = true
 asciimural-script.workspace = true
 directories.workspace = true
 env_logger.workspace = true
 log.workspace = true
 notify.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+toml_edit.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+serde_json.workspace = true
 wat.workspace = true

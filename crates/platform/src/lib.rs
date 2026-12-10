@@ -150,16 +150,25 @@ pub struct Frame<'a> {
     pub background: Rgb,
 }
 
+/// A screen's selected presentation path, not its renderer preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveRenderer {
+    Cpu,
+    Gpu,
+}
+
 /// What a backend needs from the daemon. Every call happens on the
 /// backend's thread.
 pub trait Host {
     /// Called once, before anything else.
-    fn started(&mut self, waker: Waker);
+    fn started(&mut self, waker: Waker) -> Result<(), Error>;
     /// Someone called the [`Waker`]: reload whatever changed.
     fn woken(&mut self);
     /// How the backend should handle the mouse. Read after every call.
     fn mouse_mode(&self) -> MouseMode;
     fn renderer_mode(&self) -> RendererMode;
+    /// A presentation path was selected, or cleared while it is being replaced.
+    fn renderer_changed(&mut self, id: ScreenId, renderer: Option<ActiveRenderer>);
     /// Request a fresh frame, e.g. after changing the presentation path.
     fn redraw(&mut self, id: ScreenId);
     /// A screen appeared, or its size changed.
@@ -175,8 +184,9 @@ pub trait Host {
     fn next_frame(&mut self, id: ScreenId, now: Instant) -> Option<Instant>;
     /// Prepares the frame to present on this screen.
     fn frame(&mut self, id: ScreenId, now: Instant) -> Option<Frame<'_>>;
-    /// Records a successfully presented frame for the frame rate log.
-    fn presented(&mut self, id: ScreenId, now: Instant);
+    /// The frame is now shown; `presented` is false if its pixels were already
+    /// on the surface and the backend skipped submitting a duplicate.
+    fn shown(&mut self, id: ScreenId, now: Instant, presented: bool);
 }
 
 /// Runs the wallpaper with the backend for the current desktop until an

@@ -4,12 +4,12 @@
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asciimural_platform::{Waker, power};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::Msg;
+use crate::{Msg, control::Work};
 
 /// Editors save in several steps; changes this close together reload once.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -18,7 +18,7 @@ const POWER_EVERY: Duration = Duration::from_secs(10);
 
 /// Watches the folder holding `path` (editors often replace the file, which
 /// a watch on the file itself would miss). Keep the returned watcher alive.
-pub fn config(path: &Path, tx: Sender<Msg>, waker: Waker) -> notify::Result<RecommendedWatcher> {
+pub fn config(path: &Path, tx: Sender<Work>) -> notify::Result<RecommendedWatcher> {
     let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let name = path.file_name().map(|n| n.to_os_string());
     let (events_tx, events) = mpsc::channel::<notify::Result<notify::Event>>();
@@ -38,11 +38,18 @@ pub fn config(path: &Path, tx: Sender<Msg>, waker: Waker) -> notify::Result<Reco
                 if !concerns(&event) {
                     continue;
                 }
-                while events.recv_timeout(SETTLE).is_ok() {}
-                if tx.send(Msg::ConfigChanged).is_err() {
+                let mut deadline = Instant::now() + SETTLE;
+                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    match events.recv_timeout(remaining) {
+                        Ok(event) if concerns(&event) => deadline = Instant::now() + SETTLE,
+                        Ok(_) => (),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    }
+                }
+                if tx.send(Work::Reload).is_err() {
                     break;
                 }
-                waker.wake();
             }
         })
         .map_err(|e| notify::Error::generic(&e.to_string()))?;
@@ -50,12 +57,12 @@ pub fn config(path: &Path, tx: Sender<Msg>, waker: Waker) -> notify::Result<Reco
 }
 
 /// Checks the power source every few seconds and reports changes.
-pub fn power(mut last: bool, tx: Sender<Msg>, waker: Waker) {
+pub fn power(mut last: bool, tx: Sender<Msg>, waker: Waker) -> Sender<()> {
+    let (stop, closed) = mpsc::channel();
     let spawned = thread::Builder::new()
         .name("power-watch".into())
         .spawn(move || {
-            loop {
-                thread::sleep(POWER_EVERY);
+            while closed.recv_timeout(POWER_EVERY) == Err(mpsc::RecvTimeoutError::Timeout) {
                 let now = power::on_battery();
                 if now != last {
                     last = now;
@@ -69,4 +76,5 @@ pub fn power(mut last: bool, tx: Sender<Msg>, waker: Waker) {
     if let Err(e) = spawned {
         log::warn!("can't watch the power source: {e}");
     }
+    stop
 }

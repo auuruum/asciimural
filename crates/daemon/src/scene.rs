@@ -134,8 +134,8 @@ impl Prepared {
         }
     }
 
-    pub fn is_script(&self) -> bool {
-        matches!(self.art, Art::Script { .. })
+    pub fn is_error(&self) -> bool {
+        self.error
     }
 
     /// The frame shown at `t` seconds.
@@ -192,15 +192,13 @@ pub struct View {
     metrics: CellMetrics,
     recolored: Grid,
     tracker: Tracker,
-    pub covered: bool,
+    wallpaper_changed: bool,
     /// Something changed that needs a redraw now.
     dirty: bool,
     last_draw: Option<Instant>,
     last_frame: usize,
     /// Scratch grid for effects.
     scratch: Grid,
-    /// Frames drawn since the last report, for the log.
-    pub drawn: u32,
 }
 
 impl View {
@@ -218,12 +216,11 @@ impl View {
             settings,
             wallpaper,
             tracker: Tracker::default(),
-            covered: false,
+            wallpaper_changed: true,
             dirty: true,
             last_draw: None,
             last_frame: 0,
             scratch: Grid::new(0, 0, Cell::blank(Rgb::new(0, 0, 0), Rgb::new(0, 0, 0))),
-            drawn: 0,
         };
         v.relayout();
         v
@@ -267,6 +264,7 @@ impl View {
         let message = format!("{}: {error}", self.settings.wallpaper);
         log::error!("{}: {message}", self.screen.name);
         self.wallpaper = Prepared::error(&message);
+        self.wallpaper_changed = true;
         self.relayout();
     }
 
@@ -279,10 +277,12 @@ impl View {
         self.dirty = true;
     }
 
-    pub fn set_wallpaper(&mut self, settings: ScreenConfig, wallpaper: Prepared) {
-        self.settings = settings;
-        self.wallpaper = wallpaper;
-        self.relayout();
+    pub fn inherit_input(&mut self, previous: &View) {
+        self.tracker = previous.tracker.clone();
+    }
+
+    pub fn take_wallpaper_changed(&mut self) -> bool {
+        std::mem::take(&mut self.wallpaper_changed)
     }
 
     pub fn declares_keyboard(&self) -> bool {
@@ -338,13 +338,6 @@ impl View {
         };
         if matches!(self.wallpaper.art, Art::Script { mouse: true, .. }) {
             self.script_event(e);
-        }
-    }
-
-    pub fn set_covered(&mut self, covered: bool) {
-        self.covered = covered;
-        if !covered {
-            self.dirty = true;
         }
     }
 

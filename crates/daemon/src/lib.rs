@@ -1,44 +1,54 @@
-//! The background process that owns the wallpaper. It reads the config,
-//! drives a platform backend and (from milestone 5) answers IPC requests.
-//! Closing the app never stops it.
+//! The background process that owns the wallpaper. Closing the app never
+//! stops it. The desktop backend runs on the main thread; settings, library
+//! access, and socket traffic stay on their own threads.
 
+mod control;
+mod live;
 mod scene;
+mod server;
+mod settings;
 mod watch;
 
 use std::collections::HashMap;
-use std::fs::{self, File, TryLockError};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use asciimural_core::asc::Content;
-use asciimural_core::config::ScreenConfig;
-use asciimural_core::{CellMetrics, Config, Wallpaper, builtin};
+use asciimural_core::{CellMetrics, Config};
+use asciimural_ipc::{Endpoint, Renderer, WallpaperStatus};
 use asciimural_platform::{
-    Frame, Host, KeyboardEvent, MouseMode, PointerEvent, RendererMode, Screen, ScreenId, Waker,
-    power,
+    ActiveRenderer, Frame, Host, KeyboardEvent, MouseMode, PointerEvent, RendererMode, Screen,
+    ScreenId, Waker, power,
 };
 use asciimural_render_cpu::Font;
-use asciimural_script::{Engine, Program, ScriptError};
 
-use scene::{Prepared, View};
+use control::{Control, Pending, Work};
+use live::{Live, Rate};
+use scene::View;
+use settings::Settings;
 
 type BoxError = Box<dyn std::error::Error>;
 
 /// How often the measured frame rates are logged (at debug level).
 const REPORT_EVERY: Duration = Duration::from_secs(10);
 
-/// Options for `asciimural daemon`.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     /// Settings file to use instead of the default one.
     pub config: Option<PathBuf>,
 }
 
-/// Messages from the watcher threads.
-#[derive(Debug)]
 pub(crate) enum Msg {
-    ConfigChanged,
+    View(Box<View>),
+    Apply {
+        config: Config,
+        views: Vec<View>,
+        done: Option<Pending>,
+    },
+    SettingsError(String),
+    Pause(bool, Pending),
     Battery(bool),
 }
 
@@ -49,23 +59,16 @@ pub fn run(opts: Options) -> Result<(), BoxError> {
         Some(p) => p,
         None => default_config_path()?,
     };
-    let _lock = lock()?;
-    if !path.exists() {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        fs::write(&path, Config::STARTER).map_err(|e| format!("{}: {e}", path.display()))?;
-        log::info!("created {}", path.display());
-    }
-    let config = match load_config(&path) {
-        Ok(c) => c,
-        Err(e) => {
-            log::error!("{e}; using the default settings until it is fixed");
-            Config::default()
-        }
-    };
-    log::info!("settings: {}", path.display());
-    let daemon = Daemon::new(path, config);
+    let library = project_dirs()?.data_dir().join("wallpapers");
+    let live = Arc::new(Live::new());
+    let (work, inbox) = mpsc::channel();
+    // Own the endpoint before touching the settings. Keep it until the
+    // backend and the settings writer have both stopped.
+    let _server = server::Server::start(Endpoint::current()?, live.clone(), work.clone())
+        .map_err(|e| format!("can't start local IPC: {e}"))?;
+    let settings = Settings::open(path.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
+    log::info!("settings: {}", settings.path.display());
+    let daemon = Daemon::new(settings, library, live, work, inbox);
     asciimural_platform::run(Box::new(daemon))?;
     Ok(())
 }
@@ -77,122 +80,73 @@ fn init_logging() {
         .try_init();
 }
 
+fn project_dirs() -> Result<directories::ProjectDirs, BoxError> {
+    directories::ProjectDirs::from("", "", "asciimural")
+        .ok_or_else(|| "can't find the home folder to keep settings in".into())
+}
+
 /// `config.toml` in the OS's config folder.
 pub fn default_config_path() -> Result<PathBuf, BoxError> {
-    let dirs = directories::ProjectDirs::from("", "", "asciimural")
-        .ok_or("can't find the home folder to keep settings in")?;
-    Ok(dirs.config_dir().join("config.toml"))
+    Ok(project_dirs()?.config_dir().join("config.toml"))
 }
 
-/// Makes sure only one daemon runs: two would draw over each other.
-fn lock() -> Result<File, BoxError> {
-    let dir = directories::BaseDirs::new()
-        .and_then(|d| d.runtime_dir().map(Path::to_path_buf))
-        .unwrap_or_else(std::env::temp_dir);
-    let path = dir.join("asciimural-daemon.lock");
-    let file = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err("the daemon is already running".into()),
-        Err(TryLockError::Error(e)) => Err(format!("{}: {e}", path.display()).into()),
-    }
-}
-
-/// Reads and parses the settings file, logging its warnings.
-fn load_config(path: &Path) -> Result<Config, String> {
-    let name = path.display();
-    let text = fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
-    let parsed = Config::parse(&text).map_err(|e| format!("{name}: {e}"))?;
-    for w in &parsed.warnings {
-        log::warn!("{name}: {w}");
-    }
-    Ok(parsed.config)
-}
-
-/// Finds the `.asc` for a `wallpaper` setting: a built-in name or a path.
-fn load_wallpaper(spec: &str) -> Result<Wallpaper, String> {
-    let is_path = spec.contains('/') || spec.contains('\\') || spec.ends_with(".asc");
-    if !is_path {
-        return builtin::get(spec).ok_or_else(|| {
-            let names: Vec<_> = builtin::names().collect();
-            format!(
-                "there is no built-in wallpaper called \"{spec}\" (built-in: {}); \
-                 for a file, give its path",
-                names.join(", ")
-            )
-        });
-    }
-    let path = match spec.strip_prefix("~/") {
-        Some(rest) => directories::BaseDirs::new()
-            .map(|d| d.home_dir().join(rest))
-            .unwrap_or_else(|| PathBuf::from(spec)),
-        None => PathBuf::from(spec),
-    };
-    let name = path.display();
-    let text = fs::read_to_string(&path).map_err(|e| format!("{name}: {e}"))?;
-    let parsed = Wallpaper::parse(&text).map_err(|e| format!("{name}: {e}"))?;
-    for w in &parsed.warnings {
-        log::warn!("{name}: {w}");
-    }
-    Ok(parsed.wallpaper)
-}
-
-struct Loaded {
-    wallpaper: Wallpaper,
-    program: Option<Program>,
-}
-
-fn load(spec: &str, engine: &mut Option<Result<Engine, ScriptError>>) -> Result<Loaded, String> {
-    let wallpaper = load_wallpaper(spec)?;
-    let program = match &wallpaper.content {
-        Content::Script(s) => Some(
-            engine
-                .get_or_insert_with(Engine::new)
-                .as_ref()
-                .map_err(|e| format!("{spec}: {e}"))?
-                .compile(&s.wasm)
-                .map_err(|e| format!("{spec}: {e}"))?,
-        ),
-        _ => None,
-    };
-    Ok(Loaded { wallpaper, program })
+struct Output {
+    screen: Screen,
+    covered: bool,
+    view: Option<View>,
+    rate: Arc<Rate>,
+    drawn: u32,
 }
 
 /// The daemon as the platform backend sees it.
 struct Daemon {
-    config_path: PathBuf,
     config: Config,
     on_battery: bool,
+    paused: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
+    live: Arc<Live>,
+    outputs: HashMap<ScreenId, Output>,
+    work: Sender<Work>,
+    startup: Option<(Settings, PathBuf, Receiver<Work>)>,
+    control: Option<thread::JoinHandle<()>>,
     metrics: CellMetrics,
-    views: HashMap<ScreenId, View>,
-    /// Loaded wallpapers by `wallpaper` setting; cleared on every reload so
-    /// edited files are read again.
-    cache: HashMap<String, Result<Loaded, String>>,
-    engine: Option<Result<Engine, ScriptError>>,
     start: Instant,
     last_report: Instant,
     watcher: Option<notify::RecommendedWatcher>,
+    power_watch: Option<Sender<()>>,
 }
 
 impl Daemon {
-    fn new(config_path: PathBuf, config: Config) -> Daemon {
+    fn new(
+        settings: Settings,
+        library: PathBuf,
+        live: Arc<Live>,
+        work: Sender<Work>,
+        inbox: Receiver<Work>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let now = Instant::now();
-        Daemon {
-            config_path,
-            config,
+        live.settings(
+            settings.config.playback.pause_behind_fullscreen,
+            settings.disk_error.clone(),
+        );
+        Self {
+            config: settings.config.clone(),
             on_battery: power::on_battery(),
+            paused: false,
             tx,
             rx,
+            live,
+            outputs: HashMap::new(),
+            work,
+            startup: Some((settings, library, inbox)),
+            control: None,
             metrics: Font::bundled().cell_metrics(),
-            views: HashMap::new(),
-            cache: HashMap::new(),
-            engine: None,
             start: now,
             last_report: now,
             watcher: None,
+            power_watch: None,
         }
     }
 
@@ -200,64 +154,22 @@ impl Daemon {
         now.saturating_duration_since(self.start).as_secs_f64()
     }
 
-    fn prepare(&mut self, settings: &ScreenConfig) -> Prepared {
-        let spec = &settings.wallpaper;
-        let loaded = self
-            .cache
-            .entry(spec.clone())
-            .or_insert_with(|| load(spec, &mut self.engine));
-        let result = match loaded {
-            Ok(w) => Prepared::new(&w.wallpaper, settings, w.program.as_ref())
-                .map_err(|e| format!("{spec}: {e}")),
-            Err(e) => Err(e.clone()),
-        };
-        result.unwrap_or_else(|e| {
-            log::error!("{e}");
-            Prepared::error(&e)
-        })
+    fn view_mut(&mut self, id: ScreenId) -> Option<&mut View> {
+        self.outputs.get_mut(&id)?.view.as_mut()
     }
 
-    fn describe(v: &View) {
-        let w = &v.wallpaper;
-        if w.is_script() {
-            log::info!(
-                "{}: showing {} (script, {} fps)",
-                v.screen.name,
-                w.name,
-                w.fps
-            );
-        } else {
-            log::info!(
-                "{}: showing {} ({}, {} frame{})",
-                v.screen.name,
-                w.name,
-                v.settings.fit,
-                w.frames().len(),
-                if w.frames().len() == 1 { "" } else { "s" }
-            );
-        }
-    }
-
-    fn reload(&mut self) {
-        let config = match load_config(&self.config_path) {
-            Ok(c) => c,
-            Err(e) => {
-                log::error!("{e}; keeping the previous settings");
-                return;
-            }
+    fn install(&mut self, mut view: View) {
+        let Some(output) = self.outputs.get_mut(&view.screen.id) else {
+            return;
         };
-        log::info!("settings reloaded");
-        self.config = config;
-        self.cache.clear();
-        let ids: Vec<ScreenId> = self.views.keys().copied().collect();
-        for id in ids {
-            let name = self.views[&id].screen.name.clone();
-            let settings = self.config.screen(&name);
-            let prepared = self.prepare(&settings);
-            let v = self.views.get_mut(&id).expect("listed above");
-            v.set_wallpaper(settings, prepared);
-            Self::describe(v);
+        if output.screen != view.screen {
+            view.set_screen(output.screen.clone());
         }
+        if let Some(previous) = output.view.as_ref() {
+            view.inherit_input(previous);
+        }
+        log::info!("{}: prepared {}", view.screen.name, view.wallpaper.name);
+        output.view = Some(view);
     }
 
     fn report(&mut self, now: Instant) {
@@ -266,9 +178,9 @@ impl Daemon {
             return;
         }
         self.last_report = now;
-        let mut views: Vec<&mut View> = self.views.values_mut().collect();
-        views.sort_by_key(|v| v.screen.id);
-        for v in views {
+        let mut outputs: Vec<_> = self.outputs.values_mut().collect();
+        outputs.sort_by_key(|v| v.screen.id);
+        for v in outputs {
             log::debug!(
                 "{}: {:.1} fps{}",
                 v.screen.name,
@@ -280,34 +192,83 @@ impl Daemon {
     }
 }
 
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.watcher.take();
+        self.power_watch.take();
+        let _ = self.work.send(Work::Stop);
+        if let Some(control) = self.control.take() {
+            let _ = control.join();
+        }
+    }
+}
+
 impl Host for Daemon {
-    fn started(&mut self, waker: Waker) {
-        match watch::config(&self.config_path, self.tx.clone(), waker.clone()) {
+    fn started(&mut self, waker: Waker) -> Result<(), asciimural_platform::Error> {
+        let (settings, library, inbox) = self.startup.take().expect("Host::started runs once");
+        match watch::config(&settings.path, self.work.clone()) {
             Ok(w) => self.watcher = Some(w),
             Err(e) => log::warn!(
-                "can't watch {} for changes ({e}); restart the daemon to apply edits",
-                self.config_path.display()
+                "can't watch {} for changes ({e}); restart the daemon to apply hand edits",
+                settings.path.display()
             ),
         }
-        watch::power(self.on_battery, self.tx.clone(), waker);
+        let control = Control::new(
+            settings,
+            library,
+            self.metrics,
+            self.tx.clone(),
+            waker.clone(),
+        );
+        self.control = Some(
+            thread::Builder::new()
+                .name("control".into())
+                .spawn(move || control.run(inbox))
+                .map_err(|e| {
+                    asciimural_platform::Error::Failed(format!(
+                        "can't start wallpaper control thread: {e}"
+                    ))
+                })?,
+        );
+        self.power_watch = Some(watch::power(self.on_battery, self.tx.clone(), waker));
         if self.on_battery {
             log::info!("on battery");
         }
+        Ok(())
     }
 
     fn woken(&mut self) {
-        let mut reload = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::ConfigChanged => reload = true,
+                Msg::View(view) => self.install(*view),
+                Msg::Apply {
+                    config,
+                    views,
+                    done,
+                } => {
+                    self.config = config;
+                    for view in views {
+                        self.install(view);
+                    }
+                    self.live
+                        .settings(self.config.playback.pause_behind_fullscreen, None);
+                    if let Some(done) = done {
+                        done.success();
+                    }
+                }
+                Msg::SettingsError(error) => self
+                    .live
+                    .settings(self.config.playback.pause_behind_fullscreen, Some(error)),
+                Msg::Pause(paused, done) => {
+                    self.paused = paused;
+                    self.live.pause(paused);
+                    done.success();
+                }
                 Msg::Battery(b) => {
                     self.on_battery = b;
                     log::info!("{}", if b { "on battery" } else { "on mains power" });
                 }
             }
-        }
-        if reload {
-            self.reload();
         }
     }
 
@@ -319,51 +280,75 @@ impl Host for Daemon {
         self.config.renderer
     }
 
+    fn renderer_changed(&mut self, id: ScreenId, renderer: Option<ActiveRenderer>) {
+        self.live.renderer(
+            id,
+            renderer.map(|renderer| match renderer {
+                ActiveRenderer::Cpu => Renderer::Cpu,
+                ActiveRenderer::Gpu => Renderer::Gpu,
+            }),
+        );
+    }
+
     fn redraw(&mut self, id: ScreenId) {
-        if let Some(v) = self.views.get_mut(&id) {
+        if let Some(v) = self.view_mut(id) {
             v.redraw();
         }
     }
 
     fn screen(&mut self, screen: &Screen) {
-        if let Some(v) = self.views.get_mut(&screen.id) {
+        let rate = self.live.screen(screen);
+        let output = self.outputs.entry(screen.id).or_insert_with(|| Output {
+            screen: screen.clone(),
+            covered: false,
+            view: None,
+            rate,
+            drawn: 0,
+        });
+        output.screen.clone_from(screen);
+        if let Some(v) = output.view.as_mut() {
             v.set_screen(screen.clone());
-            return;
         }
-        let settings = self.config.screen(&screen.name);
-        let prepared = self.prepare(&settings);
-        let v = View::new(screen.clone(), settings, prepared, self.metrics);
-        Self::describe(&v);
-        self.views.insert(screen.id, v);
+        let _ = self.work.send(Work::Screen(screen.clone()));
     }
 
     fn screen_removed(&mut self, id: ScreenId) {
-        self.views.remove(&id);
+        self.outputs.remove(&id);
+        self.live.remove(id);
+        let _ = self.work.send(Work::Removed(id));
     }
 
     fn covered(&mut self, id: ScreenId, covered: bool) {
-        if let Some(v) = self.views.get_mut(&id) {
-            v.set_covered(covered);
+        if let Some(output) = self.outputs.get_mut(&id) {
+            output.covered = covered;
+            if !covered && let Some(view) = &mut output.view {
+                view.redraw();
+            }
+            self.live.covered(id, covered);
         }
     }
 
     fn pointer(&mut self, id: ScreenId, event: PointerEvent, now: Instant) {
         let t = self.seconds(now);
-        if let Some(v) = self.views.get_mut(&id) {
+        if let Some(v) = self.view_mut(id) {
             v.pointer(event, t);
         }
     }
 
     fn wants_keyboard(&self, id: ScreenId) -> bool {
         self.config.mouse != MouseMode::Off
-            && self.views.get(&id).is_some_and(|v| {
-                v.declares_keyboard() && self.config.keyboard.allows(&v.settings.wallpaper)
-            })
+            && self
+                .outputs
+                .get(&id)
+                .and_then(|o| o.view.as_ref())
+                .is_some_and(|v| {
+                    v.declares_keyboard() && self.config.keyboard.allows(&v.settings.wallpaper)
+                })
     }
 
     fn keyboard(&mut self, id: ScreenId, event: KeyboardEvent) {
         if self.wants_keyboard(id)
-            && let Some(v) = self.views.get_mut(&id)
+            && let Some(v) = self.view_mut(id)
         {
             v.keyboard(event);
         }
@@ -372,48 +357,46 @@ impl Host for Daemon {
     fn next_frame(&mut self, id: ScreenId, now: Instant) -> Option<Instant> {
         let t = self.seconds(now);
         let limit = self.config.fps_limit(self.on_battery);
-        let pause = self.config.playback.pause_behind_fullscreen;
-        let v = self.views.get(&id)?;
-        v.next_frame(self.start, now, t, limit, pause && v.covered)
+        let output = self.outputs.get(&id)?;
+        let paused =
+            self.paused || (self.config.playback.pause_behind_fullscreen && output.covered);
+        output
+            .view
+            .as_ref()?
+            .next_frame(self.start, now, t, limit, paused)
     }
 
     fn frame(&mut self, id: ScreenId, now: Instant) -> Option<Frame<'_>> {
         let t = self.seconds(now);
-        Some(self.views.get_mut(&id)?.frame(now, t))
+        Some(self.view_mut(id)?.frame(now, t))
     }
 
-    fn presented(&mut self, id: ScreenId, now: Instant) {
-        if let Some(v) = self.views.get_mut(&id) {
-            v.drawn += 1;
+    fn shown(&mut self, id: ScreenId, now: Instant, presented: bool) {
+        if let Some(output) = self.outputs.get_mut(&id) {
+            if let Some(view) = &mut output.view
+                && view.take_wallpaper_changed()
+            {
+                self.live.wallpaper(
+                    id,
+                    WallpaperStatus {
+                        selection: view.settings.wallpaper.clone(),
+                        name: view.wallpaper.name.clone(),
+                        error: view.wallpaper.is_error(),
+                    },
+                );
+            }
+            if presented {
+                output.rate.presented(now);
+                output.drawn += 1;
+            }
         }
-        self.report(now);
+        if presented {
+            self.report(now);
+        }
     }
 }
 
+#[cfg(test)]
+mod ipc_tests;
 #[cfg(test)]
 mod script_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wallpaper_specs() {
-        assert!(load_wallpaper("fire").is_ok());
-        let e = load_wallpaper("lava").unwrap_err();
-        assert!(e.contains("fire, moon, donut"), "{e}");
-        let e = load_wallpaper("/nonexistent/x.asc").unwrap_err();
-        assert!(e.starts_with("/nonexistent/x.asc: "), "{e}");
-    }
-
-    #[test]
-    fn broken_config_names_file_and_line() {
-        let dir = std::env::temp_dir().join(format!("asciimural-cfg-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        fs::write(&path, "[playback]\nfps_cap = \"fast\"\n").unwrap();
-        let e = load_config(&path).unwrap_err();
-        assert!(e.contains("config.toml: line 2:"), "{e}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-}

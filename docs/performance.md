@@ -48,6 +48,15 @@ The default wallpaper costs 0.8% of a core more than before because `auto`
 now keeps it on the CPU (0.5% per screen), which saves 35 MiB of memory and
 the GPU's own video memory. See [ADR 0021](adr/0021-auto-renderer-by-cost.md).
 
+## IPC status smoke measurement
+
+On an isolated Sway 1.12 headless 1920×1080 output, release builds before and
+with IPC both used 0.00% of one core for idle `moon` (3 s). With `fire` set to
+60 fps on the CPU, they used 2.82% and 2.73% respectively (11 s), both
+presenting at about 60 fps. `status` reported 0.0 and 60.0 fps respectively
+for the two wallpapers. These short single-output samples are a smoke check,
+not a replacement for the real-desktop measurements above.
+
 ## Micro benchmarks (selected, per frame, one screen)
 
 | stage | before | after |

@@ -8,8 +8,7 @@ same from the terminal.
 
 **Status: early development.** The live wallpaper works on wlr-layer-shell
 compositors (Hyprland, sway, niri, KDE Plasma, COSMIC) for still, animated and
-script wallpapers, with GPU rendering and a CPU fallback. The CLI controls
-and app are next. The plan is in [`docs/roadmap.md`](docs/roadmap.md).
+script wallpapers, with GPU rendering and a CPU fallback. The CLI can control a running daemon; the app is next. The plan is in [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Platforms
 
@@ -55,6 +54,25 @@ The daemon tries the GPU by default. Put `renderer = "cpu"` before the first
 section of the config to disable GPU rendering, or `renderer = "gpu"` to
 require it.
 
+From another terminal, control the running daemon:
+
+```sh
+asciimural list
+asciimural set moon                        # every screen
+asciimural set examples/donut.asc --screen DP-1
+asciimural next
+asciimural pause
+asciimural resume
+asciimural status
+```
+
+Selections persist in `config.toml`. Pause lasts until resume or daemon
+restart. Status reports the wallpaper actually shown on each screen, its
+active renderer and measured fps (idle static wallpapers reach 0 fps). See
+[settings and the wallpaper library](docs/config.md) and the [local IPC
+protocol](docs/ipc.md). If upgrading from a pre-IPC build, stop the old daemon
+before starting the new one.
+
 You can also render a frame of a wallpaper to a picture:
 
 ```sh
@@ -62,8 +80,7 @@ asciimural render examples/fire.asc --out fire.png --size 1920x1080 --time 1.5
 asciimural render examples/donut.asc --out donut.png --effects glow,ripple --cursor 960,540 --ripple-age 0.3
 ```
 
-Coming later: `asciimural set fire`, `asciimural status` (milestone 5) and the
-app, opened by running `asciimural` alone (milestone 6).
+Coming later: the app, opened by running `asciimural` alone (milestone 6).
 
 ## Writing a script wallpaper
 

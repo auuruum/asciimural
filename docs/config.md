@@ -12,8 +12,10 @@ without a restart. (Decision: `docs/adr/0013-config.md`.)
   and line ("config.toml: line 3: `fps_cap` must be a whole number from 1 to
   240"), and the last good settings stay in use. Unknown settings are warned
   about and ignored, so a file written by a newer version still loads.
-- From milestones 5 and 6 the app and the CLI change settings by asking the
-  daemon, which writes this file. Hand edits keep working.
+- The CLI (and future app) changes settings by asking the daemon, which
+  validates and atomically replaces this file. Hand edits keep working. If
+  the disk file is broken, correct it before issuing persistent commands;
+  the daemon won't overwrite an invalid hand edit.
 
 ## Example
 
@@ -112,12 +114,38 @@ daemon logs each screen's name when it starts ("DP-1: 1920 × 1080").
 
 A wallpaper that can't be loaded (a missing file, a typo in the name) is
 replaced by an error wallpaper that says what went wrong. Saving the config
-file also re-reads every wallpaper file, so after editing an `.asc` file,
-save `config.toml` to see the change.
+file by hand also re-reads every wallpaper file, so after editing an `.asc`
+file, save `config.toml` to see the change.
 
 A script that crashes, runs too long, or exceeds its memory budget is stopped
 on that screen and replaced by an error wallpaper. The other screens keep
 drawing. Saving the config starts a new instance.
+
+## Wallpaper library and live commands
+
+`asciimural list` asks the daemon for the built-ins (`fire`, `moon`, `donut`)
+followed by valid `.asc` files directly inside the OS data directory's
+`asciimural/wallpapers` folder (on Linux, `~/.local/share/asciimural/wallpapers`
+by default). Create the folder and copy files there to add them to the
+library. Files are listed by path order, with their wallpaper titles and
+paths. Invalid and non-UTF-8 files are skipped with a log warning. The
+library scan is limited to 512 `.asc` files.
+
+`asciimural set NAME` accepts a built-in name, a unique library title, or a
+path to an `.asc` file anywhere. Use the path to disambiguate a title; built-in
+names take precedence. CLI paths are resolved relative to the calling terminal,
+not the daemon. If the file can't be loaded, the command fails without changing
+settings. `--screen DP-1` changes just one connected screen. Without it, `set`
+changes `screens.default.wallpaper` and clears wallpaper overrides, including
+for disconnected screens, but keeps other screen settings. `next` uses the
+current default wallpaper's selection to cycle through `list` in order, wraps
+at the end, and changes all screens. A selection outside the list starts at
+the first entry.
+
+`pause` stops drawing on all screens until `resume` or a daemon restart. It
+leaves the last shown frame in place and does not change `config.toml`.
+The [IPC protocol](ipc.md) also supports reading and replacing settings and
+subscribing to updates.
 
 ## Logs
 

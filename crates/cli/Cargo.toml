@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 clap.workspace = true
 asciimural-daemon.workspace = true
+asciimural-ipc.workspace = true
 asciimural-ui.workspace = true
 asciimural-core.workspace = true
 asciimural-render-cpu.workspace = true
@@ -21,3 +22,4 @@ asciimural-script.workspace = true
 serde_json.workspace = true
 toml = { workspace = true, features = ["display"] }
 tempfile.workspace = true
+tokio.workspace = true

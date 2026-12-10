@@ -33,11 +33,11 @@ are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
 | `render-gpu` | core, render-cpu (font) | grid → GPU texture with wgpu: glyph atlas + one instance per cell |
 | `script` | core, sdk | loads a script's WASM module in wasmtime and calls it each frame |
 | `sdk` | | the script author's API; builds for `wasm32-unknown-unknown` |
-| `ipc` | | request/response/event types and the line framing |
+| `ipc` | | request/response/event types, line framing and local transport |
 | `platform` | core, sdk, render-cpu/gpu | draws and presents frames for each desktop backend, behind `cfg` |
 | `daemon` | core, render-cpu (font metrics), script, ipc, platform | the background process |
 | `ui` | core, render-cpu/gpu, ipc | the egui app |
-| `cli` | core, daemon, ui, render-cpu, script | argument parsing (clap) and commands |
+| `cli` | core, daemon, ipc, ui, render-cpu, script | argument parsing (clap) and commands |
 | `asciimural` | cli | `main()` |
 
 ## Data flow
@@ -73,9 +73,12 @@ The daemon implements `asciimural_platform::Host`, and the backend calls it:
 - `covered`: a fullscreen app starts or stops covering a screen.
 - `next_frame`: when a screen next needs drawing (`None` = not until
   something changes).
-- `frame` / `presented`: prepare the grid, then report a successful presentation.
-- `woken`: the config watcher or the power watcher (threads in the daemon)
-  called the `Waker`; reload.
+- `frame` / `shown`: prepare the grid, then report when it is on screen and
+  whether the backend submitted a new frame.
+- `renderer_changed`: report the selected CPU/GPU path or its release.
+- `woken`: the control or power thread called the `Waker`; install prepared
+  scenes or apply a runtime flag. IPC accept, reads, writes, library scans,
+  and settings/scene preparation do not run on the compositor thread.
 
 The backend follows the daemon's `renderer` setting. In `auto`, every output
 starts on the CPU and moves to the GPU only when CPU drawing gets expensive,
@@ -108,7 +111,8 @@ the screen drops back to the wallpaper's own rate (`core::input::Tracker`).
 - Every message carries the protocol version (`asciimural_ipc::PROTOCOL_VERSION`).
   A client with a different major version gets a clear error.
 - Requests: set wallpaper, next, pause/resume, list, status, get/set settings.
-  Events (pushed to the app): screen added/removed, wallpaper changed, fps.
+  Events (pushed to the app): screen, wallpaper, renderer, playback, settings,
+  and fps changes. See the [version 1 wire contract](docs/ipc.md).
 
 ## Config
 

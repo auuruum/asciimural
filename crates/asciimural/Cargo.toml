@@ -12,8 +12,10 @@ publish.workspace = true
 asciimural-cli.workspace = true
 
 [dev-dependencies]
+asciimural-ipc.workspace = true
 png.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
