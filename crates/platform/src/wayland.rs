@@ -80,6 +80,9 @@ const MOVING_FOR: Duration = Duration::from_secs(1);
 const RETRY_AFTER: Duration = Duration::from_millis(50);
 /// How long to wait for the compositor to release a shared-memory buffer.
 const BUFFER_WAIT: Duration = Duration::from_millis(4);
+/// A screen with no frame due for this long gives its shared-memory
+/// buffers back (several MiB each); the next frame makes new ones.
+const TRIM_AFTER: Duration = Duration::from_secs(1);
 
 /// Runs the wallpaper until the compositor goes away.
 pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
@@ -194,16 +197,20 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
             if !v.configured || v.frame_pending.is_some() {
                 continue;
             }
-            if let Some(at) = state.host.next_frame(v.id, now) {
+            let due = state.host.next_frame(v.id, now);
+            if let Some(at) = due {
                 let at = v.retry_at.map_or(at, |retry| at.max(retry));
                 if at <= now {
                     state.draw(i, now)?;
                     if let Some(retry) = state.views[i].retry_at {
                         next = Some(next.map_or(retry, |n| n.min(retry)));
                     }
-                } else {
-                    next = Some(next.map_or(at, |n| n.min(at)));
+                    continue;
                 }
+                next = Some(next.map_or(at, |n| n.min(at)));
+            }
+            if due.is_none_or(|at| at > now + TRIM_AFTER) {
+                state.views[i].trim();
             }
         }
         if state.polling() {
@@ -245,6 +252,15 @@ struct View {
 }
 
 impl View {
+    /// Frees the shared-memory buffers once the compositor is done with
+    /// them. A static wallpaper then costs no buffer memory at all.
+    fn trim(&mut self) {
+        if self.shm.as_ref().is_some_and(shm::Buffers::released) {
+            self.shm = None;
+            log::debug!("{}: idle, freed shared-memory buffers", self.name);
+        }
+    }
+
     fn pixels(&self) -> (u32, u32) {
         let s = self.scale.max(1) as u32;
         (self.size.0 * s, self.size.1 * s)

@@ -75,6 +75,14 @@ impl Buffers {
         self.current = None;
     }
 
+    /// Whether the compositor has released every buffer, so dropping them
+    /// frees their memory (the screen keeps showing the last frame).
+    pub fn released(&self) -> bool {
+        self.slots
+            .iter()
+            .all(|s| !s.buffer.slot().has_active_buffers())
+    }
+
     /// Whether a buffer is free to draw the next frame into.
     pub fn ready(&mut self) -> Result<bool, String> {
         self.free().map(|i| i.is_some())
