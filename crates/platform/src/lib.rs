@@ -89,6 +89,19 @@ pub struct Screen {
     /// Size of the image to draw, in pixels.
     pub width: u32,
     pub height: u32,
+    /// Position and size in the desktop's logical layout, when known.
+    pub area: Option<Area>,
+    /// Refresh rate in millihertz, when known.
+    pub refresh_mhz: Option<u32>,
+}
+
+/// A rectangle in the desktop's logical (scaled) coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Area {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Mouse input on one screen. Positions are in the screen's image pixels.

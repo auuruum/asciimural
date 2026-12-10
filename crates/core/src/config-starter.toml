@@ -25,6 +25,10 @@ mode = "desktop"
 enabled = false
 allow = []
 
+[system]
+# Pause, next and open the app from the tray, where the desktop has one.
+tray = true
+
 # What every screen shows.
 [screens.default]
 # A built-in wallpaper (fire, moon, donut) or the path to an .asc file.

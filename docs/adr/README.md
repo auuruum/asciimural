@@ -27,3 +27,5 @@ add a new ADR that supersedes the old one and mark the old one
 | [0019](0019-not-now.md) | Not now: publishing and releases |
 | [0020](0020-fullscreen-detection.md) | Fullscreen detection on layer-shell compositors |
 | [0021](0021-auto-renderer-by-cost.md) | `auto` renderer: CPU first, GPU only when it pays off |
+| [0022](0022-tray-in-daemon.md) | The tray icon lives in the daemon |
+| [0023](0023-previews-use-daemon-scenes.md) | App previews run the daemon's scene code |

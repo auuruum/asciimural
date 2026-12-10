@@ -1,6 +1,6 @@
 # 14. Autostart and tray
 
-- Status: accepted
+- Status: accepted; where the tray lives: [0022](0022-tray-in-daemon.md)
 - Date: 2026-12-09
 
 ## Context

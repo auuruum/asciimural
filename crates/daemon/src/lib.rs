@@ -4,10 +4,13 @@
 
 mod control;
 mod live;
-mod scene;
+pub mod scene;
 mod server;
 mod settings;
+mod tray;
 mod watch;
+
+pub use settings::{library, load_wallpaper};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -59,7 +62,7 @@ pub fn run(opts: Options) -> Result<(), BoxError> {
         Some(p) => p,
         None => default_config_path()?,
     };
-    let library = project_dirs()?.data_dir().join("wallpapers");
+    let library = library_dir()?;
     let live = Arc::new(Live::new());
     let (work, inbox) = mpsc::channel();
     // Own the endpoint before touching the settings. Keep it until the
@@ -74,7 +77,8 @@ pub fn run(opts: Options) -> Result<(), BoxError> {
 }
 
 fn init_logging() {
-    let env = env_logger::Env::default().default_filter_or("info");
+    // The tray's D-Bus library logs every call at info.
+    let env = env_logger::Env::default().default_filter_or("info,zbus=warn,tracing=warn");
     let _ = env_logger::Builder::from_env(env)
         .format_target(false)
         .try_init();
@@ -83,6 +87,11 @@ fn init_logging() {
 fn project_dirs() -> Result<directories::ProjectDirs, BoxError> {
     directories::ProjectDirs::from("", "", "asciimural")
         .ok_or_else(|| "can't find the home folder to keep settings in".into())
+}
+
+/// The folder whose `.asc` files make up the wallpaper library.
+pub fn library_dir() -> Result<PathBuf, BoxError> {
+    Ok(project_dirs()?.data_dir().join("wallpapers"))
 }
 
 /// `config.toml` in the OS's config folder.
@@ -219,6 +228,7 @@ impl Host for Daemon {
             self.metrics,
             self.tx.clone(),
             waker.clone(),
+            tray::Tray::new(self.live.clone()),
         );
         self.control = Some(
             thread::Builder::new()

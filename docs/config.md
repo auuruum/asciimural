@@ -12,7 +12,7 @@ without a restart. (Decision: `docs/adr/0013-config.md`.)
   and line ("config.toml: line 3: `fps_cap` must be a whole number from 1 to
   240"), and the last good settings stay in use. Unknown settings are warned
   about and ignored, so a file written by a newer version still loads.
-- The CLI (and future app) changes settings by asking the daemon, which
+- The CLI and the app change settings by asking the daemon, which
   validates and atomically replaces this file. Hand edits keep working. If
   the disk file is broken, correct it before issuing persistent commands;
   the daemon won't overwrite an invalid hand edit.
@@ -33,6 +33,9 @@ mode = "desktop"
 [keyboard]
 enabled = false
 allow = []
+
+[system]
+tray = true
 
 [screens.default]
 wallpaper = "fire"
@@ -94,6 +97,15 @@ layer-shell v4 and a compositor that supports on-demand focus for background
 surfaces. It is unavailable when mouse mode is `off`, or on platforms without
 a backend that can track wallpaper keyboard focus. Only allow wallpapers you
 trust, and remove the entry when you no longer want it to receive keys.
+
+## `[system]`
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `tray` | `true` | Show a tray icon with Pause/Resume, Next wallpaper and Open asciimural. Linux only for now, and only where the desktop has a StatusNotifier tray. |
+
+"Start at login" is not a setting in this file: the app's switch installs or
+removes the autostart entry (see [autostart](autostart.md)).
 
 ## `[screens.default]` and `[screens."NAME"]`
 

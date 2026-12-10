@@ -64,7 +64,9 @@ covered or paused screen may not show it until it draws again.
 
 A status snapshot has `paused` and `screens`. A screen contains `id` (unique
 until disconnect), `name`, `description`, `width` and `height` in pixels,
-`covered`, `renderer` (`cpu`, `gpu`, or `null` while no path is selected),
+`area` (its place in the desktop's layout in logical coordinates, `{x, y,
+width, height}`, or `null` when the desktop doesn't say), `refresh_mhz`
+(refresh rate in millihertz, or `null`), `covered`, `renderer` (`cpu`, `gpu`, or `null` while no path is selected),
 `fps`, and `wallpaper`. The latter is `null` before any frame is shown;
 otherwise it has `selection` (the setting behind the displayed wallpaper),
 `name` (the displayed wallpaper's title, or `error`), and `error` (boolean).

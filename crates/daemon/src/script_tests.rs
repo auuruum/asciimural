@@ -43,6 +43,8 @@ pub(super) fn screen(id: ScreenId) -> Screen {
         description: String::new(),
         width: 320,
         height: 200,
+        area: None,
+        refresh_mhz: None,
     }
 }
 

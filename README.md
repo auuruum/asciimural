@@ -8,7 +8,8 @@ same from the terminal.
 
 **Status: early development.** The live wallpaper works on wlr-layer-shell
 compositors (Hyprland, sway, niri, KDE Plasma, COSMIC) for still, animated and
-script wallpapers, with GPU rendering and a CPU fallback. The CLI can control a running daemon; the app is next. The plan is in [`docs/roadmap.md`](docs/roadmap.md).
+script wallpapers, with GPU rendering and a CPU fallback. The app and the CLI control a running daemon. The plan is in
+[`docs/roadmap.md`](docs/roadmap.md).
 
 ## Platforms
 
@@ -54,7 +55,19 @@ The daemon tries the GPU by default. Put `renderer = "cpu"` before the first
 section of the config to disable GPU rendering, or `renderer = "gpu"` to
 require it.
 
-From another terminal, control the running daemon:
+Open the app to browse the library, put a wallpaper on each screen,
+customize it and change settings; every change applies at once:
+
+```sh
+asciimural          # no arguments opens the app
+```
+
+Drop `.asc` files onto its window to add them to your library. The app
+can start the daemon for you and turn on starting at login. The daemon also
+shows a tray icon (pause, next wallpaper, open the app) where your desktop
+has a tray.
+
+Or, from a terminal, control the running daemon:
 
 ```sh
 asciimural list

@@ -153,6 +153,16 @@ pub struct WallpaperStatus {
     pub error: bool,
 }
 
+/// Where a screen sits in the desktop's layout, in logical (scaled)
+/// coordinates.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScreenArea {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ScreenStatus {
     pub id: u32,
@@ -160,6 +170,12 @@ pub struct ScreenStatus {
     pub description: String,
     pub width: u32,
     pub height: u32,
+    /// `null` when the desktop doesn't say where the screen is.
+    #[serde(default)]
+    pub area: Option<ScreenArea>,
+    /// Refresh rate in millihertz, `null` when unknown.
+    #[serde(default)]
+    pub refresh_mhz: Option<u32>,
     pub wallpaper: Option<WallpaperStatus>,
     pub renderer: Option<Renderer>,
     pub covered: bool,

@@ -72,6 +72,17 @@ A full GPU rebuild (new layout, new atlas) got slower (planet 1080p @6px:
 808 → 969 µs) because every slot is written; it happens only when the
 screen or the font size changes.
 
+## The app (2026-12-10)
+
+Same machine, release build, the Library tab animating the built-in
+wallpapers (tiled by Hyprland to 945 × 1025), measured from `/proc` over 8 s:
+3.1% of one core, 190 MiB RSS (mostly the GPU driver, as in the egui spike
+of ADR 0015), 10 threads. Previews are drawn by the CPU renderer with
+partial repaint, at most 30 fps, only while on screen; a texture is
+uploaded only when its preview changed. Not yet measured: the window hidden
+or minimized (the spike measured about 0% with egui on Wayland, because the
+compositor stops frame callbacks).
+
 ## What changed
 
 - Partial repaint on the CPU: only changed cells are redrawn and damaged,
