@@ -425,13 +425,8 @@ impl Renderer {
             let row = r * cols;
             let new = &grid.cells()[row + l.cols.start..row + l.cols.end];
             let old = &from.grid.cells()[row + l.cols.start..row + l.cols.end];
-            if new == old {
-                continue;
-            }
-            for (i, (n, o)) in new.iter().zip(old).enumerate() {
-                if n == o {
-                    continue;
-                }
+            for i in asciimural_core::changed_cells(new, old) {
+                let (n, o) = (&new[i], &old[i]);
                 any = true;
                 let c = l.cols.start + i;
                 // Blank cells draw no glyph, whatever their character.
