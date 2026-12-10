@@ -28,3 +28,6 @@ toml_edit.workspace = true
 [dev-dependencies]
 serde_json.workspace = true
 wat.workspace = true
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+ksni.workspace = true

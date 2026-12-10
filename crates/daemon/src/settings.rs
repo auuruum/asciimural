@@ -181,7 +181,8 @@ fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> &'a mut dyn TableLike 
         .expect("validated config tables")
 }
 
-pub(crate) fn load_wallpaper(spec: &str) -> Result<Wallpaper, String> {
+/// Loads a `wallpaper` setting: a built-in name or an `.asc` path.
+pub fn load_wallpaper(spec: &str) -> Result<Wallpaper, String> {
     if !looks_like_path(spec) {
         return builtin::get(spec).ok_or_else(|| {
             format!("no wallpaper called {spec:?}; use `asciimural list` or give an .asc file path")
@@ -213,7 +214,8 @@ fn read_wallpaper(path: &Path) -> Result<Wallpaper, String> {
     Ok(parsed.wallpaper)
 }
 
-pub(crate) fn library(dir: &Path) -> Result<Vec<LibraryEntry>, Failure> {
+/// The built-ins followed by the valid `.asc` files in `dir`.
+pub fn library(dir: &Path) -> Result<Vec<LibraryEntry>, Failure> {
     let mut wallpapers: Vec<_> = builtin::names()
         .map(|name| LibraryEntry {
             name: name.into(),

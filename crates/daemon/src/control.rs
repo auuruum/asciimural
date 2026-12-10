@@ -16,6 +16,7 @@ use crate::{
     Msg,
     scene::{Prepared, View},
     settings::{self, Settings},
+    tray::Tray,
 };
 
 pub(crate) struct Pending {
@@ -46,6 +47,7 @@ pub(crate) struct Control {
     engine: Option<Result<Engine, ScriptError>>,
     host: Sender<Msg>,
     waker: Waker,
+    tray: Tray,
 }
 
 impl Control {
@@ -55,8 +57,10 @@ impl Control {
         metrics: CellMetrics,
         host: Sender<Msg>,
         waker: Waker,
+        tray: Tray,
     ) -> Self {
         Self {
+            tray,
             settings,
             library,
             screens: BTreeMap::new(),
@@ -69,6 +73,7 @@ impl Control {
     }
 
     pub fn run(mut self, inbox: Receiver<Work>) {
+        self.tray.enable(self.settings.config.system.tray);
         while let Ok(work) = inbox.recv() {
             match work {
                 Work::Screen(screen) => {
@@ -97,6 +102,7 @@ impl Control {
                 Work::Stop => break,
             }
         }
+        self.tray.enable(false);
     }
 
     fn send(&self, msg: Msg) {
@@ -135,6 +141,7 @@ impl Control {
             .into_iter()
             .map(|screen| self.prepare(screen))
             .collect();
+        self.tray.enable(self.settings.config.system.tray);
         self.send(Msg::Apply {
             config: self.settings.config.clone(),
             views,

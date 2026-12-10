@@ -170,6 +170,20 @@ impl KeyboardConfig {
     }
 }
 
+/// `[system]`: how asciimural fits into the desktop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemConfig {
+    /// Show a tray icon with pause, next and open, where the desktop has a
+    /// tray.
+    pub tray: bool,
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        SystemConfig { tray: true }
+    }
+}
+
 /// Everything in `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
@@ -177,6 +191,7 @@ pub struct Config {
     pub playback: Playback,
     pub mouse: MouseMode,
     pub keyboard: KeyboardConfig,
+    pub system: SystemConfig,
     /// `[screens.default]`: what every screen shows unless overridden.
     pub default_screen: ScreenConfig,
     /// `[screens."NAME"]`, keyed by the output's connector name (`DP-1`).
@@ -280,6 +295,14 @@ impl Config {
                 }
             }
             p.unknown("keyboard", t);
+        }
+
+        if let Some(v) = table.remove("system") {
+            let mut t = p.table("system", v)?;
+            if let Some(v) = t.remove("tray") {
+                config.system.tray = p.bool("system.tray", v)?;
+            }
+            p.unknown("system", t);
         }
 
         if let Some(v) = table.remove("screens") {
@@ -533,6 +556,13 @@ mod tests {
     #[test]
     fn starter_file_is_the_default() {
         assert_eq!(parse(Config::STARTER), Config::default());
+    }
+
+    #[test]
+    fn tray_can_be_turned_off() {
+        assert!(!parse("[system]\ntray = false\n").system.tray);
+        let error = Config::parse("[system]\ntray = 1\n").unwrap_err();
+        assert_eq!(error.line, Some(2));
     }
 
     #[test]

@@ -23,6 +23,10 @@ asciimural-ui = { path = "crates/ui" }
 asciimural-cli = { path = "crates/cli" }
 
 base64 = "0.23"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "wgpu", "wayland", "x11"] }
+egui = "0.38"
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu", "snapshot"] }
+ksni = { version = "0.3.8", default-features = false, features = ["tokio", "blocking"] }
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4.6", features = ["derive"] }
 directories = "6"
