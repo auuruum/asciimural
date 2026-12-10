@@ -1,8 +1,23 @@
 # Starting asciimural at login
 
 Run **one** of these, not several. (A second daemon refuses to start: "the
-daemon is already running".) The app's "Start at login" switch (milestone 6)
-will manage this for you.
+daemon is already running".)
+
+## The app's switch
+
+Settings → System → "Start at login" does this for you on Linux:
+
+- When your session runs `graphical-session.target` (KDE Plasma, COSMIC,
+  uwsm), it writes the systemd user unit below with the path of the running
+  binary, then runs `systemctl --user enable asciimural.service`.
+- Otherwise it writes the XDG autostart entry below.
+- Turning it off disables the unit and removes the entry. It doesn't stop a
+  running daemon.
+
+Hyprland without uwsm reads neither; the switch says so. Use the Lua snippet
+below instead. The app's "Start" button (shown while the daemon isn't
+running) uses `systemctl --user start` when the unit is installed, and
+otherwise starts `asciimural daemon` in the background.
 
 The examples assume `cargo install --path crates/asciimural`, which puts the
 binary in `~/.cargo/bin`.

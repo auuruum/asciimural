@@ -36,7 +36,7 @@ are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
 | `ipc` | | request/response/event types, line framing and local transport |
 | `platform` | core, sdk, render-cpu/gpu | draws and presents frames for each desktop backend, behind `cfg` |
 | `daemon` | core, render-cpu (font metrics), script, ipc, platform | the background process |
-| `ui` | core, render-cpu/gpu, ipc | the egui app |
+| `ui` | core, daemon (scenes, library), render-cpu, script, ipc | the egui app; previews run the daemon's scene code (ADR 0023) |
 | `cli` | core, daemon, ipc, ui, render-cpu, script | argument parsing (clap) and commands |
 | `asciimural` | cli | `main()` |
 
@@ -92,8 +92,8 @@ desktop is ready for a new frame (on Wayland, the previous frame callback
 has arrived). The daemon keeps one `View` per screen (wallpaper prepared with
 that screen's colors, mouse tracker, timing) in `crates/daemon/src/scene.rs`.
 
-The app's previews use the same `core` code and a renderer, so a preview is
-exactly what the wallpaper will look like.
+The app's previews use the daemon's own `scene::View` and the CPU renderer,
+so a preview is exactly what the wallpaper will look like (ADR 0023).
 
 ## Frame scheduling and saving resources
 
@@ -111,6 +111,8 @@ the screen drops back to the wallpaper's own rate (`core::input::Tracker`).
 - Every message carries the protocol version (`asciimural_ipc::PROTOCOL_VERSION`).
   A client with a different major version gets a clear error.
 - Requests: set wallpaper, next, pause/resume, list, status, get/set settings.
+  Status includes each screen's place in the desktop layout, for the app's
+  screen diagram.
   Events (pushed to the app): screen, wallpaper, renderer, playback, settings,
   and fps changes. See the [version 1 wire contract](docs/ipc.md).
 

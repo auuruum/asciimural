@@ -53,10 +53,10 @@ owner tests it and merges it; only then does the next one start.
 
 ## Milestone 6: `feat/ui`
 
-- [ ] The egui app per `docs/design.md`: Library, Screens, Customize, Settings
-- [ ] `.asc` import by drag and drop
-- [ ] Tray icon
-- [ ] `egui_kittest` snapshot tests for each screen
+- [x] The egui app per `docs/design.md`: Library, Screens, Customize, Settings
+- [x] `.asc` import by drag and drop
+- [x] Tray icon (in the daemon, ADR 0022)
+- [x] `egui_kittest` snapshot tests for each screen
 - [ ] Owner approves the look on their machine
 
 **First working version**: runs on Hyprland, KDE and COSMIC. Update the README

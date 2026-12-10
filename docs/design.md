@@ -47,6 +47,7 @@ reference, not code to port: the app is built in egui.
 | `text-3` | `#8a8a8a` | captions, inactive tabs, hints |
 | `text-disabled` | `#5c5c5c` | disabled items (Playlists tab until built) |
 | `on-accent` | `#050505` | text and knobs on accent fills |
+| `error` | `#ff6b6b` | a failed command, a broken settings file, a failed import |
 | `accent` | dynamic | see below |
 
 **Accent rules**
@@ -124,6 +125,10 @@ fonts.
     `text` + a 2px accent underline; inactive tabs are `text-3`.
   - on the right: a status dot + text ("running on 3 screens", "paused"),
     then a Pause/Resume button (`surface-3`, `border`)
+  - when the daemon isn't running: "not running" and a Start button in the
+    same place, which starts it
+  - when a command fails: one line of `error` text left of the status, until
+    the next action
 - **Hero** (Library):
   - a full-width `well`, height 330, radius 10, showing the live preview of the
     selected wallpaper
@@ -163,11 +168,17 @@ fonts.
   - a `well` panel showing the real monitor arrangement from the compositor or
     OS, scaled to fit, with gaps of about 10px between screens
   - each screen shows its live wallpaper
+  - each screen has a 1px `border` edge, so a dark wallpaper doesn't vanish
+    into the well
   - the selected screen gets an accent outline (offset 4)
   - a mono label under each screen
   - caption: "ARRANGED AS IN YOUR COMPOSITOR · CLICK A SCREEN"
 - **Breadcrumb**: mono 12 UPPERCASE `text-3`, for example
   `← LIBRARY / FIRE / CUSTOMIZE`.
+- **Drop overlay**: while files are dragged over the window, the page dims
+  to `#000` at 86% with a 2px accent outline (radius 10, inset 24) and
+  "Drop .asc files to add them to the library" (Inter 18/700). After the
+  drop, the result shows next to the library count (`text-3`, or `error`).
 
 ## Screens
 
@@ -176,7 +187,14 @@ fonts.
      grid
    - clicking a tile selects it (hero and accent update)
    - double-click or Enter opens Customize
-   - dropping `.asc` files onto the window imports them
+   - dropping `.asc` files onto the window imports them: valid files are
+     copied into the library folder (never overwriting; files already
+     there are skipped), and the Library tab opens
+   - script previews use a fixed character size: 10 px in the hero, 8 in
+     tiles, 7 in the screen diagram and 6 in the strip. At the real size a
+     1080p screen shrunk into a tile would be a blur of 2 px characters.
+     Everything else (colors, background, effects, fill/fit) comes from
+     `[screens.default]`
 2. **Screens**:
    - the screen diagram, then a sentence "<SCREEN> is showing <Wallpaper>"
      (title size) with "Use on all screens" (ghost) and "Customize" (primary)
@@ -186,16 +204,28 @@ fonts.
 3. **Customize**:
    - a breadcrumb, then a large live preview on the left that reacts
      instantly to every control
+   - the preview is the target screen at its real aspect, scaled down
+     exactly, character size included
    - under the preview, a mono caption: the target screen and resolution,
-     and the resulting grid ("320 × 108 CELLS · 30 FPS")
+     and the resulting grid ("320 × 108 CELLS · 30 FPS"; "STILL" for a
+     static picture)
+   - the target screen is the selected screen when opened from Screens, and
+     the primary screen when opened from Library
    - the right column (320–380 wide), in this order:
      - wallpaper name and description
-     - TEXT: character size slider (6–24 px) and frame rate slider (1–60)
-     - LAYOUT · COLOR: Fill/Fit, then Wallpaper colors / One color, then
-       background swatches
+     - TEXT: character size slider (6–24 px) and frame rate slider (1–60).
+       Character size applies to scripts only and frame rate to animated
+       wallpapers; otherwise the control is disabled and a 12px `text-3`
+       note says why
+     - LAYOUT · COLOR: Fill/Fit (disabled for scripts, which always cover
+       the screen), then Wallpaper colors / One color (`#ededed`), then
+       background swatches: Wallpaper's own, Black `#000000`, Ink
+       `#0b0d14`, Graphite `#161616`, Ember `#140904`
      - EFFECTS · PERMISSIONS: switches for Glow, Ripple and Lens, and
        Keyboard input (off by default, with the focus-only hint)
-     - at the bottom: "Apply to <screen>" (primary) and "Reset" (ghost)
+     - at the bottom: "Apply to <screen>" (primary) and "Reset" (ghost).
+       Reset returns the controls to `[screens.default]`. Apply writes only
+       what differs from `[screens.default]` to `[screens."<screen>"]`
 4. **Settings**:
    - a centered column, max width 780
    - "Settings" title, then the subtitle "Changes apply instantly. The daemon
@@ -203,10 +233,18 @@ fonts.
    - sections:
      - PLAYBACK: pause behind fullscreen apps, save battery, frame rate cap
        (30/60/120/144)
-     - RENDERING: Auto/GPU/CPU, with a hint that changes per choice
+     - RENDERING: Auto/GPU/CPU, with a hint that changes per choice. Auto:
+       "Starts on the CPU and moves busy screens to the GPU" (ADR 0021);
+       GPU: "Vulkan, Metal or DirectX. Errors if unavailable"; CPU: "Never
+       opens the GPU. Works everywhere"
      - MOUSE · KEYBOARD: Desktop/Everywhere/Off, with a hint per choice; allow
        keyboard input
-     - SYSTEM: start at login, tray icon, config file path + "Open folder"
+     - SYSTEM: start at login (the app installs or removes the autostart
+       entry, `docs/autostart.md`), tray icon (`[system] tray`), config
+       file path + "Open folder"
+   - while the daemon isn't running, or the file on disk is broken, the
+     controls are disabled and a line under the subtitle says why (`error`
+     for a broken file)
 5. **Playlists**: no design yet. Design it, get approval, and add it here
    before building it.
 
@@ -219,7 +257,15 @@ fonts.
   0% CPU with egui, and it must stay that way.
 - Only previews that are on screen are rendered.
 - Every change in the app is sent to the daemon immediately and saved to the
-  config. There is no Save button anywhere.
+  config. There is no Save button anywhere, with one exception: Customize's
+  "Apply to <screen>". Settings in `config.toml` belong to screens, not to
+  wallpapers, and Customize can edit a wallpaper that no screen shows yet,
+  so its controls change the preview until Apply puts them on the screen.
+- The primary screen is the first screen the daemon reports. Wayland has no
+  notion of a primary monitor.
+- If the daemon isn't running, the app still shows the library (read from
+  disk) and its previews, says "not running" in the header and offers
+  Start. It looks for the daemon again every second.
 - No modal dialogs except to confirm deleting a wallpaper.
 - No animations longer than 150ms. Selection and hover changes are instant
   or 100ms fades.
