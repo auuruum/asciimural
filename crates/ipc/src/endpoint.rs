@@ -1,5 +1,6 @@
 //! Endpoint discovery and the platform-specific access checks.
 
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -86,6 +87,17 @@ impl Endpoint {
         Ok(Self { directory })
     }
 
+    /// Reserves the app window independently of the daemon. Returns `None`
+    /// if another app already holds the reservation.
+    pub fn try_lock_app(&self) -> io::Result<Option<AppLock>> {
+        let file = os::open_lock_file(&self.directory, "app.lock")?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(AppLock { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+
     /// Binds the endpoint and holds exclusive ownership until the listener drops.
     /// Call from a Tokio runtime with I/O and time enabled.
     pub async fn bind(&self) -> io::Result<Listener> {
@@ -96,6 +108,12 @@ impl Endpoint {
     pub async fn connect(&self) -> io::Result<Stream> {
         os::connect(self).await.map(Stream)
     }
+}
+
+/// Keep this guard alive until the app exits. The file stays in place, but the
+/// OS releases its lock when the handle closes, even if the app is killed.
+pub struct AppLock {
+    _file: File,
 }
 
 pub struct Listener {

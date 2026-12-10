@@ -42,8 +42,7 @@ fn socket(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) async fn bind(endpoint: &Endpoint) -> io::Result<Listener> {
-    let dir = &endpoint.directory;
+pub(super) fn open_lock_file(dir: &Path, name: &str) -> io::Result<fs::File> {
     match DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
@@ -57,10 +56,16 @@ pub(super) async fn bind(endpoint: &Endpoint) -> io::Result<Listener> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir.join("daemon.lock"))?;
+        .open(dir.join(name))?;
     if !lock.metadata()?.is_file() {
         return Err(denied("IPC lock is not a regular file"));
     }
+    Ok(lock)
+}
+
+pub(super) async fn bind(endpoint: &Endpoint) -> io::Result<Listener> {
+    let dir = &endpoint.directory;
+    let lock = open_lock_file(dir, "daemon.lock")?;
     match lock.try_lock() {
         Ok(()) => (),
         Err(TryLockError::WouldBlock) => return Err(occupied()),

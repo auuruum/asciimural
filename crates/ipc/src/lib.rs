@@ -6,7 +6,7 @@ mod endpoint;
 mod lines;
 
 pub use client::{Client, ClientError, Subscription};
-pub use endpoint::{Endpoint, Listener, Stream};
+pub use endpoint::{AppLock, Endpoint, Listener, Stream};
 pub use lines::{FrameError, Lines, MAX_LINE_BYTES};
 
 use serde::{Deserialize, Serialize};

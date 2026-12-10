@@ -251,7 +251,9 @@ fonts.
 ## Behavior
 
 - Window: default 1280×800, minimum 960×640. The grid reflows, and side
-  columns wrap under the main column on narrow windows.
+  columns wrap under the main column on narrow windows. If the app is already
+  open, launching it again (including from the tray) does not open another
+  window.
 - Previews animate at the wallpaper's fps, capped at 30 in the app. They stop
   completely when the window is hidden or minimized: this was measured at about
   0% CPU with egui, and it must stay that way.

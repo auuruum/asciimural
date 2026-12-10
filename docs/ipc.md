@@ -1,6 +1,6 @@
 # Local IPC protocol (version 1)
 
-The CLI and future app use `asciimural-ipc`. The daemon owns the screens and
+The CLI and app use `asciimural-ipc`. The daemon owns the screens and
 writes settings; closing a client never stops the wallpaper.
 
 ## Endpoint and framing
@@ -14,6 +14,9 @@ writes settings; closing a client never stops the wallpaper.
   and a hash of the runtime path. Only that SID can open the pipe. Windows
   releases the endpoint when the last instance closes. The transport is
   implemented and tested independently of the Windows wallpaper backend.
+- The GUI holds a separate `app.lock` in the same runtime directory. It does
+  not need the daemon to be running. Do not remove the lock file; the OS
+  releases the lock when the GUI exits.
 - Tests can set `ASCIIMURAL_RUNTIME_DIR` to the same **absolute, private**
   scratch path for clients and daemon. Use `daemon --config` with a scratch
   config too. This changes the IPC endpoint, not the desktop backend; it

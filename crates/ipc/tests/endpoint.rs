@@ -32,6 +32,19 @@ async fn endpoint_is_exclusive_and_can_be_rebound_after_shutdown() {
     assert!(endpoint.bind().await.is_ok());
 }
 
+#[tokio::test]
+async fn app_and_daemon_have_separate_lifetimes() {
+    let scratch = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::in_directory(scratch.path().join("ipc")).unwrap();
+    let daemon = endpoint.bind().await.unwrap();
+    let app = endpoint.try_lock_app().unwrap().unwrap();
+    assert!(endpoint.try_lock_app().unwrap().is_none());
+    drop(daemon);
+    assert!(endpoint.try_lock_app().unwrap().is_none());
+    drop(app);
+    assert!(endpoint.try_lock_app().unwrap().is_some());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_only_reclaims_a_stale_socket_in_a_private_directory() {
