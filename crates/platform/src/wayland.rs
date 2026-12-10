@@ -16,6 +16,7 @@
 
 mod gpu;
 mod keyboard;
+mod shm;
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
@@ -23,7 +24,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use asciimural_render_cpu::{Font, PixelFormat, Renderer, Target};
+use asciimural_render_cpu::{Font, Renderer};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_dispatch2, delegate_registry,
@@ -49,13 +50,13 @@ use smithay_client_toolkit::{
             LayerSurfaceConfigure,
         },
     },
-    shm::{Shm, ShmHandler, slot::SlotPool},
+    shm::{Shm, ShmHandler},
 };
 use wayland_client::{
     Connection, Proxy, QueueHandle,
     backend::{ObjectData, ObjectId},
     globals::registry_queue_init,
-    protocol::{wl_callback, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    protocol::{wl_callback, wl_output, wl_pointer, wl_seat, wl_surface},
 };
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1 as handle, zwlr_foreign_toplevel_manager_v1 as manager,
@@ -77,6 +78,20 @@ const POLL_RESTING: Duration = Duration::from_millis(100);
 const MOVING_FOR: Duration = Duration::from_secs(1);
 /// Back off after an unavailable swapchain image instead of spinning.
 const RETRY_AFTER: Duration = Duration::from_millis(50);
+/// How long to wait for the compositor to release a shared-memory buffer.
+const BUFFER_WAIT: Duration = Duration::from_millis(4);
+/// A screen with no frame due for this long gives its shared-memory
+/// buffers back (several MiB each); the next frame makes new ones.
+const TRIM_AFTER: Duration = Duration::from_secs(1);
+/// With `renderer = "auto"`, a screen moves to the GPU once drawing it on
+/// the CPU costs more than this share of one core, measured over
+/// `COST_WINDOW`. Below it, the GPU's memory (driver, swapchain) costs
+/// more than the CPU time it would save.
+const GPU_ABOVE: f64 = 0.02;
+const COST_WINDOW: Duration = Duration::from_secs(3);
+/// A screen that drew nothing on the GPU for this long goes back to the
+/// CPU; the GPU device closes when no screen uses it.
+const GPU_IDLE: Duration = Duration::from_secs(30);
 
 /// Runs the wallpaper until the compositor goes away.
 pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
@@ -178,6 +193,7 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
         last_motion: None,
         toplevels: HashMap::new(),
         warned_everywhere: false,
+        gpu_broken: false,
     };
     state.host.started(waker);
     state.apply_mouse_mode();
@@ -188,20 +204,38 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
         let mut next: Option<Instant> = None;
         for i in 0..state.views.len() {
             let v = &state.views[i];
-            if !v.configured || v.frame_pending.is_some() {
+            if !v.configured {
                 continue;
             }
-            if let Some(at) = state.host.next_frame(v.id, now) {
+            if v.frame_pending.is_some() {
+                // Hidden screens may never get their frame callback.
+                if let Some(at) = state.release_idle_gpu(i, None, now) {
+                    next = Some(next.map_or(at, |n| n.min(at)));
+                }
+                continue;
+            }
+            let due = state.host.next_frame(v.id, now);
+            if let Some(at) = due {
                 let at = v.retry_at.map_or(at, |retry| at.max(retry));
                 if at <= now {
                     state.draw(i, now)?;
                     if let Some(retry) = state.views[i].retry_at {
                         next = Some(next.map_or(retry, |n| n.min(retry)));
                     }
-                } else {
-                    next = Some(next.map_or(at, |n| n.min(at)));
+                    continue;
                 }
+                next = Some(next.map_or(at, |n| n.min(at)));
             }
+            if due.is_none_or(|at| at > now + TRIM_AFTER) {
+                state.views[i].trim();
+            }
+            if let Some(at) = state.release_idle_gpu(i, due, now) {
+                next = Some(next.map_or(at, |n| n.min(at)));
+            }
+        }
+        if state.gpu.is_some() && !state.views.iter().any(|v| matches!(v.paint, Paint::Gpu(_))) {
+            log::info!("no screen draws on the GPU; closing the GPU device");
+            state.gpu = None;
         }
         if state.polling() {
             if state.poll_at <= now {
@@ -228,7 +262,7 @@ struct View {
     id: ScreenId,
     output: wl_output::WlOutput,
     layer: LayerSurface,
-    pool: Option<SlotPool>,
+    shm: Option<shm::Buffers>,
     paint: Paint,
     retry_at: Option<Instant>,
     /// Surface size in logical pixels, from the last configure.
@@ -239,9 +273,53 @@ struct View {
     frame_pending: Option<wl_callback::WlCallback>,
     covered: bool,
     name: String,
+    /// `auto` renderer: draw on the GPU (when it works).
+    want_gpu: bool,
+    /// CPU time spent drawing since `cost_since`, to decide `want_gpu`.
+    cost: Duration,
+    cost_since: Option<Instant>,
+    /// The last frame drawn on the GPU.
+    gpu_drawn: Option<Instant>,
 }
 
 impl View {
+    /// Adds the CPU drawing time since `started` and, once a window is
+    /// complete, asks for the GPU if drawing here is expensive.
+    fn measure(&mut self, started: Instant, now: Instant) {
+        let since = *self.cost_since.get_or_insert(now);
+        if now - since > COST_WINDOW * 2 {
+            // Idle in between: measure afresh.
+            self.cost = Duration::ZERO;
+            self.cost_since = Some(now);
+        }
+        self.cost += started.elapsed();
+        let span = now - since;
+        if span < COST_WINDOW {
+            return;
+        }
+        let share = self.cost.as_secs_f64() / span.as_secs_f64();
+        self.cost = Duration::ZERO;
+        self.cost_since = Some(now);
+        if share > GPU_ABOVE {
+            log::info!(
+                "{}: drawing takes {:.1}% of a core; moving to the GPU",
+                self.name,
+                share * 100.0
+            );
+            self.want_gpu = true;
+            self.paint = Paint::Pending;
+        }
+    }
+
+    /// Frees the shared-memory buffers once the compositor is done with
+    /// them. A static wallpaper then costs no buffer memory at all.
+    fn trim(&mut self) {
+        if self.shm.as_ref().is_some_and(shm::Buffers::released) {
+            self.shm = None;
+            log::debug!("{}: idle, freed shared-memory buffers", self.name);
+        }
+    }
+
     fn pixels(&self) -> (u32, u32) {
         let s = self.scale.max(1) as u32;
         (self.size.0 * s, self.size.1 * s)
@@ -284,6 +362,8 @@ struct State {
     last_motion: Option<Instant>,
     toplevels: HashMap<ObjectId, Toplevel>,
     warned_everywhere: bool,
+    /// The GPU failed with `renderer = "auto"`: stay on the CPU.
+    gpu_broken: bool,
 }
 
 impl State {
@@ -305,6 +385,7 @@ impl State {
             }
             self.gpu = None;
             self.cpu = None;
+            self.gpu_broken = false;
         }
         if let Some(Err(e)) = self.gpu.as_ref().map(gpu::Gpu::check) {
             for i in 0..self.views.len() {
@@ -329,11 +410,43 @@ impl State {
             "{}: GPU renderer failed ({error}); using CPU renderer",
             v.name
         );
+        self.gpu_broken = true;
         v.paint = Paint::Cpu;
         v.retry_at = None;
         v.frame_pending = None;
         self.host.redraw(v.id);
         Ok(())
+    }
+
+    /// With `renderer = "auto"`, moves screen `i` back to the CPU when it
+    /// has drawn nothing on the GPU for [`GPU_IDLE`] and no frame is due
+    /// soon. Returns when to check again.
+    fn release_idle_gpu(
+        &mut self,
+        i: usize,
+        due: Option<Instant>,
+        now: Instant,
+    ) -> Option<Instant> {
+        let v = &mut self.views[i];
+        if self.renderer_mode != RendererMode::Auto || !matches!(v.paint, Paint::Gpu(_)) {
+            return None;
+        }
+        let drawn = *v.gpu_drawn.get_or_insert(now);
+        if due.is_some_and(|at| at <= now + TRIM_AFTER) {
+            return None;
+        }
+        let at = drawn + GPU_IDLE;
+        if at > now {
+            return Some(at);
+        }
+        log::info!("{}: idle on the GPU; moving back to the CPU", v.name);
+        v.want_gpu = false;
+        v.gpu_drawn = None;
+        v.paint = Paint::Pending;
+        v.frame_pending = None;
+        v.retry_at = None;
+        self.host.redraw(v.id);
+        None
     }
 
     fn start_gpu(&mut self, i: usize) -> Result<(), String> {
@@ -346,7 +459,7 @@ impl State {
             surface
         };
         v.paint = Paint::Gpu(Box::new(surface));
-        v.pool = None;
+        v.shm = None;
         log::info!("{}: using GPU renderer", v.name);
         Ok(())
     }
@@ -355,9 +468,16 @@ impl State {
         let v = &mut self.views[i];
         v.retry_at = None;
         if matches!(v.paint, Paint::Pending) {
-            if self.renderer_mode == RendererMode::Cpu {
+            let gpu = match self.renderer_mode {
+                RendererMode::Gpu => true,
+                RendererMode::Auto => v.want_gpu && !self.gpu_broken,
+                RendererMode::Cpu => false,
+            };
+            if !gpu {
                 log::info!("{}: using CPU renderer", v.name);
                 v.paint = Paint::Cpu;
+                v.cost = Duration::ZERO;
+                v.cost_since = None;
             } else if let Err(e) = self.start_gpu(i) {
                 self.gpu_failed(i, &e)?;
             }
@@ -378,14 +498,20 @@ impl State {
         let Paint::Gpu(surface) = &mut v.paint else {
             unreachable!()
         };
+        let Some(frame) = self.host.frame(v.id, now) else {
+            return Ok(());
+        };
+        if surface.shows(&frame, size) {
+            // Same picture as on screen: nothing to send.
+            return Ok(());
+        }
         let Some(texture) = surface.acquire(gpu, size)? else {
             v.retry_at = Some(Instant::now() + RETRY_AFTER);
             return Ok(());
         };
-        let Some(frame) = self.host.frame(v.id, now) else {
-            return Ok(());
-        };
-        gpu.draw(frame, &texture, surface.format(), size)?;
+        let format = surface.format();
+        gpu.draw(surface.layer(), frame, &texture, format, size)?;
+        v.gpu_drawn = Some(now);
 
         let wl = v.layer.wl_surface();
         v.frame_pending = Some(wl.frame(&self.qh, FrameDone(v.id)));
@@ -396,33 +522,34 @@ impl State {
 
     fn draw_cpu(&mut self, i: usize, now: Instant) -> Result<(), Error> {
         let v = &mut self.views[i];
-        let (w, h) = v.pixels();
-        let len = w as usize * h as usize * 4;
-        let error = |e: &dyn std::fmt::Display| {
-            Error::Failed(format!("{}: shared memory buffer: {e}", v.name))
-        };
-        if v.pool.is_none() {
-            v.pool = Some(SlotPool::new(len, &self.shm).map_err(|e| error(&e))?);
+        let size = v.pixels();
+        let name = &v.name;
+        let error = |e: String| Error::Failed(format!("{name}: shared memory buffer: {e}"));
+        if v.shm.as_ref().is_none_or(|b| b.size() != size) {
+            v.shm = Some(shm::Buffers::new(&self.shm, size).map_err(error)?);
         }
-        let (buffer, canvas) = v
-            .pool
-            .as_mut()
-            .expect("just created")
-            .create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Xrgb8888)
-            .map_err(|e| error(&e))?;
+        let buffers = v.shm.as_mut().expect("just made");
+        if !buffers.ready().map_err(error)? {
+            // The compositor still holds every buffer; it releases one soon.
+            v.retry_at = Some(Instant::now() + BUFFER_WAIT);
+            return Ok(());
+        }
         let Some(frame) = self.host.frame(v.id, now) else {
             return Ok(());
         };
-        let mut target = Target::new(&mut canvas[..len], w, h, PixelFormat::Bgra)
-            .expect("buffer is sized for the output");
         let cpu = self
             .cpu
             .get_or_insert_with(|| Renderer::new(Font::bundled()));
-        cpu.draw_into(frame.grid, &frame.placement, frame.background, &mut target);
-
-        let surface = v.layer.wl_surface();
-        buffer.attach_to(surface).map_err(|e| error(&e))?;
-        surface.damage_buffer(0, 0, w as i32, h as i32);
+        let surface = v.layer.wl_surface().clone();
+        let started = Instant::now();
+        let shown = buffers.show(cpu, &frame, &surface).map_err(error)?;
+        if self.renderer_mode == RendererMode::Auto && !self.gpu_broken {
+            v.measure(started, now);
+        }
+        if !shown {
+            // Same picture as on screen: nothing to send.
+            return Ok(());
+        }
         v.frame_pending = Some(surface.frame(&self.qh, FrameDone(v.id)));
         v.layer.commit();
         self.host.presented(v.id, now);
@@ -682,7 +809,7 @@ impl OutputHandler for State {
             id,
             output,
             layer,
-            pool: None,
+            shm: None,
             paint: Paint::Pending,
             retry_at: None,
             size: (0, 0),
@@ -692,6 +819,10 @@ impl OutputHandler for State {
             frame_pending: None,
             covered: false,
             name,
+            want_gpu: false,
+            cost: Duration::ZERO,
+            cost_since: None,
+            gpu_drawn: None,
         };
         set_input_region(&self.compositor, &view, self.mouse);
         view.layer.commit();
@@ -757,6 +888,12 @@ impl LayerShellHandler for State {
         // for the previous configuration is still pending.
         v.frame_pending = None;
         v.retry_at = None;
+        if let Some(b) = &mut v.shm {
+            b.forget();
+        }
+        if let Paint::Gpu(s) = &mut v.paint {
+            s.forget();
+        }
         self.host.redraw(v.id);
         if changed {
             let (width, height) = v.pixels();
@@ -768,7 +905,13 @@ impl LayerShellHandler for State {
                 height,
             };
             log::info!("{}: {width} × {height}", screen.name);
+            let (id, covered) = (v.id, v.covered);
             self.host.screen(&screen);
+            // Covered state may have been found before the host knew this
+            // screen; repeat it so a fullscreen app at start-up pauses it.
+            if covered {
+                self.host.covered(id, true);
+            }
             if self.hyprland.is_some() {
                 self.refresh_hyprland_covered();
             }

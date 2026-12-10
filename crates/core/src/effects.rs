@@ -125,6 +125,24 @@ const RAMP: &[char] = &[' ', '.', ':', '-', '=', '+', '*', '#', '%', '@'];
 /// density of any ASCII character.
 const DENSITY: &str = " .'`^\",:;Il!i><~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
 
+/// Position of each ASCII character in [`DENSITY`] (`u8::MAX`: absent).
+const DENSITY_INDEX: [u8; 128] = {
+    let mut table = [u8::MAX; 128];
+    let bytes = DENSITY.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        table[bytes[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
+
+/// How much ink `ch` has, 0 to 1, if it is in [`DENSITY`].
+fn density(ch: char) -> Option<f32> {
+    let i = *DENSITY_INDEX.get(ch as usize)?;
+    (i != u8::MAX).then(|| f32::from(i) / (DENSITY.len() - 1) as f32)
+}
+
 /// Draws `src` with `effects` into `dst` (resized to match).
 ///
 /// - `aspect`: cell width / cell height, so circles are round on screen.
@@ -142,77 +160,210 @@ pub fn apply(
     let (cols, rows) = (src.cols(), src.rows());
     let blank = Cell::blank(dust, Rgb::BLACK);
     dst.resize(cols, rows, blank);
-    if !effects.visible(input) {
-        dst.cells_mut().copy_from_slice(src.cells());
+    dst.cells_mut().copy_from_slice(src.cells());
+    if !effects.visible(input) || cols == 0 || rows == 0 {
         return;
     }
-
-    // Sizes are relative to the grid height, in rows.
-    let h = rows as f32;
-    let radius = h * 0.14;
-    let lens_radius = radius * 1.4;
-    let speed = h * 0.55;
-    let band = (h * 0.05).max(0.5);
-    let seed = (t * 12.0).max(0.0) as u32;
-    let pointer = input.pointer.filter(|p| p.presence > 0.0);
-
+    let fx = Frame::new(effects, input, rows, aspect, t, dust);
+    // Outside the circles around the cursor and the ripple rings every
+    // cell is its source cell, already copied. Visit only cells that may
+    // change; `Frame::cell` decides exactly.
+    let mut spans = Vec::new();
     for r in 0..rows {
-        for c in 0..cols {
-            let (x, y) = (c as f32 + 0.5, r as f32 + 0.5);
-            // Sample offset (in row units) and brightness boost.
-            let (mut ox, mut oy, mut boost) = (0.0f32, 0.0f32, 0.0f32);
-
-            if let Some(p) = pointer {
-                let dx = (x - p.col) * aspect;
-                let dy = y - p.row;
-                let d = (dx * dx + dy * dy).sqrt().max(1e-3);
-                if effects.lens && d < lens_radius {
-                    let k = 1.0 - d / lens_radius;
-                    let pull = k * k * d * 0.6 * p.presence;
-                    ox -= dx / d * pull;
-                    oy -= dy / d * pull;
-                }
-                if effects.glow && d < radius {
-                    let k = 1.0 - d / radius;
-                    boost += k * k * p.presence;
-                }
+        fx.spans(r, cols, &mut spans);
+        for &(c0, c1) in &spans {
+            for c in c0..c1 {
+                let cell = fx.cell(src, c, r);
+                dst.set(c, r, cell);
             }
-
-            if effects.ripple {
-                for rp in input.ripples.iter().filter(|r| r.age < RIPPLE_LIFETIME) {
-                    let dx = (x - rp.col) * aspect;
-                    let dy = y - rp.row;
-                    let d = (dx * dx + dy * dy).sqrt().max(1e-3);
-                    let off = d - rp.age.max(0.0) * speed;
-                    if off.abs() < band * 2.5 {
-                        let fade = 1.0 - rp.age / RIPPLE_LIFETIME;
-                        let wave = (-(off / band).powi(2)).exp() * fade;
-                        let push = wave * band * 1.2;
-                        ox += dx / d * push;
-                        oy += dy / d * push;
-                        boost += wave * 0.9;
-                    }
-                }
-            }
-
-            let sc = (c as f32 + ox / aspect).round();
-            let sr = (r as f32 + oy).round();
-            let mut cell = if sc >= 0.0 && sr >= 0.0 {
-                src.get(sc as usize, sr as usize).copied()
-            } else {
-                None
-            }
-            .unwrap_or_else(|| {
-                // Pulled in from outside the grid: background only.
-                let own = src.get(c, r).expect("inside the grid");
-                Cell::blank(own.fg, own.bg)
-            });
-
-            if boost > 0.01 {
-                cell = brighten(cell, boost.min(1.0), hash(c as u32, r as u32, seed), dust);
-            }
-            dst.set(c, r, cell);
         }
+    }
+}
+
+/// Everything [`apply`] computes once per frame.
+struct Frame {
+    effects: Effects,
+    pointer: Option<Pointer>,
+    aspect: f32,
+    radius: f32,
+    lens_radius: f32,
+    band: f32,
+    seed: u32,
+    dust: Rgb,
+    /// Live ripples: center, ring radius now, fade.
+    rings: Vec<(f32, f32, f32, f32)>,
+}
+
+impl Frame {
+    fn new(
+        effects: Effects,
+        input: &InputState,
+        rows: usize,
+        aspect: f32,
+        t: f64,
+        dust: Rgb,
+    ) -> Frame {
+        // Sizes are relative to the grid height, in rows.
+        let h = rows as f32;
+        let radius = h * 0.14;
+        let speed = h * 0.55;
+        let rings = input
+            .ripples
+            .iter()
+            .filter(|r| r.age < RIPPLE_LIFETIME)
+            .map(|r| {
+                (
+                    r.col,
+                    r.row,
+                    r.age.max(0.0) * speed,
+                    1.0 - r.age / RIPPLE_LIFETIME,
+                )
+            })
+            .collect();
+        Frame {
+            effects,
+            pointer: input.pointer.filter(|p| p.presence > 0.0),
+            aspect,
+            radius,
+            lens_radius: radius * 1.4,
+            band: (h * 0.05).max(0.5),
+            seed: (t * 12.0).max(0.0) as u32,
+            dust,
+            rings,
+        }
+    }
+
+    /// Column ranges of row `r` that an effect may touch, sorted and
+    /// merged. Generous by a cell on each side; [`Frame::cell`] is exact.
+    fn spans(&self, r: usize, cols: usize, out: &mut Vec<(usize, usize)>) {
+        out.clear();
+        let y = r as f32 + 0.5;
+        let aspect = self.aspect.max(1e-6);
+        // Cells whose center is within `outer` (and not within `inner`) of
+        // (`col`, `row`), in row units, with x scaled by `aspect`.
+        let mut ring = |col: f32, row: f32, outer: f32, inner: f32| {
+            let dy = y - row;
+            let o2 = outer * outer - dy * dy;
+            if outer <= 0.0 || o2 <= 0.0 {
+                return;
+            }
+            let ho = o2.sqrt() / aspect;
+            let i2 = inner * inner - dy * dy;
+            let hi = if inner > 0.0 && i2 > 0.0 {
+                i2.sqrt() / aspect
+            } else {
+                0.0
+            };
+            let center = col - 0.5;
+            let clamp = |x: f32| x.clamp(0.0, cols as f32) as usize;
+            let lo = clamp((center - ho).floor() - 1.0);
+            let hi_end = clamp((center + ho).ceil() + 2.0);
+            if hi > 2.0 {
+                // Skip the untouched inside of the ring.
+                let a = clamp((center - hi).ceil() + 1.0);
+                let b = clamp((center + hi).floor() - 1.0);
+                if a < b {
+                    out.push((lo, a));
+                    out.push((b, hi_end));
+                    return;
+                }
+            }
+            out.push((lo, hi_end));
+        };
+        if let Some(p) = self.pointer {
+            let mut reach = 0.0f32;
+            if self.effects.glow {
+                reach = reach.max(self.radius);
+            }
+            if self.effects.lens {
+                reach = reach.max(self.lens_radius);
+            }
+            ring(p.col, p.row, reach + 1.0, 0.0);
+        }
+        if self.effects.ripple {
+            for &(col, row, at, _) in &self.rings {
+                let width = self.band * 2.5;
+                ring(col, row, at + width + 1.0, at - width - 1.0);
+            }
+        }
+        out.retain(|(a, b)| a < b);
+        if out.len() > 1 {
+            out.sort_unstable();
+            let mut merged = 0;
+            for i in 1..out.len() {
+                if out[i].0 <= out[merged].1 {
+                    out[merged].1 = out[merged].1.max(out[i].1);
+                } else {
+                    merged += 1;
+                    out[merged] = out[i];
+                }
+            }
+            out.truncate(merged + 1);
+        }
+    }
+
+    /// The effected cell at (`c`, `r`).
+    fn cell(&self, src: &Grid, c: usize, r: usize) -> Cell {
+        let aspect = self.aspect;
+        let (x, y) = (c as f32 + 0.5, r as f32 + 0.5);
+        // Sample offset (in row units) and brightness boost.
+        let (mut ox, mut oy, mut boost) = (0.0f32, 0.0f32, 0.0f32);
+
+        if let Some(p) = self.pointer {
+            let dx = (x - p.col) * aspect;
+            let dy = y - p.row;
+            let d = (dx * dx + dy * dy).sqrt().max(1e-3);
+            if self.effects.lens && d < self.lens_radius {
+                let k = 1.0 - d / self.lens_radius;
+                let pull = k * k * d * 0.6 * p.presence;
+                ox -= dx / d * pull;
+                oy -= dy / d * pull;
+            }
+            if self.effects.glow && d < self.radius {
+                let k = 1.0 - d / self.radius;
+                boost += k * k * p.presence;
+            }
+        }
+
+        if self.effects.ripple {
+            let band = self.band;
+            for &(col, row, at, fade) in &self.rings {
+                let dx = (x - col) * aspect;
+                let dy = y - row;
+                let d = (dx * dx + dy * dy).sqrt().max(1e-3);
+                let off = d - at;
+                if off.abs() < band * 2.5 {
+                    let wave = (-(off / band).powi(2)).exp() * fade;
+                    let push = wave * band * 1.2;
+                    ox += dx / d * push;
+                    oy += dy / d * push;
+                    boost += wave * 0.9;
+                }
+            }
+        }
+
+        let sc = (c as f32 + ox / aspect).round();
+        let sr = (r as f32 + oy).round();
+        let mut cell = if sc >= 0.0 && sr >= 0.0 {
+            src.get(sc as usize, sr as usize).copied()
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            // Pulled in from outside the grid: background only.
+            let own = src.get(c, r).expect("inside the grid");
+            Cell::blank(own.fg, own.bg)
+        });
+
+        if boost > 0.01 {
+            cell = brighten(
+                cell,
+                boost.min(1.0),
+                hash(c as u32, r as u32, self.seed),
+                self.dust,
+            );
+        }
+        cell
     }
 }
 
@@ -228,15 +379,12 @@ fn brighten(cell: Cell, amount: f32, rnd: f32, dust: Rgb) -> Cell {
         return cell;
     }
     let fg = cell.fg.lerp(Rgb::WHITE, amount * 0.35);
-    match DENSITY.chars().position(|d| d == cell.ch) {
-        Some(i) => {
-            let v = i as f32 / (DENSITY.chars().count() - 1) as f32;
-            Cell {
-                ch: ramp(v + amount * 0.35),
-                fg,
-                ..cell
-            }
-        }
+    match density(cell.ch) {
+        Some(v) => Cell {
+            ch: ramp(v + amount * 0.35),
+            fg,
+            ..cell
+        },
         // Not plain ASCII (box drawing, blocks): keep the shape, brighten it.
         None => Cell { fg, ..cell },
     }
@@ -413,5 +561,151 @@ mod tests {
         );
         assert_eq!(a, b);
         assert!(a.cells().iter().any(|c| !c.is_blank()), "dust expected");
+    }
+
+    #[test]
+    fn density_table_matches_the_string() {
+        for ch in (0u8..=127).map(char::from).chain(['\u{2588}', 'é']) {
+            let slow = DENSITY
+                .chars()
+                .position(|d| d == ch)
+                .map(|i| i as f32 / (DENSITY.chars().count() - 1) as f32);
+            assert_eq!(density(ch), slow, "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn matches_the_reference_on_random_input() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let chars: Vec<char> = " .:-=+*#%@abcXYZ\u{2588}\u{2502}".chars().collect();
+        for case in 0..400 {
+            let cols = 1 + (rnd() * 120.0) as usize;
+            let rows = 1 + (rnd() * 60.0) as usize;
+            let mut src = Grid::new(cols, rows, Cell::blank(Rgb::WHITE, Rgb::BLACK));
+            for c in src.cells_mut() {
+                c.ch = chars[(rnd() * chars.len() as f32) as usize % chars.len()];
+                c.fg = Rgb::new((rnd() * 255.0) as u8, 90, 200);
+            }
+            let pos = |r: f32, n: usize| r * (n as f32 * 1.6) - n as f32 * 0.3;
+            let input = InputState {
+                pointer: (rnd() < 0.8).then(|| Pointer {
+                    col: pos(rnd(), cols),
+                    row: pos(rnd(), rows),
+                    presence: rnd() * 1.2,
+                }),
+                ripples: (0..(rnd() * 4.0) as usize)
+                    .map(|_| Ripple {
+                        col: pos(rnd(), cols),
+                        row: pos(rnd(), rows),
+                        age: rnd() * 1.5 - 0.1,
+                    })
+                    .collect(),
+            };
+            let fx = Effects {
+                glow: rnd() < 0.6,
+                ripple: rnd() < 0.6,
+                lens: rnd() < 0.4,
+            };
+            let aspect = 0.3 + rnd();
+            let t = f64::from(rnd() * 10.0);
+            let (mut fast, mut slow) = (src.clone(), src.clone());
+            apply(fx, &src, &mut fast, &input, aspect, t, Rgb::WHITE);
+            reference(fx, &src, &mut slow, &input, aspect, t, Rgb::WHITE);
+            assert_eq!(fast, slow, "case {case}: {fx:?} {input:?} aspect {aspect}");
+        }
+    }
+
+    /// The effects as they were before they skipped untouched cells.
+    #[allow(clippy::too_many_arguments)]
+    fn reference(
+        effects: Effects,
+        src: &Grid,
+        dst: &mut Grid,
+        input: &InputState,
+        aspect: f32,
+        t: f64,
+        dust: Rgb,
+    ) {
+        let (cols, rows) = (src.cols(), src.rows());
+        let blank = Cell::blank(dust, Rgb::BLACK);
+        dst.resize(cols, rows, blank);
+        if !effects.visible(input) {
+            dst.cells_mut().copy_from_slice(src.cells());
+            return;
+        }
+
+        // Sizes are relative to the grid height, in rows.
+        let h = rows as f32;
+        let radius = h * 0.14;
+        let lens_radius = radius * 1.4;
+        let speed = h * 0.55;
+        let band = (h * 0.05).max(0.5);
+        let seed = (t * 12.0).max(0.0) as u32;
+        let pointer = input.pointer.filter(|p| p.presence > 0.0);
+
+        for r in 0..rows {
+            for c in 0..cols {
+                let (x, y) = (c as f32 + 0.5, r as f32 + 0.5);
+                // Sample offset (in row units) and brightness boost.
+                let (mut ox, mut oy, mut boost) = (0.0f32, 0.0f32, 0.0f32);
+
+                if let Some(p) = pointer {
+                    let dx = (x - p.col) * aspect;
+                    let dy = y - p.row;
+                    let d = (dx * dx + dy * dy).sqrt().max(1e-3);
+                    if effects.lens && d < lens_radius {
+                        let k = 1.0 - d / lens_radius;
+                        let pull = k * k * d * 0.6 * p.presence;
+                        ox -= dx / d * pull;
+                        oy -= dy / d * pull;
+                    }
+                    if effects.glow && d < radius {
+                        let k = 1.0 - d / radius;
+                        boost += k * k * p.presence;
+                    }
+                }
+
+                if effects.ripple {
+                    for rp in input.ripples.iter().filter(|r| r.age < RIPPLE_LIFETIME) {
+                        let dx = (x - rp.col) * aspect;
+                        let dy = y - rp.row;
+                        let d = (dx * dx + dy * dy).sqrt().max(1e-3);
+                        let off = d - rp.age.max(0.0) * speed;
+                        if off.abs() < band * 2.5 {
+                            let fade = 1.0 - rp.age / RIPPLE_LIFETIME;
+                            let wave = (-(off / band).powi(2)).exp() * fade;
+                            let push = wave * band * 1.2;
+                            ox += dx / d * push;
+                            oy += dy / d * push;
+                            boost += wave * 0.9;
+                        }
+                    }
+                }
+
+                let sc = (c as f32 + ox / aspect).round();
+                let sr = (r as f32 + oy).round();
+                let mut cell = if sc >= 0.0 && sr >= 0.0 {
+                    src.get(sc as usize, sr as usize).copied()
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    // Pulled in from outside the grid: background only.
+                    let own = src.get(c, r).expect("inside the grid");
+                    Cell::blank(own.fg, own.bg)
+                });
+
+                if boost > 0.01 {
+                    cell = brighten(cell, boost.min(1.0), hash(c as u32, r as u32, seed), dust);
+                }
+                dst.set(c, r, cell);
+            }
+        }
     }
 }

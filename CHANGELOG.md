@@ -8,7 +8,30 @@ once it has releases.
 
 ## [Unreleased]
 
+### Fixed
+
+- A screen already covered by a fullscreen app when the daemon starts is
+  now paused; it used to keep drawing behind the app.
+
+### Changed
+
+- Much lighter daemon. The CPU renderer repaints and sends to the
+  compositor only the cells that changed (pixel-identical to a full
+  redraw), frames that change nothing are not sent at all, and full draws
+  are 3–4× faster. Mouse effects only compute cells near the cursor and
+  ripples. On three 1080p screens, `fire.asc` went from 5.5% to 1.5% of a
+  core and the planet script from 21% to 10% (CPU renderer).
+- `asciimural build` compiles scripts with LTO and one codegen unit (up to
+  26% faster frames); the SDK's `ramp` no longer decodes UTF-8 for ASCII
+  ramps.
+- Scripts compile on the daemon's thread, so no idle compiler threads stay
+  behind (21 threads down to 5).
+
 ### Added
+
+- `asciimural-bench`: benchmarks for every hot path
+  (`cargo run --release -p asciimural-bench [filter]`), and
+  `crates/bench/live.sh` to measure the real daemon.
 
 - Wayland GPU rendering with wgpu: one glyph atlas and direct presentation
   to each output, with live `renderer = "auto" | "gpu" | "cpu"` selection and

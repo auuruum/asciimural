@@ -2,7 +2,8 @@
 # restarts. Every setting is described in docs/config.md:
 # https://github.com/auuruum/asciimural/blob/main/docs/config.md
 
-# auto: use the GPU when available; gpu: require it; cpu: never use it.
+# auto: CPU, moving to the GPU when drawing gets expensive; gpu: require it;
+# cpu: never use it.
 renderer = "auto"
 
 [playback]

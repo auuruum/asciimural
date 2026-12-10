@@ -1,0 +1,20 @@
+[package]
+name = "asciimural-bench"
+description = "Micro and pipeline benchmarks for every crate (run with --release)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+asciimural-core.workspace = true
+asciimural-render-cpu.workspace = true
+asciimural-render-gpu.workspace = true
+asciimural-script.workspace = true
+pollster.workspace = true
+wgpu.workspace = true

@@ -77,9 +77,11 @@ The daemon implements `asciimural_platform::Host`, and the backend calls it:
 - `woken`: the config watcher or the power watcher (threads in the daemon)
   called the `Waker`; reload.
 
-The backend follows the daemon's `renderer` setting. In `auto`, a GPU surface
-failure switches that output to the CPU; device failure switches every output
-using that device. A config change to `renderer` replaces the presentation
+The backend follows the daemon's `renderer` setting. In `auto`, every output
+starts on the CPU and moves to the GPU only when CPU drawing gets expensive,
+then back after 30 idle seconds (ADR 0021). A GPU surface failure switches
+that output to the CPU; device failure switches every output using that
+device. A screen with no frame due frees its shared-memory buffers. A config change to `renderer` replaces the presentation
 path without restarting the daemon.
 
 The backend draws a screen when `next_frame` says it is due **and** the
