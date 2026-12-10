@@ -1,7 +1,7 @@
 # Settings: `config.toml`
 
-The daemon reads one TOML file and applies every change as soon as you save
-it. It never restarts. (Decision: `docs/adr/0013-config.md`.)
+The daemon reads one TOML file and applies changes as soon as you save it,
+without a restart. (Decision: `docs/adr/0013-config.md`.)
 
 - **Where:** the OS config folder. On Linux that's
   `~/.config/asciimural/config.toml`. `asciimural daemon --config FILE` uses
@@ -18,6 +18,8 @@ it. It never restarts. (Decision: `docs/adr/0013-config.md`.)
 ## Example
 
 ```toml
+renderer = "auto"
+
 [playback]
 pause_behind_fullscreen = true
 save_battery = true
@@ -42,6 +44,20 @@ effects = ["glow", "ripple"]
 wallpaper = "~/art/tower.asc"
 fit = "fit"
 ```
+
+## `renderer`
+
+Set this at the top of the file, before any `[table]` headers. It applies to
+all screens and can be changed while the daemon is running.
+
+| Value | Meaning |
+|---|---|
+| `"auto"` (default) | Draw directly on the GPU when possible. If the GPU or a screen's GPU surface fails, log why and draw the affected screen on the CPU. |
+| `"gpu"` | Require hardware GPU rendering. If it fails, the daemon exits with an error instead of falling back. |
+| `"cpu"` | Use shared-memory buffers without opening a GPU device. |
+
+This controls the live wallpaper. `asciimural render` still uses the CPU for
+reproducible PNGs.
 
 ## `[playback]`
 
@@ -105,6 +121,7 @@ drawing. Saving the config starts a new instance.
 
 ## Logs
 
-The daemon logs to standard error (the journal under systemd:
+The daemon logs the chosen renderer for each screen and the GPU's name and
+backend. Logs go to standard error (the journal under systemd:
 `journalctl --user -u asciimural`). `RUST_LOG=asciimural_daemon=debug` adds
 the measured frame rate of each screen every 10 seconds.

@@ -1,7 +1,7 @@
 //! Desktop backends, one module per platform, selected with `cfg`.
 //!
 //! A backend owns the screens and the event loop. It asks a [`Host`] (the
-//! daemon) when each screen needs a new frame, hands it pixels to draw into,
+//! daemon) when each screen needs a new frame, draws and presents that frame,
 //! and reports screens coming and going, the mouse, and fullscreen apps.
 //!
 //! A backend that is not written yet returns [`Error::NotSupported`], never
@@ -11,7 +11,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub use asciimural_core::config::MouseMode;
+pub use asciimural_core::config::{MouseMode, RendererMode};
+use asciimural_core::{Grid, Placement, Rgb};
 pub use asciimural_sdk::{Button, Key};
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -142,6 +143,13 @@ impl fmt::Debug for Waker {
     }
 }
 
+/// A wallpaper frame ready to draw, after scripts, layout and effects.
+pub struct Frame<'a> {
+    pub grid: &'a Grid,
+    pub placement: Placement,
+    pub background: Rgb,
+}
+
 /// What a backend needs from the daemon. Every call happens on the
 /// backend's thread.
 pub trait Host {
@@ -151,6 +159,9 @@ pub trait Host {
     fn woken(&mut self);
     /// How the backend should handle the mouse. Read after every call.
     fn mouse_mode(&self) -> MouseMode;
+    fn renderer_mode(&self) -> RendererMode;
+    /// Request a fresh frame, e.g. after changing the presentation path.
+    fn redraw(&mut self, id: ScreenId);
     /// A screen appeared, or its size changed.
     fn screen(&mut self, screen: &Screen);
     fn screen_removed(&mut self, id: ScreenId);
@@ -162,9 +173,10 @@ pub trait Host {
     /// When the screen next needs drawing; `None` means not until something
     /// changes. A time in the past means now.
     fn next_frame(&mut self, id: ScreenId, now: Instant) -> Option<Instant>;
-    /// Draws the screen into `pixels`: `width × height` pixels, rows without
-    /// padding, 4 bytes each in B, G, R, X order.
-    fn draw(&mut self, id: ScreenId, now: Instant, pixels: &mut [u8]);
+    /// Prepares the frame to present on this screen.
+    fn frame(&mut self, id: ScreenId, now: Instant) -> Option<Frame<'_>>;
+    /// Records a successfully presented frame for the frame rate log.
+    fn presented(&mut self, id: ScreenId, now: Instant);
 }
 
 /// Runs the wallpaper with the backend for the current desktop until an

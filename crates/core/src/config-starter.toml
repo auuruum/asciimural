@@ -2,6 +2,9 @@
 # restarts. Every setting is described in docs/config.md:
 # https://github.com/auuruum/asciimural/blob/main/docs/config.md
 
+# auto: use the GPU when available; gpu: require it; cpu: never use it.
+renderer = "auto"
+
 [playback]
 # Stop drawing a screen while a fullscreen app covers it.
 pause_behind_fullscreen = true

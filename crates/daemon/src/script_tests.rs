@@ -3,6 +3,7 @@
 use super::*;
 use asciimural_core::asc::{Input, Meta, SCRIPT_ABI, Script};
 use asciimural_platform::{Button, Key};
+use asciimural_render_cpu::{Canvas, PixelFormat, Renderer};
 
 fn fixture(dir: &Path, name: &str, frame: &str, input: Vec<Input>) -> String {
     let path = dir.join(format!("{name}.asc"));
@@ -44,9 +45,16 @@ fn screen(id: ScreenId) -> Screen {
 }
 
 fn draw(daemon: &mut Daemon, id: ScreenId, at: Instant) -> Vec<u8> {
-    let mut px = vec![0; 320 * 200 * 4];
-    daemon.draw(id, at, &mut px);
-    px
+    let frame = daemon.frame(id, at).unwrap();
+    let mut canvas = Canvas::new(320, 200, PixelFormat::Bgra);
+    Renderer::new(Font::bundled()).draw(
+        frame.grid,
+        &frame.placement,
+        frame.background,
+        &mut canvas,
+    );
+    daemon.presented(id, at);
+    canvas.pixels().to_vec()
 }
 
 const COUNT_FRAMES: &str = "

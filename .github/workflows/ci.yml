@@ -32,9 +32,9 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
 
-      - name: Install Wayland keyboard dependency
+      - name: Install Wayland and headless GPU test dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev mesa-vulkan-drivers
 
       - uses: Swatinem/rust-cache@v2
 
@@ -46,6 +46,13 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+      - name: Require Vulkan pixel parity on Linux
+        if: runner.os == 'Linux'
+        env:
+          ASCIIMURAL_REQUIRE_GPU_TEST: '1'
+          WGPU_BACKEND: vulkan
+        run: cargo test -p asciimural-render-gpu
 
       - name: Build the sdk for wasm32
         run: cargo build -p asciimural-sdk --target wasm32-unknown-unknown

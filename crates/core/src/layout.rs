@@ -8,7 +8,10 @@
 //! The art is always centered.
 
 use std::fmt;
+use std::ops::Range;
 use std::str::FromStr;
+
+use crate::Grid;
 
 /// How art is scaled to the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -112,6 +115,24 @@ impl Placement {
             off_x: (width as f32 - cols as f32 * cell_w) / 2.0,
             off_y: (height as f32 - rows as f32 * cell_h) / 2.0,
         }
+    }
+
+    /// Column and row ranges whose cells touch the target.
+    pub fn visible_cells(
+        &self,
+        grid: &Grid,
+        width: u32,
+        height: u32,
+    ) -> (Range<usize>, Range<usize>) {
+        let visible = |off: f32, size: f32, limit: u32, count: usize| {
+            let first = ((-off / size).floor().max(0.0) as usize).min(count);
+            let last = (((limit as f32 - off) / size).ceil().max(0.0) as usize).min(count);
+            first..last
+        };
+        (
+            visible(self.off_x, self.cell_w, width, grid.cols()),
+            visible(self.off_y, self.cell_h, height, grid.rows()),
+        )
     }
 
     /// Converts a pixel position to fractional cell coordinates (column,

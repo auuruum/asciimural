@@ -10,6 +10,10 @@ once it has releases.
 
 ### Added
 
+- Wayland GPU rendering with wgpu: one glyph atlas and direct presentation
+  to each output, with live `renderer = "auto" | "gpu" | "cpu"` selection and
+  automatic CPU fallback by default.
+
 - `asciimural daemon`: the live wallpaper on wlr-layer-shell compositors
   (Hyprland, sway, niri, KDE Plasma, COSMIC). It covers every monitor and
   follows monitors being plugged in and out. Frames are timed to the

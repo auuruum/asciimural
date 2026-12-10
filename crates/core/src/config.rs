@@ -24,6 +24,18 @@ pub const BATTERY_FPS: u32 = 10;
 pub const DEFAULT_CHARACTER_SIZE: u8 = 12;
 pub const CHARACTER_SIZES: std::ops::RangeInclusive<u8> = 6..=24;
 
+/// Which renderer draws the wallpaper.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RendererMode {
+    /// Try GPU rendering, falling back to CPU on failure.
+    #[default]
+    Auto,
+    /// Require a working GPU renderer.
+    Gpu,
+    /// Use the CPU without opening a GPU device.
+    Cpu,
+}
+
 /// How the wallpaper reacts to the mouse.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MouseMode {
@@ -161,6 +173,7 @@ impl KeyboardConfig {
 /// Everything in `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
+    pub renderer: RendererMode,
     pub playback: Playback,
     pub mouse: MouseMode,
     pub keyboard: KeyboardConfig,
@@ -194,6 +207,20 @@ impl Config {
             warnings: Vec::new(),
         };
         let mut config = Config::default();
+
+        if let Some(v) = table.remove("renderer") {
+            config.renderer = match p.string("renderer", v)?.as_str() {
+                "auto" => RendererMode::Auto,
+                "gpu" => RendererMode::Gpu,
+                "cpu" => RendererMode::Cpu,
+                s => {
+                    return Err(p.err(
+                        "renderer",
+                        format!("unknown renderer \"{s}\" (expected auto, gpu or cpu)"),
+                    ));
+                }
+            };
+        }
 
         if let Some(v) = table.remove("playback") {
             let mut t = p.table("playback", v)?;
@@ -511,6 +538,22 @@ mod tests {
     #[test]
     fn empty_file_is_the_default() {
         assert_eq!(parse(""), Config::default());
+    }
+
+    #[test]
+    fn renderer_modes_are_validated() {
+        for (setting, mode) in [
+            ("auto", RendererMode::Auto),
+            ("gpu", RendererMode::Gpu),
+            ("cpu", RendererMode::Cpu),
+        ] {
+            assert_eq!(parse(&format!("renderer = '{setting}'")).renderer, mode);
+        }
+        for setting in ["'vulkan'", "true"] {
+            let error = Config::parse(&format!("\nrenderer = {setting}")).unwrap_err();
+            assert_eq!(error.line, Some(2));
+            assert!(error.to_string().contains("renderer"));
+        }
     }
 
     #[test]
