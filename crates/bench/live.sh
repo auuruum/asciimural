@@ -4,13 +4,15 @@
 # numbers don't depend on where the cursor is.
 #
 #   crates/bench/live.sh [seconds-per-case] [name-filter-regex]
+#
+# ASCIIMURAL_BIN picks another build, to compare with an older commit.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-bin=$root/target/release/asciimural
+bin=${ASCIIMURAL_BIN:-$root/target/release/asciimural}
 secs=${1:-20}
 filter=${2:-}
-warm=3
+warm=5
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"; pkill -x asciimural 2>/dev/null || true' EXIT
 tck=$(getconf CLK_TCK)
@@ -48,8 +50,9 @@ EOF
   t0=$(date +%s.%N); c0=$(cpu_ticks "$pid")
   sleep "$secs"
   t1=$(date +%s.%N); c1=$(cpu_ticks "$pid")
-  local rss hwm threads
+  local rss hwm threads pss
   rss=$(awk '/VmRSS/{print $2}' "/proc/$pid/status")
+  pss=$(awk '/^Pss:/{print $2}' "/proc/$pid/smaps_rollup")
   hwm=$(awk '/VmHWM/{print $2}' "/proc/$pid/status")
   threads=$(awk '/Threads/{print $2}' "/proc/$pid/status")
   kill "$wrapper" 2>/dev/null || true
@@ -63,16 +66,16 @@ EOF
     awk '{s[$1]+=$2; n[$1]++} END {for (k in s) printf "%s=%.1f ", k, s[k]/n[k]}')
   [ -n "$fps" ] || fps="(no reports: idle)"
   local gpu
-  gpu=$(grep -oE 'using [A-Z]+ renderer|falling back.*' "$tmp/log" | head -1 || true)
-  printf '%-34s cpu %5.1f%%  rss %4d MiB  peak %4d MiB  thr %2d  fps %s %s\n' \
-    "$name" "$cpu" $((rss / 1024)) $((hwm / 1024)) "$threads" "$fps" "${gpu:+[$gpu]}"
+  gpu=$(grep -oE 'using [A-Z]+ renderer|falling back.*' "$tmp/log" | tail -1 || true)
+  printf '%-36s cpu %5.1f%%  rss %4d MiB  pss %4d MiB  peak %4d MiB  thr %2d  fps %s %s\n' \
+    "$name" "$cpu" $((rss / 1024)) $((pss / 1024)) $((hwm / 1024)) "$threads" "$fps" "${gpu:+[$gpu]}"
   if grep -qE 'ERROR|panicked' "$tmp/log"; then
     grep -E 'ERROR|panicked' "$tmp/log" | head -3 | sed 's/^/    /'
   fi
 }
 
-ex=$root/examples
-for r in cpu gpu; do
+ex=${ASCIIMURAL_EXAMPLES:-$root/examples}
+for r in auto cpu gpu; do
   run "moon static ($r)" "$r" moon
   run "fire.asc frames 12fps ($r)" "$r" fire
   run "script fire 30fps @12px ($r)" "$r" "$ex/scripts/fire.asc"
