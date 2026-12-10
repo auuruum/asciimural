@@ -100,9 +100,7 @@ fn column(app: &mut App, ui: &mut Ui) {
     let login_hint = app
         .autostart_hint
         .unwrap_or("Runs the wallpaper daemon when you sign in");
-    let config_path = asciimural_daemon::default_config_path()
-        .map(|p| home_relative(&p))
-        .unwrap_or_default();
+    let config_path = app.config_path.clone();
 
     let sections: [(&str, Vec<Row>); 4] = [
         (
@@ -164,7 +162,7 @@ fn column(app: &mut App, ui: &mut Ui) {
                     label: "Start at login",
                     hint: login_hint.into(),
                     control: Control::Switch(app.autostart),
-                    enabled: crate::autostart::supported(),
+                    enabled: app.autostart_supported,
                 },
                 Row {
                     label: "Tray icon",
@@ -445,14 +443,4 @@ fn open_config_folder() -> Result<(), String> {
         .map_err(|e| format!("{opener}: {e}"))?;
     std::thread::spawn(move || child.wait());
     Ok(())
-}
-
-/// `~/.config/asciimural/config.toml` rather than the full path.
-fn home_relative(path: &std::path::Path) -> String {
-    if let Some(dirs) = directories::BaseDirs::new()
-        && let Ok(rest) = path.strip_prefix(dirs.home_dir())
-    {
-        return format!("~/{}", rest.display());
-    }
-    path.display().to_string()
 }

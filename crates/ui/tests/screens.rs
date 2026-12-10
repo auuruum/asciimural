@@ -4,6 +4,7 @@
 //! Update the images after an intentional change with
 //! `UPDATE_SNAPSHOTS=1 cargo test -p asciimural-ui --test screens`.
 
+use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use asciimural_core::{Config, builtin};
@@ -57,7 +58,21 @@ fn app() -> App {
         .map(|n| Entry::new(n.into(), true, builtin::get(n).unwrap()))
         .collect();
     let remote = Remote::fixed(status, Config::STARTER, library);
-    App::new(remote, Clock::Frozen(Instant::now()))
+    let mut app = App::new(remote, Clock::Frozen(Instant::now()));
+    // The same on every machine.
+    app.autostart = false;
+    app.autostart_supported = true;
+    app.autostart_hint = None;
+    app.config_path = "~/.config/asciimural/config.toml".into();
+    app
+}
+
+/// One GPU test at a time: lavapipe on CI crashes when several devices
+/// render at once.
+static GPU: Mutex<()> = Mutex::new(());
+
+fn gpu() -> MutexGuard<'static, ()> {
+    GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn harness(app: App) -> Harness<'static, App> {
@@ -84,12 +99,14 @@ fn snapshot(h: &mut Harness<'_, App>, name: &str) {
 
 #[test]
 fn library() {
+    let _gpu = gpu();
     let mut h = harness(app());
     snapshot(&mut h, "library");
 }
 
 #[test]
 fn screens() {
+    let _gpu = gpu();
     let mut a = app();
     a.tab = Tab::Screens;
     a.screen = Some("DP-1".into());
@@ -99,6 +116,7 @@ fn screens() {
 
 #[test]
 fn customize() {
+    let _gpu = gpu();
     let mut h = harness(app());
     h.run();
     h.get_by_role_and_label(Role::Button, "Customize").click();
@@ -107,6 +125,7 @@ fn customize() {
 
 #[test]
 fn settings() {
+    let _gpu = gpu();
     let mut a = app();
     a.tab = Tab::Settings;
     let mut h = harness(a);
@@ -115,6 +134,7 @@ fn settings() {
 
 #[test]
 fn a_setting_is_sent_to_the_daemon_and_shown_at_once() {
+    let _gpu = gpu();
     let mut a = app();
     a.tab = Tab::Settings;
     let mut h = harness(a);
@@ -131,6 +151,7 @@ fn a_setting_is_sent_to_the_daemon_and_shown_at_once() {
 
 #[test]
 fn tiles_select_and_set_wallpapers() {
+    let _gpu = gpu();
     let mut h = harness(app());
     h.run();
     h.get_by_role_and_label(Role::ListItem, "Donut").click();
@@ -148,6 +169,7 @@ fn tiles_select_and_set_wallpapers() {
 
 #[test]
 fn keyboard_shortcuts_switch_tabs_and_pause() {
+    let _gpu = gpu();
     let mut h = harness(app());
     h.run();
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num4);
@@ -164,6 +186,7 @@ fn keyboard_shortcuts_switch_tabs_and_pause() {
 
 #[test]
 fn customize_applies_to_its_screen() {
+    let _gpu = gpu();
     let mut a = app();
     a.tab = Tab::Screens;
     a.screen = Some("DP-2".into());

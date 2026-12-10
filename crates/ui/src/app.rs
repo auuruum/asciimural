@@ -42,7 +42,11 @@ pub struct App {
     pub screen: Option<String>,
     /// Whether the daemon starts at login, as last read.
     pub autostart: bool,
+    /// Whether this platform can start it at login yet.
+    pub autostart_supported: bool,
     pub autostart_hint: Option<&'static str>,
+    /// The settings file, as shown in Settings.
+    pub config_path: String,
     /// Result of the last file drop.
     pub import_note: Option<Result<String, String>>,
     /// The accent this frame.
@@ -60,7 +64,11 @@ impl App {
             filter: Filter::All,
             screen: None,
             autostart: crate::autostart::enabled(),
+            autostart_supported: crate::autostart::supported(),
             autostart_hint: crate::autostart::hint(),
+            config_path: asciimural_daemon::default_config_path()
+                .map(|p| home_relative(&p))
+                .unwrap_or_default(),
             import_note: None,
             accent: theme::FALLBACK_ACCENT,
         }
@@ -473,4 +481,14 @@ pub fn describe(w: &Wallpaper) -> String {
         parts.push(format!("{} fps", fps.round()));
     }
     parts.join(" · ")
+}
+
+/// `~/.config/asciimural/config.toml` rather than the full path.
+fn home_relative(path: &std::path::Path) -> String {
+    if let Some(dirs) = directories::BaseDirs::new()
+        && let Ok(rest) = path.strip_prefix(dirs.home_dir())
+    {
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
 }
