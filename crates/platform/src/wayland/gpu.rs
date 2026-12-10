@@ -207,7 +207,10 @@ fn surface_config(
         width: 0,
         height: 0,
         present_mode: wgpu::PresentMode::Fifo,
-        desired_maximum_frame_latency: 2,
+        // Drawing already waits for the frame callback; a deeper queue only
+        // costs a swapchain image per screen (measured: 28 MiB of video
+        // memory on three 1080p screens, same frame rate).
+        desired_maximum_frame_latency: 1,
         alpha_mode: wgpu::CompositeAlphaMode::Auto,
         view_formats,
     })
