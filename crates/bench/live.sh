@@ -13,14 +13,24 @@ bin=${ASCIIMURAL_BIN:-$root/target/release/asciimural}
 secs=${1:-20}
 filter=${2:-}
 warm=5
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"; pkill -x asciimural 2>/dev/null || true' EXIT
-tck=$(getconf CLK_TCK)
 
 if pgrep -x asciimural >/dev/null; then
   echo "an asciimural daemon is already running; stop it first" >&2
   exit 1
 fi
+
+tmp=$(mktemp -d)
+pid=
+stop_daemon() {
+  [[ -n $pid ]] || return 0
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pid=
+}
+trap 'stop_daemon; rm -rf "$tmp"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+tck=$(getconf CLK_TCK)
 
 cpu_ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
 
@@ -42,10 +52,8 @@ $extra
 EOF
   RUST_LOG=asciimural_daemon=debug,asciimural_platform=info \
     "$bin" daemon --config "$tmp/config.toml" >"$tmp/log" 2>&1 &
-  local wrapper=$!
+  pid=$!
   sleep "$warm"
-  local pid
-  pid=$(pgrep -x asciimural | head -1)
   local t0 c0 t1 c1
   t0=$(date +%s.%N); c0=$(cpu_ticks "$pid")
   sleep "$secs"
@@ -55,8 +63,7 @@ EOF
   pss=$(awk '/^Pss:/{print $2}' "/proc/$pid/smaps_rollup")
   hwm=$(awk '/VmHWM/{print $2}' "/proc/$pid/status")
   threads=$(awk '/Threads/{print $2}' "/proc/$pid/status")
-  kill "$wrapper" 2>/dev/null || true
-  wait "$wrapper" 2>/dev/null || true
+  stop_daemon
   local cpu
   cpu=$(awk -v a="$c0" -v b="$c1" -v t0="$t0" -v t1="$t1" -v k="$tck" 'BEGIN{print (b-a)/k/(t1-t0)*100}')
   # The daemon reports fps every 10 s; drop the first report (start-up).
