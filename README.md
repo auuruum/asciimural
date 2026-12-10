@@ -51,7 +51,9 @@ in `~/.config/asciimural/config.toml` (created on first run). Saved changes
 apply at once. Every setting is in [`docs/config.md`](docs/config.md), and
 starting at login is in [`docs/autostart.md`](docs/autostart.md). Stop any
 other wallpaper tool first (hyprpaper, Noctalia's wallpaper and so on).
-The daemon tries the GPU by default. Put `renderer = "cpu"` before the first
+By default (`renderer = "auto"`), each screen starts on the CPU and switches
+to the GPU if rendering that screen exceeds 2% of one CPU core. If the GPU
+fails, the daemon stays on the CPU. Set `renderer = "cpu"` before the first
 section of the config to disable GPU rendering, or `renderer = "gpu"` to
 require it.
 
@@ -92,8 +94,6 @@ You can also render a frame of a wallpaper to a picture:
 asciimural render examples/fire.asc --out fire.png --size 1920x1080 --time 1.5
 asciimural render examples/donut.asc --out donut.png --effects glow,ripple --cursor 960,540 --ripple-age 0.3
 ```
-
-Coming later: the app, opened by running `asciimural` alone (milestone 6).
 
 ## Writing a script wallpaper
 
