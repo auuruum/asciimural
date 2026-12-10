@@ -1,6 +1,7 @@
 //! Exercise the shipped binary without starting a wallpaper or depending on
 //! any daemon listening on the user's endpoint.
 
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -20,6 +21,8 @@ fn command(dir: &Path) -> Command {
 #[tokio::test]
 async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
     let dir = tempfile::tempdir().unwrap();
+    let wallpaper_path = dir.path().join("relative.asc");
+    fs::write(&wallpaper_path, "").unwrap();
     let missing = command(dir.path()).arg("status").output().unwrap();
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("start it with `asciimural daemon`"));
@@ -51,10 +54,17 @@ async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
         let response = match (args[0], request) {
             ("set", Request::Set { wallpaper, screen }) => {
                 assert_eq!(screen.as_deref(), Some("DP-1"));
-                // The CLI, not a daemon launched in a different directory,
-                // resolves relative file selections.
-                let expected = dir.path().join("relative.asc");
-                assert_eq!(Path::new(&wallpaper), expected);
+                // The CLI resolves relative paths against its own directory.
+                // The OS may return the physical path for a symlinked cwd.
+                let actual = Path::new(&wallpaper);
+                assert!(
+                    actual.is_absolute(),
+                    "expected an absolute path: {actual:?}"
+                );
+                assert_eq!(
+                    actual.canonicalize().unwrap(),
+                    wallpaper_path.canonicalize().unwrap()
+                );
                 Response::Ok
             }
             ("next", Request::Next) | ("pause", Request::Pause) | ("resume", Request::Resume) => {
