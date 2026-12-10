@@ -43,8 +43,8 @@ impl Wallpaper for Fire {
             let lean = y * (wind + (t * 2.3 - y * 14.0).sin() * 0.15);
             for col in 0..canvas.cols() {
                 let x = (col as f32 + 0.5 - w * 0.5) * aspect / unit;
-                let grain = hash(col as i32, row as i32, self.seed);
                 if y < 0.0 {
+                    let grain = hash(col as i32, row as i32, self.seed);
                     let log_a = (y + 0.042 + x * 0.18).abs() < 0.023 && x.abs() < 0.20;
                     let log_b = (y + 0.050 - x * 0.17).abs() < 0.019 && x.abs() < 0.18;
                     if log_a || log_b {
@@ -55,14 +55,19 @@ impl Wallpaper for Fire {
                     continue;
                 }
 
+                let width = 0.19 * (1.0 - y / 0.66).max(0.0).powi(2) + 0.013;
+                let plume = 1.0 - ((x - lean).abs() / width).powi(2) - y * 1.2;
+                // Noise adds at most 0.75 to the heat, so far from the
+                // plume nothing lights up: skip the noise there.
+                if plume < -0.70 {
+                    continue;
+                }
                 let noise = fbm(
                     (x - lean) * 26.0 + t * 0.9,
                     y * 16.0 - t * 3.8,
                     self.seed,
                     3,
                 );
-                let width = 0.19 * (1.0 - y / 0.66).max(0.0).powi(2) + 0.013;
-                let plume = 1.0 - ((x - lean).abs() / width).powi(2) - y * 1.2;
                 let heat = plume + (noise - 0.4) * 1.25;
                 if heat > 0.06 {
                     let fg = red
