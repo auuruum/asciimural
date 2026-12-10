@@ -1,9 +1,54 @@
-//! The asciimural app, built with egui and following `docs/design.md`.
-//! It arrives in milestone 6 (`feat/ui`).
+//! The asciimural app, built with egui and following `docs/design.md`. It
+//! is a client of the daemon: closing it never stops the wallpaper.
+
+mod app;
+mod autostart;
+mod customize;
+mod edit;
+mod library;
+mod preview;
+mod remote;
+mod screens;
+mod settings;
+mod theme;
+mod widgets;
+
+pub use app::{App, Tab};
+pub use preview::Clock;
+pub use remote::{Command, Entry, Remote};
+
+/// Window size (`docs/design.md`).
+pub const DEFAULT_SIZE: [f32; 2] = [1280.0, 800.0];
+pub const MIN_SIZE: [f32; 2] = [960.0, 640.0];
 
 /// Opens the app window.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    Err("the app is not built yet (planned: milestone 6, feat/ui). \
-         Run `asciimural --help` for the commands."
-        .into())
+    let env = env_logger::Env::default().default_filter_or("warn");
+    let _ = env_logger::Builder::from_env(env)
+        .format_target(false)
+        .try_init();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("asciimural")
+            .with_app_id("asciimural")
+            .with_inner_size(DEFAULT_SIZE)
+            .with_min_inner_size(MIN_SIZE)
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "asciimural",
+        options,
+        Box::new(|cc| {
+            setup(&cc.egui_ctx);
+            let remote = Remote::connect(cc.egui_ctx.clone());
+            Ok(Box::new(App::new(remote, Clock::Real)))
+        }),
+    )
+    .map_err(|e| format!("can't open the app window: {e}").into())
+}
+
+/// Fonts and style; tests call this too.
+pub fn setup(ctx: &egui::Context) {
+    theme::install(ctx);
 }

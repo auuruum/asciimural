@@ -1,0 +1,476 @@
+//! The app: header, tabs, routing, keyboard shortcuts and file drops.
+
+use asciimural_core::config::ScreenConfig;
+use asciimural_core::{Kind, Wallpaper};
+use asciimural_ipc::{Request, ScreenStatus};
+use egui::{
+    Align2, Color32, Frame, Key, Margin, Modifiers, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2,
+};
+
+use crate::preview::{Clock, Previews};
+use crate::remote::{Command, Entry, Link, Remote};
+use crate::theme::{self, Weight};
+use crate::widgets::{self, ButtonKind};
+use crate::{customize, library, screens, settings};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Library,
+    Screens,
+    Settings,
+}
+
+/// Library filter pills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    All,
+    Static,
+    Frames,
+    Script,
+}
+
+pub struct App {
+    pub remote: Remote,
+    pub previews: Previews,
+    pub tab: Tab,
+    /// Customize, when open, replaces the tab's page.
+    pub customize: Option<customize::State>,
+    /// The selected library wallpaper (its `wallpaper` setting).
+    pub selected: Option<String>,
+    pub filter: Filter,
+    /// The selected screen on the Screens tab (its name).
+    pub screen: Option<String>,
+    /// Whether the daemon starts at login, as last read.
+    pub autostart: bool,
+    pub autostart_hint: Option<&'static str>,
+    /// Result of the last file drop.
+    pub import_note: Option<Result<String, String>>,
+    /// The accent this frame.
+    pub accent: Color32,
+}
+
+impl App {
+    pub fn new(remote: Remote, clock: Clock) -> App {
+        App {
+            remote,
+            previews: Previews::new(clock),
+            tab: Tab::Library,
+            customize: None,
+            selected: None,
+            filter: Filter::All,
+            screen: None,
+            autostart: crate::autostart::enabled(),
+            autostart_hint: crate::autostart::hint(),
+            import_note: None,
+            accent: theme::FALLBACK_ACCENT,
+        }
+    }
+
+    /// The library entry a `wallpaper` setting selects.
+    pub fn entry(&self, spec: &str) -> Option<&Entry> {
+        self.remote
+            .library
+            .iter()
+            .find(|e| same_spec(&e.spec, spec))
+    }
+
+    /// The first screen, which counts as the primary one.
+    pub fn primary(&self) -> Option<&ScreenStatus> {
+        self.remote.status.screens.first()
+    }
+
+    pub fn screen_named(&self, name: &str) -> Option<&ScreenStatus> {
+        self.remote.status.screens.iter().find(|s| s.name == name)
+    }
+
+    /// The `wallpaper` setting shown on `screen`, as the daemon reports it
+    /// (or as configured, before the first frame).
+    pub fn showing(&self, screen: &ScreenStatus) -> String {
+        match &screen.wallpaper {
+            Some(w) => w.selection.clone(),
+            None => self.remote.config.screen(&screen.name).wallpaper,
+        }
+    }
+
+    /// Names of the screens showing `spec`.
+    pub fn screens_showing(&self, spec: &str) -> Vec<String> {
+        self.remote
+            .status
+            .screens
+            .iter()
+            .filter(|s| same_spec(&self.showing(s), spec))
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    /// The look for previews of `spec` in the gallery: the default
+    /// screen's settings with this wallpaper.
+    pub fn gallery_look(&self, spec: &str, character_size: u8) -> ScreenConfig {
+        ScreenConfig {
+            wallpaper: spec.to_owned(),
+            character_size,
+            ..self.remote.config.default_screen.clone()
+        }
+    }
+
+    /// The library entries the filter lets through.
+    pub fn filtered(&self) -> Vec<&Entry> {
+        self.remote
+            .library
+            .iter()
+            .filter(|e| match self.filter {
+                Filter::All => true,
+                Filter::Static => e.wallpaper.kind() == Kind::Static,
+                Filter::Frames => e.wallpaper.kind() == Kind::Frames,
+                Filter::Script => e.wallpaper.kind() == Kind::Script,
+            })
+            .collect()
+    }
+
+    /// Selection fallbacks: the wallpaper on the primary screen, then the
+    /// first in the library.
+    fn settle(&mut self) {
+        if self
+            .selected
+            .as_ref()
+            .is_none_or(|s| self.entry(s).is_none())
+        {
+            self.selected = self
+                .primary()
+                .map(|s| self.showing(s))
+                .filter(|s| self.entry(s).is_some())
+                .or_else(|| self.remote.library.first().map(|e| e.spec.clone()));
+        }
+        let screens = &self.remote.status.screens;
+        if self
+            .screen
+            .as_ref()
+            .is_none_or(|n| !screens.iter().any(|s| &s.name == n))
+        {
+            self.screen = screens.first().map(|s| s.name.clone());
+        }
+    }
+
+    /// The accent per `docs/design.md`.
+    fn accent_now(&self) -> Color32 {
+        let spec = if let Some(c) = &self.customize {
+            Some(c.spec.clone())
+        } else {
+            match self.tab {
+                Tab::Library => self.selected.clone(),
+                Tab::Screens => self
+                    .screen
+                    .as_deref()
+                    .and_then(|n| self.screen_named(n))
+                    .map(|s| self.showing(s)),
+                Tab::Settings => self.primary().map(|s| self.showing(s)),
+            }
+        };
+        spec.and_then(|s| self.entry(&s).map(|e| e.accent))
+            .unwrap_or(theme::FALLBACK_ACCENT)
+    }
+
+    pub fn open_customize(&mut self, spec: &str, screen: Option<String>) {
+        let from = self.tab;
+        let target = screen.or_else(|| self.primary().map(|s| s.name.clone()));
+        self.customize = Some(customize::State::new(self, spec, target, from));
+    }
+
+    pub fn toggle_pause(&mut self) {
+        let request = if self.remote.status.paused {
+            Request::Resume
+        } else {
+            Request::Pause
+        };
+        self.remote.send(Command::Request(request));
+    }
+
+    fn shortcuts(&mut self, ui: &Ui) {
+        let nothing_focused = ui.memory(|m| m.focused().is_none());
+        let (tab, escape, space) = ui.input_mut(|i| {
+            let mut tab = None;
+            for (key, t) in [
+                (Key::Num1, Some(Tab::Library)),
+                (Key::Num2, Some(Tab::Screens)),
+                (Key::Num3, None),
+                (Key::Num4, Some(Tab::Settings)),
+            ] {
+                if i.consume_key(Modifiers::COMMAND, key) {
+                    tab = Some(t);
+                }
+            }
+            let escape = i.consume_key(Modifiers::NONE, Key::Escape);
+            let space = nothing_focused && i.consume_key(Modifiers::NONE, Key::Space);
+            (tab, escape, space)
+        });
+        if let Some(Some(t)) = tab {
+            self.tab = t;
+            self.customize = None;
+        }
+        if escape {
+            if let Some(c) = self.customize.take() {
+                self.tab = c.from;
+            } else {
+                ui.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+            }
+        }
+        if space && self.remote.is_up() {
+            self.toggle_pause();
+        }
+    }
+
+    fn drops(&mut self, ui: &Ui) {
+        let dropped: Vec<_> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        let result = asciimural_daemon::library_dir()
+            .map_err(|e| e.to_string())
+            .and_then(|dir| crate::remote::import(&dropped, &dir))
+            .map(|n| match n {
+                0 => "Those wallpapers are already in the library".to_owned(),
+                1 => "Added 1 wallpaper to the library".to_owned(),
+                n => format!("Added {n} wallpapers to the library"),
+            });
+        if result.is_ok() {
+            self.remote.send(Command::Relist);
+            self.tab = Tab::Library;
+            self.customize = None;
+        }
+        self.import_note = Some(result);
+    }
+
+    /// Draws the whole app into `ui`.
+    pub fn show(&mut self, ui: &mut Ui) {
+        self.remote.poll();
+        self.settle();
+        self.accent = self.accent_now();
+        theme::set_accent(ui.ctx(), self.accent);
+        self.shortcuts(ui);
+        self.drops(ui);
+
+        egui::Panel::top("header")
+            .exact_size(56.0)
+            .frame(
+                Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(32, 0)),
+            )
+            .show_separator_line(false)
+            .show(ui, |ui| self.header(ui));
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(theme::BG))
+            .show(ui, |ui| {
+                // The header's 1px hairline.
+                let r = ui.max_rect();
+                ui.painter().hline(
+                    r.x_range(),
+                    r.top() + 0.5,
+                    egui::Stroke::new(1.0, theme::HAIRLINE),
+                );
+                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    if self.customize.is_some() {
+                        customize::show(self, ui);
+                    } else {
+                        match self.tab {
+                            Tab::Library => library::show(self, ui),
+                            Tab::Screens => screens::show(self, ui),
+                            Tab::Settings => settings::show(self, ui),
+                        }
+                    }
+                });
+                self.drop_overlay(ui);
+            });
+        let minimized = ui.input(|i| i.viewport().minimized == Some(true));
+        if !minimized {
+            self.previews.finish(ui.ctx());
+        }
+    }
+
+    fn header(&mut self, ui: &mut Ui) {
+        let rect = ui.max_rect();
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                // Wordmark: "ascii" in text, "mural" in accent.
+                let font = theme::mono_semibold(14.0);
+                let spacing = widgets::em(14.0, 0.02);
+                let a = widgets::galley(ui, "ascii", font.clone(), theme::TEXT, spacing);
+                let b = widgets::galley(ui, "mural", font, self.accent, spacing);
+                let (r, resp) = ui.allocate_exact_size(
+                    vec2(a.size().x + b.size().x, rect.height()),
+                    Sense::hover(),
+                );
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Label, true, "asciimural")
+                });
+                let y = r.center().y - a.size().y / 2.0;
+                let aw = a.size().x;
+                ui.painter().galley(pos2(r.left(), y), a, theme::TEXT);
+                ui.painter().galley(pos2(r.left() + aw, y), b, self.accent);
+                ui.add_space(28.0);
+
+                let active = if self.customize.is_some() {
+                    self.customize.as_ref().map(|c| c.from)
+                } else {
+                    Some(self.tab)
+                };
+                let tabs = [
+                    ("Library", Some(Tab::Library)),
+                    ("Screens", Some(Tab::Screens)),
+                    ("Playlists", None),
+                    ("Settings", Some(Tab::Settings)),
+                ];
+                for (i, (name, tab)) in tabs.into_iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(22.0);
+                    }
+                    let on = tab.is_some() && tab == active;
+                    if widgets::tab(ui, name, on, tab.is_some(), self.accent, rect.height())
+                        .clicked()
+                        && let Some(t) = tab
+                    {
+                        self.tab = t;
+                        self.customize = None;
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.header_status(ui);
+                });
+            },
+        );
+    }
+
+    fn header_status(&mut self, ui: &mut Ui) {
+        let up = self.remote.is_up();
+        let (label, enabled) = match &self.remote.link {
+            Link::Up if self.remote.status.paused => ("Resume", true),
+            Link::Up => ("Pause", true),
+            Link::Down(_) => ("Start", true),
+            Link::Connecting => ("Start", false),
+        };
+        if widgets::button(ui, label, ButtonKind::Small, 34.0, 0.0, enabled).clicked() {
+            if up {
+                self.toggle_pause();
+            } else {
+                self.remote.send(Command::Start);
+            }
+        }
+        ui.add_space(14.0);
+        let n = self.remote.status.screens.len();
+        let status = match &self.remote.link {
+            Link::Up if self.remote.status.paused => "paused".to_owned(),
+            Link::Up if n == 1 => "running on 1 screen".to_owned(),
+            Link::Up => format!("running on {n} screens"),
+            Link::Connecting => "connecting".to_owned(),
+            Link::Down(_) => "not running".to_owned(),
+        };
+        let font = theme::inter(13.0, Weight::Regular);
+        let text = widgets::galley(ui, &status, font.clone(), theme::TEXT_2, 0.0);
+        let dot = widgets::galley(ui, "\u{25cf} ", font.clone(), self.accent, 0.0);
+        let size = vec2(text.size().x + dot.size().x, text.size().y);
+        let (r, resp) = ui.allocate_exact_size(size, Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, &status));
+        let dw = dot.size().x;
+        ui.painter().galley(r.left_top(), dot, self.accent);
+        ui.painter()
+            .galley(r.left_top() + vec2(dw, 0.0), text, theme::TEXT_2);
+
+        if let Some(notice) = self.remote.notice.clone() {
+            ui.add_space(18.0);
+            let max = (ui.available_width() - 20.0).max(80.0);
+            let g = widgets::galley(ui, &notice, font, theme::ERROR, 0.0);
+            let w = g.size().x.min(max);
+            let (r, resp) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
+            ui.painter()
+                .with_clip_rect(r)
+                .galley(r.left_top(), g, theme::ERROR);
+            resp.on_hover_text(notice);
+        }
+    }
+
+    fn drop_overlay(&self, ui: &Ui) {
+        let hovering = ui.input(|i| !i.raw.hovered_files.is_empty());
+        if !hovering {
+            return;
+        }
+        let r = ui.max_rect();
+        let p = ui.painter();
+        p.rect_filled(r, 0, Color32::from_black_alpha(220));
+        p.rect_stroke(
+            r.shrink(24.0),
+            10,
+            egui::Stroke::new(2.0, self.accent),
+            egui::StrokeKind::Inside,
+        );
+        let g = widgets::galley(
+            ui,
+            "Drop .asc files to add them to the library",
+            theme::inter(18.0, Weight::Bold),
+            theme::TEXT,
+            0.0,
+        );
+        widgets::paint(p, r.center(), Align2::CENTER_CENTER, g);
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::BG.to_normalized_gamma_f32()
+    }
+}
+
+/// Whether two `wallpaper` settings pick the same wallpaper (`~/` paths
+/// match their absolute form).
+pub fn same_spec(a: &str, b: &str) -> bool {
+    a == b || expand(a) == expand(b)
+}
+
+fn expand(spec: &str) -> String {
+    match (spec.strip_prefix("~/"), directories::BaseDirs::new()) {
+        (Some(rest), Some(dirs)) => dirs.home_dir().join(rest).to_string_lossy().into_owned(),
+        _ => spec.to_owned(),
+    }
+}
+
+/// "Live script · reacts to your mouse · 30 fps".
+pub fn describe(w: &Wallpaper) -> String {
+    use asciimural_core::asc::Input;
+    let mut parts = vec![match w.kind() {
+        Kind::Static => "Static picture".to_owned(),
+        Kind::Frames => format!("Animation · {} frames", w.frames().len()),
+        Kind::Script => "Live script".to_owned(),
+    }];
+    let mouse = w.meta.input.contains(&Input::Mouse);
+    let keys = w.meta.input.contains(&Input::Keyboard);
+    match (mouse, keys) {
+        (true, true) => parts.push("reacts to your mouse and keys".into()),
+        (true, false) => parts.push("reacts to your mouse".into()),
+        (false, true) => parts.push("reads keys".into()),
+        (false, false) => {}
+    }
+    if w.kind() != Kind::Static
+        && let Some(fps) = w.fps()
+    {
+        parts.push(format!("{} fps", fps.round()));
+    }
+    parts.join(" · ")
+}
