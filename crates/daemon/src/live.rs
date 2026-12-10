@@ -117,6 +117,8 @@ impl Live {
             status.description.clone_from(&screen.description);
             status.width = screen.width;
             status.height = screen.height;
+            status.area = screen.area.map(area);
+            status.refresh_mhz = screen.refresh_mhz;
             self.emit(Event::ScreenChanged {
                 screen: status.clone(),
             });
@@ -128,6 +130,8 @@ impl Live {
             description: screen.description.clone(),
             width: screen.width,
             height: screen.height,
+            area: screen.area.map(area),
+            refresh_mhz: screen.refresh_mhz,
             wallpaper: None,
             renderer: None,
             covered: false,
@@ -196,5 +200,14 @@ impl Live {
 
     fn emit(&self, event: Event) {
         let _ = self.events.send(event);
+    }
+}
+
+fn area(a: asciimural_platform::Area) -> asciimural_ipc::ScreenArea {
+    asciimural_ipc::ScreenArea {
+        x: a.x,
+        y: a.y,
+        width: a.width,
+        height: a.height,
     }
 }

@@ -64,7 +64,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 
 use crate::hyprland::{self, Hyprland};
 use crate::{
-    ActiveRenderer, Button, Error, Host, MouseMode, NotSupported, PointerEvent, RendererMode,
+    ActiveRenderer, Area, Button, Error, Host, MouseMode, NotSupported, PointerEvent, RendererMode,
     Screen, ScreenId, Waker,
 };
 
@@ -704,6 +704,36 @@ fn set_input_region(compositor: &CompositorState, v: &View, mode: MouseMode) {
 }
 
 /// Make and model, without the connector name some compositors append.
+/// What the host is told about a configured view.
+fn screen_of(outputs: &OutputState, v: &View) -> Screen {
+    let (width, height) = v.pixels();
+    let info = outputs.info(&v.output);
+    let area = info.as_ref().and_then(|i| {
+        let (x, y) = i.logical_position?;
+        let (w, h) = i.logical_size?;
+        Some(Area {
+            x,
+            y,
+            width: u32::try_from(w).ok()?,
+            height: u32::try_from(h).ok()?,
+        })
+    });
+    let refresh_mhz = info
+        .as_ref()
+        .and_then(|i| i.modes.iter().find(|m| m.current))
+        .and_then(|m| u32::try_from(m.refresh_rate).ok())
+        .filter(|&r| r > 0);
+    Screen {
+        id: v.id,
+        name: v.name.clone(),
+        description: describe(outputs, &v.output),
+        width,
+        height,
+        area,
+        refresh_mhz,
+    }
+}
+
 fn describe(outputs: &OutputState, output: &wl_output::WlOutput) -> String {
     let Some(i) = outputs.info(output) else {
         return String::new();
@@ -739,14 +769,7 @@ impl CompositorHandler for State {
         v.frame_pending = None;
         v.retry_at = None;
         if v.configured {
-            let (width, height) = v.pixels();
-            let screen = Screen {
-                id: v.id,
-                name: v.name.clone(),
-                description: describe(&self.outputs, &v.output),
-                width,
-                height,
-            };
+            let screen = screen_of(&self.outputs, v);
             self.host.screen(&screen);
         }
     }
@@ -838,8 +861,22 @@ impl OutputHandler for State {
         self.views.push(view);
     }
 
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
-        // A mode change arrives as a new layer configure.
+    fn update_output(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        // A size change arrives as a new layer configure; this reports a
+        // moved screen or a new refresh rate.
+        if let Some(v) = self
+            .views
+            .iter()
+            .find(|v| v.output == output && v.configured)
+        {
+            let screen = screen_of(&self.outputs, v);
+            self.host.screen(&screen);
+        }
     }
 
     fn output_destroyed(
@@ -900,15 +937,8 @@ impl LayerShellHandler for State {
         }
         self.host.redraw(v.id);
         if changed {
-            let (width, height) = v.pixels();
-            let screen = Screen {
-                id: v.id,
-                name: v.name.clone(),
-                description: describe(&self.outputs, &v.output),
-                width,
-                height,
-            };
-            log::info!("{}: {width} × {height}", screen.name);
+            let screen = screen_of(&self.outputs, v);
+            log::info!("{}: {} × {}", screen.name, screen.width, screen.height);
             let (id, covered) = (v.id, v.covered);
             self.host.screen(&screen);
             // Covered state may have been found before the host knew this

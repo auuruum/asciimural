@@ -86,6 +86,8 @@ async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
                         description: "".into(),
                         width: 1920,
                         height: 1080,
+                        area: None,
+                        refresh_mhz: None,
                         wallpaper: Some(WallpaperStatus {
                             selection: "moon".into(),
                             name: "moon".into(),
