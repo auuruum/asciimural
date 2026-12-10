@@ -1,9 +1,11 @@
 //! Drive the real daemon Host without connecting to a compositor.
 
 use super::*;
-use asciimural_core::asc::{Input, Meta, SCRIPT_ABI, Script};
+use asciimural_core::Wallpaper;
+use asciimural_core::asc::{Content, Input, Meta, SCRIPT_ABI, Script};
 use asciimural_platform::{Button, Key};
 use asciimural_render_cpu::{Canvas, PixelFormat, Renderer};
+use std::{fs, path::Path};
 
 fn fixture(dir: &Path, name: &str, frame: &str, input: Vec<Input>) -> String {
     let path = dir.join(format!("{name}.asc"));
@@ -34,7 +36,7 @@ fn fixture(dir: &Path, name: &str, frame: &str, input: Vec<Input>) -> String {
     path.to_str().unwrap().to_owned()
 }
 
-fn screen(id: ScreenId) -> Screen {
+pub(super) fn screen(id: ScreenId) -> Screen {
     Screen {
         id,
         name: format!("DP-{id}"),
@@ -53,8 +55,38 @@ fn draw(daemon: &mut Daemon, id: ScreenId, at: Instant) -> Vec<u8> {
         frame.background,
         &mut canvas,
     );
-    daemon.presented(id, at);
+    daemon.shown(id, at, true);
     canvas.pixels().to_vec()
+}
+
+fn with_screens(dir: &Path, config: Config, ids: std::ops::RangeInclusive<ScreenId>) -> Daemon {
+    let mut settings = Settings::open(dir.join("config.toml")).unwrap();
+    settings.config = config;
+    let (work, inbox) = mpsc::channel();
+    let mut daemon = Daemon::new(
+        settings,
+        dir.join("wallpapers"),
+        Arc::new(Live::new()),
+        work,
+        inbox,
+    );
+    let (wake, woken) = mpsc::channel();
+    daemon
+        .started(Waker::new(move || {
+            let _ = wake.send(());
+        }))
+        .unwrap();
+    for id in ids.clone() {
+        daemon.screen(&screen(id));
+    }
+    while ids
+        .clone()
+        .any(|id| daemon.next_frame(id, Instant::now()).is_none())
+    {
+        woken.recv_timeout(Duration::from_secs(5)).unwrap();
+        daemon.woken();
+    }
+    daemon
 }
 
 const COUNT_FRAMES: &str = "
@@ -71,11 +103,8 @@ fn crash_and_timeout_only_replace_the_failed_screen() {
         "[screens.default]\nwallpaper = {}\nfps = 20\neffects = []\n[screens.DP-1]\nwallpaper = {}\n[screens.DP-2]\nwallpaper = {}\n",
         toml_path(&healthy), toml_path(&crash), toml_path(&timeout),
     )).unwrap().config;
-    let mut daemon = Daemon::new(dir.path().join("config.toml"), config);
+    let mut daemon = with_screens(dir.path(), config, 1..=4);
     let at = Instant::now();
-    for id in 1..=4 {
-        daemon.screen(&screen(id));
-    }
     for id in 1..=2 {
         let pixels = draw(&mut daemon, id, at);
         assert!(
@@ -85,7 +114,14 @@ fn crash_and_timeout_only_replace_the_failed_screen() {
                 .iter()
                 .any(|p| p[2] > 100 && p[1] < p[2])
         );
-        assert_eq!(daemon.views[&id].wallpaper.name, "error");
+        assert_eq!(
+            daemon.live.status().screens[(id - 1) as usize]
+                .wallpaper
+                .as_ref()
+                .unwrap()
+                .name,
+            "error"
+        );
         assert_eq!(
             daemon.next_frame(id, at),
             None,
@@ -134,9 +170,7 @@ fn script_input_needs_the_header_and_keyboard_permissions() {
         },
     ));
     c.keyboard.allow = vec![spec, no_input];
-    let mut daemon = Daemon::new(dir.path().join("config.toml"), c);
-    daemon.screen(&screen(1));
-    daemon.screen(&screen(2));
+    let mut daemon = with_screens(dir.path(), c, 1..=2);
     let now = Instant::now();
 
     daemon.keyboard(1, KeyboardEvent::Down(Key::Char('x')));

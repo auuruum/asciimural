@@ -1,0 +1,128 @@
+//! Endpoint discovery and the platform-specific access checks.
+
+use std::io;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use interprocess::local_socket::{ListenerOptions, tokio::prelude::*};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+#[cfg(unix)]
+#[path = "endpoint/unix.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "endpoint/windows.rs"]
+mod os;
+
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+type LocalStream = interprocess::local_socket::tokio::Stream;
+
+pub struct Stream(LocalStream);
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Stream {
+    fn drop(&mut self) {
+        use interprocess::local_socket::tokio::Stream::NamedPipe;
+        let NamedPipe(pipe) = &self.0;
+        // Never keep a pipe instance alive indefinitely for a slow or dead
+        // peer. The server keeps terminal replies open for a bounded grace period.
+        pipe.inner().assume_flushed();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Endpoint {
+    directory: PathBuf,
+}
+
+impl Endpoint {
+    /// Per-user endpoint. `ASCIIMURAL_RUNTIME_DIR` isolates a scratch instance
+    /// when set for both the daemon and the client.
+    pub fn current() -> io::Result<Self> {
+        let directory = match std::env::var_os("ASCIIMURAL_RUNTIME_DIR") {
+            Some(path) => path.into(),
+            None => os::default_directory()?,
+        };
+        Self::in_directory(directory)
+    }
+
+    pub fn in_directory(directory: PathBuf) -> io::Result<Self> {
+        if !directory.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC runtime directory must be absolute",
+            ));
+        }
+        Ok(Self { directory })
+    }
+
+    /// Binds the endpoint and holds exclusive ownership until the listener drops.
+    /// Call from a Tokio runtime with I/O and time enabled.
+    pub async fn bind(&self) -> io::Result<Listener> {
+        os::bind(self).await
+    }
+
+    /// Opens a raw connection. Most callers should use [`crate::Client`].
+    pub async fn connect(&self) -> io::Result<Stream> {
+        os::connect(self).await.map(Stream)
+    }
+}
+
+pub struct Listener {
+    inner: interprocess::local_socket::tokio::Listener,
+    // The listener must drop (and reclaim its socket) before releasing the lock.
+    #[cfg(unix)]
+    _lock: std::fs::File,
+}
+
+impl Listener {
+    pub async fn accept(&self) -> io::Result<Stream> {
+        loop {
+            let stream = self.inner.accept().await?;
+            if os::authorize(&stream).is_ok() {
+                return Ok(Stream(stream));
+            }
+        }
+    }
+}
+
+fn denied(detail: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, detail)
+}
+
+fn occupied() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "an asciimural daemon already owns this endpoint",
+    )
+}

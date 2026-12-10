@@ -64,8 +64,8 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 
 use crate::hyprland::{self, Hyprland};
 use crate::{
-    Button, Error, Host, MouseMode, NotSupported, PointerEvent, RendererMode, Screen, ScreenId,
-    Waker,
+    ActiveRenderer, Button, Error, Host, MouseMode, NotSupported, PointerEvent, RendererMode,
+    Screen, ScreenId, Waker,
 };
 
 /// The layer-shell namespace, visible in `hyprctl layers`.
@@ -195,7 +195,7 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
         warned_everywhere: false,
         gpu_broken: false,
     };
-    state.host.started(waker);
+    state.host.started(waker)?;
     state.apply_mouse_mode();
 
     loop {
@@ -381,6 +381,7 @@ impl State {
                 v.paint = Paint::Pending;
                 v.retry_at = None;
                 v.frame_pending = None;
+                self.host.renderer_changed(v.id, None);
                 self.host.redraw(v.id);
             }
             self.gpu = None;
@@ -414,6 +415,7 @@ impl State {
         v.paint = Paint::Cpu;
         v.retry_at = None;
         v.frame_pending = None;
+        self.host.renderer_changed(v.id, Some(ActiveRenderer::Cpu));
         self.host.redraw(v.id);
         Ok(())
     }
@@ -445,6 +447,7 @@ impl State {
         v.paint = Paint::Pending;
         v.frame_pending = None;
         v.retry_at = None;
+        self.host.renderer_changed(v.id, None);
         self.host.redraw(v.id);
         None
     }
@@ -461,6 +464,7 @@ impl State {
         v.paint = Paint::Gpu(Box::new(surface));
         v.shm = None;
         log::info!("{}: using GPU renderer", v.name);
+        self.host.renderer_changed(v.id, Some(ActiveRenderer::Gpu));
         Ok(())
     }
 
@@ -478,6 +482,7 @@ impl State {
                 v.paint = Paint::Cpu;
                 v.cost = Duration::ZERO;
                 v.cost_since = None;
+                self.host.renderer_changed(v.id, Some(ActiveRenderer::Cpu));
             } else if let Err(e) = self.start_gpu(i) {
                 self.gpu_failed(i, &e)?;
             }
@@ -503,6 +508,7 @@ impl State {
         };
         if surface.shows(&frame, size) {
             // Same picture as on screen: nothing to send.
+            self.host.shown(v.id, now, false);
             return Ok(());
         }
         let Some(texture) = surface.acquire(gpu, size)? else {
@@ -516,7 +522,7 @@ impl State {
         let wl = v.layer.wl_surface();
         v.frame_pending = Some(wl.frame(&self.qh, FrameDone(v.id)));
         gpu.present(texture)?;
-        self.host.presented(v.id, now);
+        self.host.shown(v.id, now, true);
         Ok(())
     }
 
@@ -546,13 +552,11 @@ impl State {
         if self.renderer_mode == RendererMode::Auto && !self.gpu_broken {
             v.measure(started, now);
         }
-        if !shown {
-            // Same picture as on screen: nothing to send.
-            return Ok(());
+        if shown {
+            v.frame_pending = Some(surface.frame(&self.qh, FrameDone(v.id)));
+            v.layer.commit();
         }
-        v.frame_pending = Some(surface.frame(&self.qh, FrameDone(v.id)));
-        v.layer.commit();
-        self.host.presented(v.id, now);
+        self.host.shown(v.id, now, shown);
         Ok(())
     }
 

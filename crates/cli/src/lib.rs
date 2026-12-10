@@ -1,6 +1,7 @@
 //! The command line. With no subcommand, `asciimural` opens the app.
 
 mod build;
+mod remote;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -174,7 +175,12 @@ pub fn main() -> ExitCode {
             },
             character_size,
         ),
-        Some(cmd) => Err(not_yet(&cmd).into()),
+        Some(Command::Set { wallpaper, screen }) => remote::run(remote::set(wallpaper, screen)),
+        Some(Command::Next) => remote::run(Ok(asciimural_ipc::Request::Next)),
+        Some(Command::Pause) => remote::run(Ok(asciimural_ipc::Request::Pause)),
+        Some(Command::Resume) => remote::run(Ok(asciimural_ipc::Request::Resume)),
+        Some(Command::List) => remote::run(Ok(asciimural_ipc::Request::List)),
+        Some(Command::Status) => remote::run(Ok(asciimural_ipc::Request::Status)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -253,21 +259,6 @@ fn render_frame(
         &wallpaper.meta,
         still,
     ))
-}
-
-fn not_yet(cmd: &Command) -> String {
-    let (name, when) = match cmd {
-        Command::Daemon { .. } => ("daemon", "milestone 2, feat/wayland"),
-        Command::Set { .. } => ("set", "milestone 5, feat/ipc-cli"),
-        Command::Next => ("next", "milestone 5, feat/ipc-cli"),
-        Command::Pause => ("pause", "milestone 5, feat/ipc-cli"),
-        Command::Resume => ("resume", "milestone 5, feat/ipc-cli"),
-        Command::List => ("list", "milestone 5, feat/ipc-cli"),
-        Command::Status => ("status", "milestone 5, feat/ipc-cli"),
-        Command::Build { .. } => unreachable!("handled above"),
-        Command::Render { .. } => ("render", "milestone 1, feat/core"),
-    };
-    format!("`{name}` is not implemented yet (planned: {when})")
 }
 
 #[cfg(test)]

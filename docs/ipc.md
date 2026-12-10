@@ -1,0 +1,99 @@
+# Local IPC protocol (version 1)
+
+The CLI and future app use `asciimural-ipc`. The daemon owns the screens and
+writes settings; closing a client never stops the wallpaper.
+
+## Endpoint and framing
+
+- Linux and macOS: `ipc.sock` in `$XDG_RUNTIME_DIR/asciimural` when the OS
+  provides a runtime directory, otherwise `/tmp/asciimural-<effective uid>`.
+  The directory must be owned by the daemon user with mode `0700`. Both
+  ends check peer credentials. The daemon locks the directory's `daemon.lock`
+  and reclaims a socket only if its owner matches and connection is refused.
+- Windows: a local-only named pipe whose name includes the current user SID
+  and a hash of the runtime path. Only that SID can open the pipe. Windows
+  releases the endpoint when the last instance closes. The transport is
+  implemented and tested independently of the Windows wallpaper backend.
+- Tests can set `ASCIIMURAL_RUNTIME_DIR` to the same **absolute, private**
+  scratch path for clients and daemon. Use `daemon --config` with a scratch
+  config too. This changes the IPC endpoint, not the desktop backend; it
+  does **not** make a second wallpaper safe on the same display.
+- Each message is one UTF-8 JSON object, terminated by LF (CRLF is accepted).
+  A line is at most 1 MiB, excluding LF. Requests carry a `version`, an
+  unsigned 64-bit `id`, and a `request` string. Every reply carries the
+  daemon's `version`. The reply `id` echoes the request, or is `null` for
+  events and errors that couldn't be matched to a request. Version mismatch
+  is rejected even when the request name isn't known to this daemon.
+- Send one request at a time per connection. Incomplete/idle request reads,
+  blocked writes, and outstanding commands have deadlines. The server bounds
+  connections and pending work; try again later on `busy`. If a write request
+  times out, check the current state before retrying: it may have committed.
+
+```jsonl
+{"version":1,"id":1,"request":"set","wallpaper":"moon","screen":"DP-1"}
+{"version":1,"id":1,"message":"response","response":{"kind":"ok"}}
+{"version":1,"id":2,"request":"set","wallpaper":"moon","screen":"DP-99"}
+{"version":1,"id":2,"message":"error","error":{"code":"unknown_screen","detail":"no connected screen named \"DP-99\"; use `asciimural status`"}}
+```
+
+Application errors don't close the request connection. Invalid framing,
+invalid messages, incompatible versions, or a full listener may produce a
+terminal error and close it. Machine-readable codes are `protocol`,
+`version`, `busy`, `invalid_wallpaper`, `unknown_screen`, `invalid_settings`,
+`settings_conflict`, `io`, and `unavailable`.
+
+## Requests
+
+| `request` | Additional fields | Successful `response.kind` |
+|---|---|---|
+| `set` | `wallpaper`: built-in name, unique library title, or absolute/`~/` path; `screen`: connected name, omitted or `null` for all screens | `ok` |
+| `next` | — | `ok` |
+| `pause`, `resume` | — | `ok` |
+| `list` | — | `library`, with `wallpapers`: array of `{name, wallpaper, builtin}`; `wallpaper` is the unambiguous selection |
+| `status` | — | `status`, with `status`: current snapshot |
+| `get_settings` | — | `settings`, with `toml`: last good config text; `disk_error`: `null` or a diagnostic |
+| `set_settings` | `expected`: exact text from `get_settings`; `toml`: complete replacement document | `ok` |
+| `subscribe` | — | `status`, then pushed events on that connection |
+
+See [settings](config.md) for what persists. `set_settings` uses the config
+parser and refuses to overwrite a changed or invalid file. Fetch settings
+again and reconcile a `settings_conflict`; if the file is broken, fix it on
+disk first. TOML documents are limited to 128 KiB. An acknowledged change
+has been applied to the daemon (and written, for a persistent command); a
+covered or paused screen may not show it until it draws again.
+
+A status snapshot has `paused` and `screens`. A screen contains `id` (unique
+until disconnect), `name`, `description`, `width` and `height` in pixels,
+`covered`, `renderer` (`cpu`, `gpu`, or `null` while no path is selected),
+`fps`, and `wallpaper`. The latter is `null` before any frame is shown;
+otherwise it has `selection` (the setting behind the displayed wallpaper),
+`name` (the displayed wallpaper's title, or `error`), and `error` (boolean).
+The configured `auto` preference is not a renderer. FPS counts successful
+submissions over a trailing two-second window, sampled in 250 ms buckets;
+skipped duplicate frames don't count. FPS reads zero while drawing is
+paused and drops to zero when a static/idle screen stops presenting.
+
+## Subscription
+
+`subscribe` switches that connection to a read-only event stream, starting
+with a status snapshot from the same point as the event subscription. Use a
+separate connection to send further requests. Every event looks like:
+
+```jsonl
+{"version":1,"id":null,"message":"event","event":{"kind":"fps","id":1,"fps":12.0}}
+```
+
+| `event.kind` | Other fields |
+|---|---|
+| `screen_added`, `screen_changed` | `screen` (screen description/state; use the `fps` events for the running rate) |
+| `screen_removed` | `id` |
+| `wallpaper_changed` | `id`, `wallpaper` |
+| `renderer_changed` | `id`, `renderer` |
+| `playback_changed` | `paused` |
+| `settings_changed` | `disk_error` (`null` on success); fetch updated text with `get_settings` |
+| `fps` | `id`, `fps` (sampled once a second and only sent when it changes) |
+
+Events aren't a log. The daemon drops a slow subscriber rather than queuing
+unbounded events. Reconnect and subscribe again after any disconnect; the
+new snapshot replaces prior state. Status reads and subscription sampling
+never wake a sleeping compositor.

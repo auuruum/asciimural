@@ -1,0 +1,200 @@
+//! What the backend actually put on screen. IPC readers never wake the
+//! compositor, and a presentation only writes one atomic counter.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use asciimural_ipc::{Event, Renderer, ScreenStatus, Status, WallpaperStatus};
+use asciimural_platform::{Screen, ScreenId};
+use tokio::sync::broadcast;
+
+// Eight 250ms buckets. One word per bucket so a reader can never see a
+// count paired with a timestamp from a different interval.
+const BUCKETS: usize = 8;
+const BUCKET_MS: u128 = 250;
+
+pub(crate) struct Rate {
+    since: Instant,
+    counts: [AtomicU64; BUCKETS],
+}
+
+impl Rate {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            counts: Default::default(),
+        }
+    }
+
+    fn bucket(&self, now: Instant) -> u64 {
+        (now.saturating_duration_since(self.since).as_millis() / BUCKET_MS) as u64 + 1
+    }
+
+    pub fn presented(&self, now: Instant) {
+        let bucket = self.bucket(now);
+        let slot = &self.counts[bucket as usize % BUCKETS];
+        let prev = slot.load(Relaxed);
+        let count = if prev >> 16 == bucket {
+            (prev as u16).saturating_add(1)
+        } else {
+            1
+        };
+        slot.store((bucket << 16) | u64::from(count), Relaxed);
+    }
+
+    fn fps(&self, now: Instant) -> f64 {
+        let bucket = self.bucket(now);
+        let count: u32 = self
+            .counts
+            .iter()
+            .map(|slot| slot.load(Relaxed))
+            .filter(|&word| {
+                let age = bucket.saturating_sub(word >> 16);
+                age < BUCKETS as u64
+            })
+            .map(|word| u32::from(word as u16))
+            .sum();
+        f64::from(count) / 2.0
+    }
+}
+
+#[derive(Default)]
+struct State {
+    paused: bool,
+    pause_covered: bool,
+    screens: BTreeMap<ScreenId, (ScreenStatus, Arc<Rate>)>,
+}
+
+impl State {
+    fn snapshot(&self) -> Status {
+        let now = Instant::now();
+        let screens = self
+            .screens
+            .values()
+            .map(|(screen, rate)| {
+                let mut screen = screen.clone();
+                if !self.paused && !(screen.covered && self.pause_covered) {
+                    screen.fps = rate.fps(now);
+                }
+                screen
+            })
+            .collect();
+        Status {
+            paused: self.paused,
+            screens,
+        }
+    }
+}
+
+pub(crate) struct Live {
+    state: Mutex<State>,
+    events: broadcast::Sender<Event>,
+}
+
+impl Live {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            events: broadcast::channel(64).0,
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        self.state.lock().unwrap().snapshot()
+    }
+
+    pub fn subscribe(&self) -> (Status, broadcast::Receiver<Event>) {
+        let state = self.state.lock().unwrap();
+        (state.snapshot(), self.events.subscribe())
+    }
+
+    pub fn screen(&self, screen: &Screen) -> Arc<Rate> {
+        let mut state = self.state.lock().unwrap();
+        if let Some((status, rate)) = state.screens.get_mut(&screen.id) {
+            status.name.clone_from(&screen.name);
+            status.description.clone_from(&screen.description);
+            status.width = screen.width;
+            status.height = screen.height;
+            self.emit(Event::ScreenChanged {
+                screen: status.clone(),
+            });
+            return rate.clone();
+        }
+        let status = ScreenStatus {
+            id: screen.id,
+            name: screen.name.clone(),
+            description: screen.description.clone(),
+            width: screen.width,
+            height: screen.height,
+            wallpaper: None,
+            renderer: None,
+            covered: false,
+            fps: 0.0,
+        };
+        let rate = Arc::new(Rate::new());
+        state
+            .screens
+            .insert(screen.id, (status.clone(), rate.clone()));
+        self.emit(Event::ScreenAdded { screen: status });
+        rate
+    }
+
+    pub fn remove(&self, id: ScreenId) {
+        let mut state = self.state.lock().unwrap();
+        if state.screens.remove(&id).is_some() {
+            self.emit(Event::ScreenRemoved { id });
+        }
+    }
+
+    pub fn covered(&self, id: ScreenId, covered: bool) {
+        let mut state = self.state.lock().unwrap();
+        if let Some((screen, _)) = state.screens.get_mut(&id)
+            && screen.covered != covered
+        {
+            screen.covered = covered;
+            self.emit(Event::ScreenChanged {
+                screen: screen.clone(),
+            });
+        }
+    }
+
+    pub fn renderer(&self, id: ScreenId, renderer: Option<Renderer>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some((screen, _)) = state.screens.get_mut(&id)
+            && screen.renderer != renderer
+        {
+            screen.renderer = renderer;
+            self.emit(Event::RendererChanged { id, renderer });
+        }
+    }
+
+    pub fn wallpaper(&self, id: ScreenId, wallpaper: WallpaperStatus) {
+        let mut state = self.state.lock().unwrap();
+        if let Some((screen, _)) = state.screens.get_mut(&id)
+            && screen.wallpaper.as_ref() != Some(&wallpaper)
+        {
+            screen.wallpaper = Some(wallpaper.clone());
+            self.emit(Event::WallpaperChanged { id, wallpaper });
+        }
+    }
+
+    pub fn pause(&self, paused: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.paused != paused {
+            state.paused = paused;
+            self.emit(Event::PlaybackChanged { paused });
+        }
+    }
+
+    pub fn settings(&self, pause_covered: bool, disk_error: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        state.pause_covered = pause_covered;
+        self.emit(Event::SettingsChanged { disk_error });
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+}

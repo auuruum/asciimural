@@ -118,7 +118,7 @@ Copy the checklist for your desktop into a
 
 - [ ] `asciimural daemon` shows the wallpaper on every monitor
 - [ ] Unplugging and plugging a monitor adds/removes its wallpaper without a restart
-- [ ] The animation runs at the wallpaper's fps (`asciimural status`; until milestone 5, run with `RUST_LOG=asciimural_daemon=debug` and read the log)
+- [ ] The animation runs at the wallpaper's fps (`asciimural status` reports actual submissions, excluding identical frames)
 - [ ] Glow follows the mouse over the bare desktop; ripple on click
 - [ ] Click-through mode: desktop widgets below still get clicks
 - [ ] A fullscreen app pauses drawing on its monitor (CPU drops)

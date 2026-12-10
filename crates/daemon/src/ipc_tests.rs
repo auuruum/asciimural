@@ -1,0 +1,518 @@
+//! Real IPC and daemon, driven through Host by a headless desktop.
+
+use super::*;
+use crate::script_tests::screen;
+use asciimural_ipc::{
+    Client, ClientError, ErrorCode, Event, Lines, MAX_LINE_BYTES, Message, Request, Response,
+    ServerFrame, Status, Subscription,
+};
+use std::{fs, path::Path};
+use tokio::io::AsyncWriteExt;
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(8);
+
+enum DesktopEvent {
+    Wake,
+    Call(Box<dyn FnOnce(&mut Daemon) + Send>),
+    Quit,
+}
+
+struct Desktop {
+    endpoint: Endpoint,
+    send: Sender<DesktopEvent>,
+    thread: Option<thread::JoinHandle<()>>,
+    server: Option<server::Server>,
+}
+
+impl Desktop {
+    fn start(dir: &Path) -> Self {
+        let endpoint = Endpoint::in_directory(dir.join("ipc")).unwrap();
+        let (work, inbox) = mpsc::channel();
+        let live = Arc::new(Live::new());
+        let server = server::Server::start(endpoint.clone(), live.clone(), work.clone()).unwrap();
+        let settings = Settings::open(dir.join("config.toml")).unwrap();
+        let mut daemon = Daemon::new(settings, dir.join("wallpapers"), live, work, inbox);
+        let (send, events) = mpsc::channel();
+        let wake = send.clone();
+        let thread = thread::spawn(move || {
+            daemon
+                .started(Waker::new(move || {
+                    let _ = wake.send(DesktopEvent::Wake);
+                }))
+                .unwrap();
+            while let Ok(event) = events.recv() {
+                match event {
+                    DesktopEvent::Wake => daemon.woken(),
+                    DesktopEvent::Call(f) => f(&mut daemon),
+                    DesktopEvent::Quit => break,
+                }
+            }
+        });
+        Self {
+            endpoint,
+            send,
+            thread: Some(thread),
+            server: Some(server),
+        }
+    }
+
+    fn call<T: Send + 'static>(&self, f: impl FnOnce(&mut Daemon) -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send
+            .send(DesktopEvent::Call(Box::new(move |daemon| {
+                let _ = tx.send(f(daemon));
+            })))
+            .unwrap();
+        rx.recv_timeout(WAIT).unwrap()
+    }
+
+    async fn connect(&self) -> Client {
+        Client::connect(&self.endpoint).await.unwrap()
+    }
+
+    async fn draw(&self, id: u32, n: usize) {
+        timeout(WAIT, async {
+            loop {
+                if self.call(move |host| {
+                    for i in 0..n {
+                        let now = Instant::now();
+                        if host.frame(id, now).is_none() {
+                            return false;
+                        }
+                        // One duplicate is displayed but not submitted.
+                        host.shown(id, now, i != 0);
+                    }
+                    true
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        let _ = self.send.send(DesktopEvent::Quit);
+        self.thread.take().unwrap().join().unwrap();
+        self.server.take();
+    }
+}
+
+async fn event(sub: &mut Subscription, want: impl Fn(&Event) -> bool) -> Event {
+    timeout(WAIT, async {
+        loop {
+            let event = sub.next_event().await.unwrap();
+            if want(&event) {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("expected subscription event")
+}
+
+async fn status(client: &mut Client) -> Status {
+    let Response::Status { status } = client.request(Request::Status).await.unwrap() else {
+        panic!("expected status")
+    };
+    status
+}
+
+async fn ok(client: &mut Client, request: Request) {
+    assert!(matches!(
+        client.request(request).await.unwrap(),
+        Response::Ok
+    ));
+}
+
+async fn rejected(client: &mut Client, request: Request, code: ErrorCode) {
+    match client.request(request).await {
+        Err(ClientError::Rejected(f)) => assert_eq!(f.code, code, "{f}"),
+        _ => panic!("expected {code:?} rejection"),
+    }
+}
+
+#[tokio::test]
+async fn library_selection_next_and_live_settings_preserve_hand_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let initial = "# a hand edit\nfuture = true\n[screens.default]\nwallpaper = 'fire'\n[screens.DP-1]\nwallpaper = 'moon'\nfit = 'fit'\n[screens.DP-9]\nwallpaper = 'donut'\ncolor = '#123456'\n";
+    fs::write(&path, initial).unwrap();
+    let library = dir.path().join("wallpapers");
+    fs::create_dir(&library).unwrap();
+    let mut art = asciimural_core::builtin::get("moon").unwrap();
+    art.meta.name = "Nébuleuse".into();
+    fs::write(library.join("nebula.asc"), art.to_asc().unwrap()).unwrap();
+    fs::write(library.join("invalid.asc"), "not an .asc file").unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| host.screen(&screen(1)));
+    let mut client = desktop.connect().await;
+    let Response::Library { wallpapers } = client.request(Request::List).await.unwrap() else {
+        panic!("expected library")
+    };
+    assert_eq!(
+        wallpapers
+            .iter()
+            .map(|w| w.name.as_str())
+            .collect::<Vec<_>>(),
+        ["fire", "moon", "donut", "Nébuleuse"]
+    );
+    let set = |wallpaper: &str, screen: &str| Request::Set {
+        wallpaper: wallpaper.into(),
+        screen: Some(screen.into()),
+    };
+    rejected(&mut client, set("moon", "DP-404"), ErrorCode::UnknownScreen).await;
+    rejected(
+        &mut client,
+        set("unknown", "DP-1"),
+        ErrorCode::InvalidWallpaper,
+    )
+    .await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+
+    ok(&mut client, set("Nébuleuse", "DP-1")).await;
+    desktop.draw(1, 1).await;
+    assert_eq!(
+        status(&mut client).await.screens[0]
+            .wallpaper
+            .as_ref()
+            .unwrap()
+            .name,
+        "Nébuleuse"
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# a hand edit\nfuture = true"));
+    let parsed = Config::parse(&text).unwrap().config;
+    assert_eq!(parsed.default_screen.wallpaper, "fire");
+    assert_eq!(
+        parsed.screen("DP-1").wallpaper,
+        library.join("nebula.asc").to_str().unwrap()
+    );
+    assert_eq!(parsed.screen("DP-1").fit, asciimural_core::Fit::Fit);
+
+    ok(&mut client, Request::Next).await;
+    let text = fs::read_to_string(&path).unwrap();
+    let parsed = Config::parse(&text).unwrap().config;
+    assert_eq!(parsed.screen("DP-9").wallpaper, "moon");
+    assert_eq!(parsed.screen("DP-9").color.to_string(), "#123456");
+    let Response::Settings { toml, disk_error } =
+        client.request(Request::GetSettings).await.unwrap()
+    else {
+        panic!("expected settings")
+    };
+    assert_eq!(toml, text);
+    assert!(disk_error.is_none());
+    rejected(
+        &mut client,
+        Request::SetSettings {
+            expected: text.clone(),
+            toml: "renderer = 'unknown'".into(),
+        },
+        ErrorCode::InvalidSettings,
+    )
+    .await;
+
+    let (_, mut sub) = desktop.connect().await.subscribe().await.unwrap();
+    fs::write(&path, "[playback]\nfps_cap = 'fast'\n").unwrap();
+    event(&mut sub, |e| {
+        matches!(
+            e,
+            Event::SettingsChanged {
+                disk_error: Some(_)
+            }
+        )
+    })
+    .await;
+    let Response::Settings { toml, disk_error } =
+        client.request(Request::GetSettings).await.unwrap()
+    else {
+        panic!("expected settings")
+    };
+    assert_eq!(toml, text);
+    assert!(disk_error.unwrap().contains("line 2"));
+    rejected(&mut client, Request::Next, ErrorCode::SettingsConflict).await;
+
+    let edited = "renderer = 'cpu'\n[screens.default]\nwallpaper = 'donut'\n";
+    fs::write(&path, edited).unwrap();
+    event(&mut sub, |e| {
+        matches!(e, Event::SettingsChanged { disk_error: None })
+    })
+    .await;
+    rejected(
+        &mut client,
+        Request::SetSettings {
+            expected: text,
+            toml: "".into(),
+        },
+        ErrorCode::SettingsConflict,
+    )
+    .await;
+    ok(
+        &mut client,
+        Request::SetSettings {
+            expected: edited.into(),
+            toml: "renderer = 'cpu'\n[mouse]\nmode = 'off'\n".into(),
+        },
+    )
+    .await;
+    assert_eq!(desktop.call(|host| host.mouse_mode()), MouseMode::Off);
+}
+
+#[tokio::test]
+async fn inline_screen_settings_can_be_patched_without_reformatting_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        "screens = { default = { fit = 'fit' } } # keep this\n",
+    )
+    .unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| host.screen(&screen(1)));
+    let mut client = desktop.connect().await;
+    ok(
+        &mut client,
+        Request::Set {
+            wallpaper: "moon".into(),
+            screen: Some("DP-1".into()),
+        },
+    )
+    .await;
+    let text = fs::read_to_string(path).unwrap();
+    let parsed = Config::parse(&text).unwrap().config;
+    assert!(text.contains("# keep this"));
+    assert_eq!(parsed.default_screen.wallpaper, "fire");
+    assert_eq!(parsed.screen("DP-1").wallpaper, "moon");
+    assert_eq!(parsed.screen("DP-1").fit, asciimural_core::Fit::Fit);
+}
+
+#[tokio::test]
+async fn a_full_server_reports_busy_and_recovers_when_clients_leave() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Desktop::start(dir.path());
+    let mut subscriptions = Vec::new();
+    for _ in 0..16 {
+        subscriptions.push(desktop.connect().await.subscribe().await.unwrap().1);
+    }
+    let mut extra = desktop.connect().await;
+    rejected(&mut extra, Request::Status, ErrorCode::Busy).await;
+    drop(extra);
+    drop(subscriptions);
+    // Existing slots are returned by the event loop as disconnects arrive.
+    timeout(WAIT, async {
+        loop {
+            if let Ok(mut client) = Client::connect(&desktop.endpoint).await
+                && matches!(
+                    client.request(Request::Status).await,
+                    Ok(Response::Status { .. })
+                )
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn status_observes_presentations_and_subscribers_can_reconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Desktop::start(dir.path());
+    let (initial, mut sub) = desktop.connect().await.subscribe().await.unwrap();
+    assert!(initial.screens.is_empty());
+    desktop.call(|host| {
+        host.screen(&screen(1));
+        host.screen(&screen(2));
+        host.renderer_changed(1, Some(ActiveRenderer::Cpu));
+        host.renderer_changed(2, Some(ActiveRenderer::Gpu));
+    });
+    event(
+        &mut sub,
+        |e| matches!(e, Event::ScreenAdded { screen } if screen.id == 1),
+    )
+    .await;
+    desktop.draw(1, 7).await;
+    desktop.draw(2, 1).await;
+    event(&mut sub, |e| {
+        matches!(e, Event::WallpaperChanged { id: 2, .. })
+    })
+    .await;
+    event(
+        &mut sub,
+        |e| matches!(e, Event::Fps { id: 1, fps } if *fps > 0.0),
+    )
+    .await;
+    let mut client = desktop.connect().await;
+    let current = status(&mut client).await;
+    assert_eq!(
+        current.screens[0].wallpaper.as_ref().unwrap().selection,
+        "fire"
+    );
+    assert_eq!(current.screens[0].renderer, Some(Renderer::Cpu));
+    assert_eq!(current.screens[1].renderer, Some(Renderer::Gpu));
+    assert_eq!(current.screens[0].fps, 3.0);
+    assert_eq!(current.screens[1].fps, 0.0);
+    event(
+        &mut sub,
+        |e| matches!(e, Event::Fps { id: 1, fps } if *fps == 0.0),
+    )
+    .await;
+    assert_eq!(status(&mut client).await.screens[0].fps, 0.0);
+
+    ok(&mut client, Request::Pause).await;
+    event(&mut sub, |e| {
+        matches!(e, Event::PlaybackChanged { paused: true })
+    })
+    .await;
+    assert!(desktop.call(|host| host.next_frame(1, Instant::now()).is_none()));
+    let missing = dir.path().join("missing.asc");
+    let edited = format!("[screens.DP-1]\nwallpaper = '{}'\n", missing.display());
+    fs::write(dir.path().join("config.toml"), edited).unwrap();
+    event(&mut sub, |e| {
+        matches!(e, Event::SettingsChanged { disk_error: None })
+    })
+    .await;
+    assert_eq!(
+        status(&mut client).await.screens[0]
+            .wallpaper
+            .as_ref()
+            .unwrap()
+            .selection,
+        "fire"
+    );
+    ok(&mut client, Request::Resume).await;
+    assert!(desktop.call(|host| host.next_frame(1, Instant::now()).is_some()));
+    desktop.draw(1, 2).await;
+    event(
+        &mut sub,
+        |e| matches!(e, Event::WallpaperChanged { id: 1, wallpaper } if wallpaper.error),
+    )
+    .await;
+    assert_eq!(
+        status(&mut client).await.screens[0]
+            .wallpaper
+            .as_ref()
+            .unwrap()
+            .name,
+        "error"
+    );
+    desktop.call(|host| {
+        host.renderer_changed(2, Some(ActiveRenderer::Cpu));
+        host.screen_removed(1);
+    });
+    event(&mut sub, |e| {
+        matches!(
+            e,
+            Event::RendererChanged {
+                id: 2,
+                renderer: Some(Renderer::Cpu)
+            }
+        )
+    })
+    .await;
+    event(&mut sub, |e| matches!(e, Event::ScreenRemoved { id: 1 })).await;
+    let (current, _) = desktop.connect().await.subscribe().await.unwrap();
+    assert_eq!(current.screens.len(), 1);
+    assert_eq!(current.screens[0].id, 2);
+    drop(desktop);
+    assert!(
+        timeout(WAIT, async { while sub.next_event().await.is_ok() {} })
+            .await
+            .is_ok()
+    );
+    let restarted = Desktop::start(dir.path());
+    let (current, _) = restarted.connect().await.subscribe().await.unwrap();
+    assert!(!current.paused);
+    assert!(current.screens.is_empty());
+}
+
+#[tokio::test]
+async fn protocol_errors_and_partial_clients_do_not_stop_the_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Desktop::start(dir.path());
+    let frames = [
+        (
+            br#"{"version":99,"id":14,"request":"future_command"}
+"#
+            .as_slice(),
+            ErrorCode::Version,
+            Some(14),
+        ),
+        (
+            b"{\"version\":1,\"id\":15,\"request\":\"unknown\"}\n",
+            ErrorCode::Protocol,
+            Some(15),
+        ),
+        (
+            b"{\"version\":1,\"id\":16,\"request\":\"status\",\"ignored\":\"\xff\"}\n",
+            ErrorCode::Protocol,
+            None,
+        ),
+    ];
+    for (line, code, id) in frames {
+        let mut stream = desktop.endpoint.connect().await.unwrap();
+        stream.write_all(line).await.unwrap();
+        let mut lines = Lines::new(stream);
+        let reply = timeout(WAIT, lines.read()).await.unwrap().unwrap().unwrap();
+        let ServerFrame {
+            version,
+            id: got,
+            message,
+        } = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(got, id);
+        assert!(matches!(message, Message::Error { error } if error.code == code));
+    }
+    let mut partial = desktop.endpoint.connect().await.unwrap();
+    partial.write_all(b"{\"version\":1,").await.unwrap();
+    assert!(
+        status(&mut desktop.connect().await)
+            .await
+            .screens
+            .is_empty()
+    );
+    partial
+        .write_all(
+            b"\"id\":1,\"request\":\"status\"}\n{\"version\":1,\"id\":2,\"request\":\"status\"}\n",
+        )
+        .await
+        .unwrap();
+    let mut lines = Lines::new(partial);
+    for id in 1..=2 {
+        let reply = timeout(WAIT, lines.read()).await.unwrap().unwrap().unwrap();
+        let ServerFrame {
+            id: got, message, ..
+        } = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(got, Some(id));
+        assert!(matches!(
+            message,
+            Message::Response {
+                response: Response::Status { .. }
+            }
+        ));
+    }
+    let mut stream = desktop.endpoint.connect().await.unwrap();
+    timeout(WAIT, stream.write_all(&vec![b'x'; MAX_LINE_BYTES + 1]))
+        .await
+        .unwrap()
+        .unwrap();
+    let reply = timeout(WAIT, Lines::new(stream).read())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8(reply).unwrap().contains("exceeds"));
+    assert!(
+        status(&mut desktop.connect().await)
+            .await
+            .screens
+            .is_empty()
+    );
+}
