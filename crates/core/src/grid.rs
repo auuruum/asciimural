@@ -19,6 +19,80 @@ impl Cell {
     pub fn is_blank(&self) -> bool {
         self.ch == ' '
     }
+
+    /// Nonzero if the cells differ. Branch-free, so a run of comparisons
+    /// vectorizes.
+    #[inline]
+    fn difference(&self, other: &Cell) -> u64 {
+        let pack = |c: &Cell| {
+            u64::from(u32::from(c.ch))
+                | u64::from(c.fg.r) << 32
+                | u64::from(c.fg.g) << 40
+                | u64::from(c.fg.b) << 48
+                | u64::from(c.bg.r) << 56
+        };
+        let rest = |c: &Cell| u16::from(c.bg.g) | u16::from(c.bg.b) << 8;
+        (pack(self) ^ pack(other)) | u64::from(rest(self) ^ rest(other))
+    }
+}
+
+/// The indexes where `new` and `old` differ, in order, up to the shorter
+/// length. Much faster than comparing cell by cell when few cells change.
+pub fn changed_cells<'a>(new: &'a [Cell], old: &'a [Cell]) -> ChangedCells<'a> {
+    let n = new.len().min(old.len());
+    ChangedCells {
+        new: &new[..n],
+        old: &old[..n],
+        next: 0,
+        base: 0,
+        mask: 0,
+    }
+}
+
+/// See [`changed_cells`].
+pub struct ChangedCells<'a> {
+    new: &'a [Cell],
+    old: &'a [Cell],
+    /// The first cell not yet compared.
+    next: usize,
+    /// The first cell `mask` covers.
+    base: usize,
+    /// Bit `i` set: cell `base + i` differs.
+    mask: u64,
+}
+
+impl Iterator for ChangedCells<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        const LANES: usize = 64;
+        while self.mask == 0 {
+            let start = self.next;
+            if start == self.new.len() {
+                return None;
+            }
+            let end = self.new.len().min(start + LANES);
+            self.next = end;
+            self.base = start;
+            let (new, old) = (&self.new[start..end], &self.old[start..end]);
+            // Test the whole lane first: most lanes don't change.
+            if new
+                .iter()
+                .zip(old)
+                .fold(0, |acc, (a, b)| acc | a.difference(b))
+                != 0
+            {
+                self.mask = new
+                    .iter()
+                    .zip(old)
+                    .enumerate()
+                    .fold(0, |m, (i, (a, b))| m | u64::from(a.difference(b) != 0) << i);
+            }
+        }
+        let i = self.mask.trailing_zeros() as usize;
+        self.mask &= self.mask - 1;
+        Some(self.base + i)
+    }
 }
 
 /// A rectangle of cells, stored row by row.
@@ -136,5 +210,42 @@ mod tests {
         g.put_str(0, 1, "cd", Rgb::WHITE, Rgb::BLACK);
         g.resize(3, 1, B);
         assert_eq!(g.to_lines(), ["ab "]);
+    }
+
+    #[test]
+    fn changed_cells_match_plain_comparison() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for len in [0, 1, 63, 64, 65, 200] {
+            let old: Vec<Cell> = (0..len).map(|_| B).collect();
+            for changes in [0, 1, 5, len] {
+                let mut new = old.clone();
+                for _ in 0..changes {
+                    let i = next() as usize % len.max(1);
+                    if len == 0 {
+                        break;
+                    }
+                    // Change one field at a time, each byte position.
+                    let c = &mut new[i];
+                    match next() % 7 {
+                        0 => c.ch = 'x',
+                        1 => c.fg.r ^= 1,
+                        2 => c.fg.g ^= 0x80,
+                        3 => c.fg.b ^= 1,
+                        4 => c.bg.r ^= 1,
+                        5 => c.bg.g ^= 0x80,
+                        _ => c.bg.b ^= 1,
+                    }
+                }
+                let plain: Vec<usize> = (0..len).filter(|&i| new[i] != old[i]).collect();
+                assert_eq!(changed_cells(&new, &old).collect::<Vec<_>>(), plain);
+            }
+        }
+        assert_eq!(changed_cells(&[B, B], &[B]).count(), 0);
     }
 }

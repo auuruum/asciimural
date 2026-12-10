@@ -392,8 +392,8 @@ impl State {
             v.retry_at = Some(Instant::now() + RETRY_AFTER);
             return Ok(());
         };
-        surface.remember(&frame, size);
-        gpu.draw(frame, &texture, surface.format(), size)?;
+        let format = surface.format();
+        gpu.draw(surface.layer(), frame, &texture, format, size)?;
 
         let wl = v.layer.wl_surface();
         v.frame_pending = Some(wl.frame(&self.qh, FrameDone(v.id)));

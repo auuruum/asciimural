@@ -321,34 +321,7 @@ fn main() {
     }
     b.section("CPU renderer: incremental update (2 buffers, consecutive frames)");
     for (res, w, h) in RESOLUTIONS {
-        // Real frame sequences: .asc frames in order, scripts at their fps.
-        let mut seqs: Vec<(String, Vec<Grid>, Placement, Rgb)> = Vec::new();
-        for (name, wp) in [("fire.asc", &fire), ("donut.asc", &donut)] {
-            let g = &wp.frames()[0];
-            let p = Placement::for_art(g.cols(), g.rows(), w, h, metrics, Fit::Fill);
-            seqs.push((
-                format!("{name} fill"),
-                wp.frames().to_vec(),
-                p,
-                wp.meta.bg(),
-            ));
-        }
-        for (name, program) in &programs {
-            for (px, fps) in [(12.0, 30.0), (6.0, 60.0)] {
-                let p = Placement::covering(px, w, h, metrics);
-                let mut inst = Instance::start(program, 7, Limits::default()).unwrap();
-                inst.resize(p.cols, p.rows, p.cell_aspect()).unwrap();
-                let frames = (0..90)
-                    .map(|k| inst.frame(2.0 + f64::from(k) / fps).unwrap().clone())
-                    .collect();
-                seqs.push((
-                    format!("script {name} @{px}px {fps}fps"),
-                    frames,
-                    p,
-                    Rgb::new(0x0b, 0x08, 0x09),
-                ));
-            }
-        }
+        let seqs = sequences(&fire, &donut, &programs, w, h, metrics);
         for (label, frames, p, bg) in &seqs {
             let mut bufs = [
                 vec![0u8; (w * h * 4) as usize],
@@ -426,6 +399,45 @@ fn main() {
 
 type Case = (String, Grid, Placement, Rgb);
 
+/// Real frame sequences: .asc frames in order, scripts at their fps.
+fn sequences(
+    fire: &Wallpaper,
+    donut: &Wallpaper,
+    programs: &[(&str, Program)],
+    w: u32,
+    h: u32,
+    metrics: asciimural_core::CellMetrics,
+) -> Vec<(String, Vec<Grid>, Placement, Rgb)> {
+    let mut seqs: Vec<(String, Vec<Grid>, Placement, Rgb)> = Vec::new();
+    for (name, wp) in [("fire.asc", fire), ("donut.asc", donut)] {
+        let g = &wp.frames()[0];
+        let p = Placement::for_art(g.cols(), g.rows(), w, h, metrics, Fit::Fill);
+        seqs.push((
+            format!("{name} fill"),
+            wp.frames().to_vec(),
+            p,
+            wp.meta.bg(),
+        ));
+    }
+    for (name, program) in programs {
+        for (px, fps) in [(12.0, 30.0), (6.0, 60.0)] {
+            let p = Placement::covering(px, w, h, metrics);
+            let mut inst = Instance::start(program, 7, Limits::default()).unwrap();
+            inst.resize(p.cols, p.rows, p.cell_aspect()).unwrap();
+            let frames = (0..90)
+                .map(|k| inst.frame(2.0 + f64::from(k) / fps).unwrap().clone())
+                .collect();
+            seqs.push((
+                format!("script {name} @{px}px {fps}fps"),
+                frames,
+                p,
+                Rgb::new(0x0b, 0x08, 0x09),
+            ));
+        }
+    }
+    seqs
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_cases(
     fire: &Wallpaper,
@@ -484,7 +496,7 @@ fn gpu_benches(
     metrics: asciimural_core::CellMetrics,
     script_grid: &dyn Fn(&Program, &Placement) -> Grid,
 ) {
-    use asciimural_render_gpu::Renderer as Gpu;
+    use asciimural_render_gpu::{Layer, Renderer as Gpu};
 
     b.section("GPU renderer (wgpu, offscreen Bgra8Unorm)");
     let instance =
@@ -546,11 +558,14 @@ fn gpu_benches(
                     _ => grid,
                 }
             };
-            // CPU cost on the daemon thread: building instances + submit.
+            let mut layer = Layer::new();
+            // CPU cost on the daemon thread: building every instance + submit.
             b.run_with(&format!("gpu {res} {label} [cpu submit]"), 3, || {
                 i += 1;
+                layer.forget();
                 let t = Instant::now();
-                gpu.draw(pick(i), p, *bg, &view, format, (w, h)).unwrap();
+                gpu.draw(&mut layer, pick(i), p, *bg, &view, format, (w, h))
+                    .unwrap();
                 let d = t.elapsed();
                 wait(&gpu);
                 d
@@ -558,8 +573,32 @@ fn gpu_benches(
             // Submit until the GPU has finished the frame.
             b.run(&format!("gpu {res} {label} [to GPU done]"), || {
                 i += 1;
-                gpu.draw(pick(i), p, *bg, &view, format, (w, h)).unwrap();
+                layer.forget();
+                gpu.draw(&mut layer, pick(i), p, *bg, &view, format, (w, h))
+                    .unwrap();
                 wait(&gpu);
+            });
+        }
+        // Consecutive frames through one layer: only changed cells.
+        for (label, frames, p, bg) in &sequences(fire, donut, programs, w, h, metrics) {
+            let mut layer = Layer::new();
+            let mut i = 0;
+            b.run_with(&format!("gpu update {res} {label} [cpu submit]"), 3, || {
+                i += 1;
+                let t = Instant::now();
+                gpu.draw(
+                    &mut layer,
+                    &frames[i % frames.len()],
+                    p,
+                    *bg,
+                    &view,
+                    format,
+                    (w, h),
+                )
+                .unwrap();
+                let d = t.elapsed();
+                wait(&gpu);
+                d
             });
         }
     }
@@ -587,7 +626,8 @@ fn gpu_benches(
                 let view = texture.create_view(&Default::default());
                 wait(&g);
                 let t = Instant::now();
-                g.draw(grid, p, *bg, &view, format, (w, h)).unwrap();
+                g.draw(&mut Layer::new(), grid, p, *bg, &view, format, (w, h))
+                    .unwrap();
                 wait(&g);
                 t.elapsed()
             });
