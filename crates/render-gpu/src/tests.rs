@@ -98,6 +98,61 @@ fn matches_cpu_pixels() {
         bg,
         Canvas::new(w, h, PixelFormat::Rgba),
     );
+
+    // Consecutive frames through one layer rebuild only changed cells; each
+    // must be exactly what a fresh build draws, across a new atlas and size.
+    let mut layer = Layer::new();
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let chars = ['#', '@', '.', ' ', 'j', 'W', 'Á', '╬', '█', '│', '_'];
+    let fire_bg = fire.meta.bg();
+    let colors = [
+        fire_bg,
+        Rgb::WHITE,
+        Rgb::new(225, 7, 147),
+        Rgb::new(9, 9, 9),
+    ];
+    let mut grid = grid.clone();
+    for frame in 0..10 {
+        if frame == 4 {
+            // Another screen filled the atlas and it started over.
+            gpu.atlas = Atlas::new(&gpu.device, &gpu.bindings, &gpu.extent, gpu.atlas.side);
+            gpu.ascii = [None; 128];
+            gpu.epoch += 1;
+        }
+        let n = grid.cells().len();
+        for _ in 0..n / 15 {
+            let r = next() as usize;
+            grid.cells_mut()[r % n] = Cell {
+                ch: chars[(r >> 20) % chars.len()],
+                fg: colors[(r >> 28) % colors.len()],
+                bg: colors[(r >> 36) % colors.len()],
+            };
+        }
+        let fit = if frame < 7 { Fit::Fill } else { Fit::Fit };
+        let p = Placement::for_art(grid.cols(), grid.rows(), w, h, cpu.cell_metrics(), fit);
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let kept = read(&mut gpu, &mut layer, &grid, &p, fire_bg, (w, h), format);
+        let fresh = read(
+            &mut gpu,
+            &mut Layer::new(),
+            &grid,
+            &p,
+            fire_bg,
+            (w, h),
+            format,
+        );
+        assert!(
+            kept == fresh,
+            "consecutive frame {frame} differs from a fresh draw"
+        );
+        assert!(layer.shows(&grid, &p, fire_bg, (w, h)));
+    }
 }
 
 fn compare(
@@ -115,6 +170,44 @@ fn compare(
         PixelFormat::Rgba => wgpu::TextureFormat::Rgba8Unorm,
         PixelFormat::Bgra => wgpu::TextureFormat::Bgra8Unorm,
     };
+    let read = read(gpu, &mut Layer::new(), grid, p, bg, (w, h), format);
+    let stride = w as usize * 4;
+    for (y, (actual, cpu)) in read
+        .chunks_exact(stride)
+        .zip(expected.pixels().chunks_exact(stride))
+        .enumerate()
+    {
+        for (x, (actual, cpu)) in actual[..stride]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(cpu.as_chunks::<4>().0)
+            .enumerate()
+        {
+            // Fixed-function UNORM blending can round a channel one byte
+            // differently from the CPU's integer blend. Alpha stays opaque.
+            assert!(
+                actual[..3]
+                    .iter()
+                    .zip(cpu)
+                    .all(|(&a, &b)| a.abs_diff(b) <= 1)
+                    && actual[3] == 255,
+                "{name} at ({x}, {y}): GPU {actual:?}, CPU {cpu:?}"
+            );
+        }
+    }
+}
+
+/// Draws through `layer` and reads the picture back, rows packed tight.
+fn read(
+    gpu: &mut Renderer,
+    layer: &mut Layer,
+    grid: &Grid,
+    p: &Placement,
+    bg: Rgb,
+    (w, h): (u32, u32),
+    format: wgpu::TextureFormat,
+) -> Vec<u8> {
     let size = wgpu::Extent3d {
         width: w,
         height: h,
@@ -131,6 +224,7 @@ fn compare(
         view_formats: &[],
     });
     gpu.draw(
+        layer,
         grid,
         p,
         bg,
@@ -173,29 +267,8 @@ fn compare(
     gpu.check().unwrap();
     rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
     let read = copy.slice(..).get_mapped_range().unwrap();
-    let stride = w as usize * 4;
-    for (y, (actual, cpu)) in read
-        .chunks_exact(row as usize)
-        .zip(expected.pixels().chunks_exact(stride))
-        .enumerate()
-    {
-        for (x, (actual, cpu)) in actual[..stride]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(cpu.as_chunks::<4>().0)
-            .enumerate()
-        {
-            // Fixed-function UNORM blending can round a channel one byte
-            // differently from the CPU's integer blend. Alpha stays opaque.
-            assert!(
-                actual[..3]
-                    .iter()
-                    .zip(cpu)
-                    .all(|(&a, &b)| a.abs_diff(b) <= 1)
-                    && actual[3] == 255,
-                "{name} at ({x}, {y}): GPU {actual:?}, CPU {cpu:?}"
-            );
-        }
-    }
+    read.chunks_exact(row as usize)
+        .flat_map(|r| &r[..w as usize * 4])
+        .copied()
+        .collect()
 }

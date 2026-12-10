@@ -1,6 +1,6 @@
 # 11. Rendering: wgpu, with a CPU fallback
 
-- Status: accepted
+- Status: accepted; `auto` amended by [0021](0021-auto-renderer-by-cost.md)
 - Date: 2026-12-09
 
 ## Context

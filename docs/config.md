@@ -52,7 +52,7 @@ all screens and can be changed while the daemon is running.
 
 | Value | Meaning |
 |---|---|
-| `"auto"` (default) | Draw directly on the GPU when possible. If the GPU or a screen's GPU surface fails, log why and draw the affected screen on the CPU. |
+| `"auto"` (default) | Start every screen on the CPU. A screen moves to the GPU once drawing it on the CPU takes more than 2% of one core (dense, fast wallpapers), and back to the CPU after 30 seconds without drawing; the GPU device closes when no screen needs it. If the GPU fails, log why and stay on the CPU. |
 | `"gpu"` | Require hardware GPU rendering. If it fails, the daemon exits with an error instead of falling back. |
 | `"cpu"` | Use shared-memory buffers without opening a GPU device. |
 

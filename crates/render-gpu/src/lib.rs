@@ -4,26 +4,126 @@
 mod atlas;
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use asciimural_core::{Grid, Placement, Rgb};
+use asciimural_core::{Cell, Grid, Placement, Rgb, changed_cells};
 use asciimural_render_cpu::Font;
 use bytemuck::{Pod, Zeroable, cast_slice};
 
 use atlas::{Atlas, Glyph};
 
+/// Where one cell slot is on the target. Changes only with the layout, so
+/// it is uploaded only when the whole layer is rebuilt.
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct Slot {
+    /// Left, top, right, bottom.
+    rect: [i16; 4],
+    /// The baseline, then padding.
+    baseline: [i16; 2],
+}
+
+/// What one cell slot shows; the per-frame upload.
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct CellQuad {
-    rect: [i32; 4],
-    glyph: [i32; 4],
-    texel: [u32; 2],
+    glyph: Glyph,
     fg: [u8; 4],
+    /// Alpha 0: the cell keeps the frame background.
     bg: [u8; 4],
 }
 
+// Buffer copies work in 4-byte units.
+const _: () = assert!(std::mem::size_of::<CellQuad>().is_multiple_of(4));
+
+/// Pixel coordinates are 16-bit on the GPU.
+const MAX_COORD: u32 = i16::MAX as u32;
+
+/// What one target shows, kept between frames so a frame rebuilds and
+/// uploads only the cells that changed. Use one per surface.
+#[derive(Default)]
+pub struct Layer {
+    /// One quad per visible cell, row by row (blank cells get an empty
+    /// quad), so drawing order and overhang blending match a full build.
+    quads: Vec<CellQuad>,
+    instances: Option<wgpu::Buffer>,
+    /// Where each quad goes, in the same order.
+    slots: Vec<Slot>,
+    slot_buffer: Option<wgpu::Buffer>,
+    /// `slots` changed since they were uploaded.
+    slots_dirty: bool,
+    /// The visible cells `quads` were built from.
+    cells: Vec<Cell>,
+    key: Option<Key>,
+    /// The atlas the quads' texels point into.
+    epoch: u64,
+    /// Quads changed by the last update, sorted, to upload.
+    dirty: Vec<Range<usize>>,
+}
+
+/// Changed quads closer than this many slots are uploaded together: a few
+/// unchanged quads are cheaper to resend than a separate copy.
+const MERGE_GAP: usize = 64;
+
+/// Staging memory for small uploads, reused across frames. Larger uploads
+/// (full rebuilds) get a one-off staging buffer instead, so a rare big
+/// upload doesn't pin its memory forever.
+const BELT_CHUNK: u64 = 128 << 10;
+
+#[derive(Clone, PartialEq)]
+struct Key {
+    placement: Placement,
+    background: Rgb,
+    size: (u32, u32),
+    cols: Range<usize>,
+    rows: Range<usize>,
+}
+
+impl Layer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the last frame drawn with this layer was exactly this one.
+    pub fn shows(
+        &self,
+        grid: &Grid,
+        placement: &Placement,
+        background: Rgb,
+        size: (u32, u32),
+    ) -> bool {
+        let Some(key) = &self.key else {
+            return false;
+        };
+        let (cols, rows) = placement.visible_cells(grid, size.0, size.1);
+        *key == Key {
+            placement: *placement,
+            background,
+            size,
+            cols: cols.clone(),
+            rows: rows.clone(),
+        } && rows
+            .zip(self.cells.chunks_exact(cols.len().max(1)))
+            .all(|(r, old)| {
+                let at = r * grid.cols();
+                grid.cells()[at + cols.start..at + cols.end] == *old
+            })
+    }
+
+    /// Forgets the last frame, so the next one is built in full.
+    pub fn forget(&mut self) {
+        self.key = None;
+    }
+}
+
+impl Slot {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+        wgpu::vertex_attr_array![0 => Sint16x4, 1 => Sint16x2];
+}
+
 impl CellQuad {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Sint32x4, 1 => Sint32x4, 2 => Uint32x2, 3 => Unorm8x4, 4 => Unorm8x4];
+    const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![2 => Sint16x2, 3 => Uint16x2, 4 => Uint16x2, 5 => Unorm8x4, 6 => Unorm8x4];
 }
 
 /// Device and cached drawing resources, reusable across outputs and frames.
@@ -38,8 +138,14 @@ pub struct Renderer {
     shader: wgpu::ShaderModule,
     atlas: Atlas,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
-    cells: Vec<CellQuad>,
-    instances: Option<wgpu::Buffer>,
+    belt: wgpu::util::StagingBelt,
+    /// Counts atlas rebuilds; layers built on an older atlas start over.
+    epoch: u64,
+    /// The target size `extent` holds.
+    extent_size: (u32, u32),
+    /// ASCII glyphs at `ascii_px`, looked up without hashing.
+    ascii: [Option<Glyph>; 128],
+    ascii_px: u32,
 }
 
 impl Renderer {
@@ -116,6 +222,7 @@ impl Renderer {
         });
         let shader = device.create_shader_module(wgpu::include_wgsl!("grid.wgsl"));
         let atlas = Atlas::new(&device, &bindings, &extent, 512);
+        let belt = wgpu::util::StagingBelt::new(device.clone(), BELT_CHUNK);
         let renderer = Self {
             device,
             queue,
@@ -127,8 +234,11 @@ impl Renderer {
             atlas,
             font: Font::bundled(),
             pipelines: HashMap::new(),
-            cells: Vec::new(),
-            instances: None,
+            belt,
+            epoch: 0,
+            extent_size: (0, 0),
+            ascii: [None; 128],
+            ascii_px: 0,
         };
         renderer.check()?;
         Ok(renderer)
@@ -152,9 +262,12 @@ impl Renderer {
 
     /// Draws an opaque frame into a non-sRGB RGBA or BGRA attachment. The
     /// size and format must match the view. Colors are blended in byte space
-    /// like the CPU renderer, not in linear light.
+    /// like the CPU renderer, not in linear light. `layer` remembers the
+    /// target's previous frame; only changed cells are rebuilt and uploaded.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
+        layer: &mut Layer,
         grid: &Grid,
         placement: &Placement,
         background: Rgb,
@@ -163,7 +276,10 @@ impl Renderer {
         (w, h): (u32, u32),
     ) -> Result<(), String> {
         self.check()?;
-        let limit = self.device.limits().max_texture_dimension_2d;
+        if w > MAX_COORD || h > MAX_COORD {
+            return Err(format!("{w} × {h} exceeds the GPU renderer's size limit"));
+        }
+        let limit = self.device.limits().max_texture_dimension_2d.min(1 << 15);
         if !placement.font_px.is_finite() || placement.font_px > limit as f32 {
             return Err(format!(
                 "font size {} exceeds GPU limits",
@@ -172,7 +288,13 @@ impl Renderer {
         }
         let mut side = self.atlas.side;
         let mut reset = false;
-        while !self.build_cells(grid, placement, background, w, h) {
+        loop {
+            if self
+                .update(layer, grid, placement, background, w, h)
+                .is_some()
+            {
+                break;
+            }
             if reset {
                 if side == limit {
                     return Err(format!("glyphs cannot fit a {side} × {side} GPU atlas"));
@@ -182,34 +304,72 @@ impl Renderer {
             // Old glyphs may be for a previous font size or another screen.
             // Repack this frame before increasing the texture size.
             self.atlas = Atlas::new(&self.device, &self.bindings, &self.extent, side);
+            self.ascii = [None; 128];
+            self.epoch += 1;
             reset = true;
         }
 
-        let bytes = cast_slice(&self.cells);
-        let size = bytes.len() as u64;
-        if size > self.device.limits().max_buffer_size {
+        let size = std::mem::size_of_val(layer.quads.as_slice()) as u64;
+        let slot_size = std::mem::size_of_val(layer.slots.as_slice()) as u64;
+        let max = self.device.limits().max_buffer_size;
+        if size > max || slot_size > max {
+            layer.forget();
             return Err("grid exceeds the GPU's instance buffer limit".into());
         }
-        if size != 0 && self.instances.as_ref().is_none_or(|b| b.size() < size) {
-            self.instances = Some(
-                self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("cell instances"),
-                    size: size
-                        .next_power_of_two()
-                        .min(self.device.limits().max_buffer_size),
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-            );
+        // Exact sizes: buffers change only with the layout. Keep one that
+        // is at most twice too big, so toggling layouts doesn't reallocate.
+        let grow = |buffer: &mut Option<wgpu::Buffer>, size: u64, label| {
+            let fits = |b: &wgpu::Buffer| b.size() >= size && b.size() / 2 <= size;
+            if size == 0 || buffer.as_ref().is_some_and(fits) {
+                return false;
+            }
+            *buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            true
+        };
+        if grow(&mut layer.instances, size, "cell instances") {
+            layer.dirty.clear();
+            layer.dirty.push(0..layer.quads.len());
         }
-        let instances = self.instances.as_ref().filter(|_| size != 0);
-        if let Some(instances) = instances {
-            self.queue.write_buffer(instances, 0, bytes);
-            self.queue
-                .write_buffer(&self.extent, 0, cast_slice(&[w as f32, h as f32, 0.0, 0.0]));
+        if grow(&mut layer.slot_buffer, slot_size, "cell slots") {
+            layer.slots_dirty = true;
         }
-
+        let buffers = layer
+            .instances
+            .as_ref()
+            .zip(layer.slot_buffer.as_ref())
+            .filter(|_| size != 0);
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        if let Some((instances, slots)) = buffers {
+            if std::mem::take(&mut layer.slots_dirty) {
+                self.queue.write_buffer(slots, 0, cast_slice(&layer.slots));
+            }
+            // Sizes are multiples of 4 bytes, as copies require.
+            for dirty in layer.dirty.drain(..) {
+                let offset = (dirty.start * std::mem::size_of::<CellQuad>()) as u64;
+                let bytes: &[u8] = cast_slice(&layer.quads[dirty]);
+                match wgpu::BufferSize::new(bytes.len() as u64) {
+                    Some(n) if n.get() <= BELT_CHUNK / 2 => self
+                        .belt
+                        .write_buffer(&mut encoder, instances, offset, n)
+                        .copy_from_slice(bytes),
+                    _ => self.queue.write_buffer(instances, offset, bytes),
+                }
+            }
+            if self.extent_size != (w, h) {
+                self.extent_size = (w, h);
+                self.queue.write_buffer(
+                    &self.extent,
+                    0,
+                    cast_slice(&[w as f32, h as f32, 0.0, 0.0]),
+                );
+            }
+        }
+        self.belt.finish_and_recall_on_submit(&encoder);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ASCII grid"),
@@ -229,15 +389,16 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            if let Some(instances) = instances {
+            if let Some((instances, slots)) = buffers {
                 let pipeline = self
                     .pipelines
                     .entry(format)
                     .or_insert_with(|| pipeline(&self.device, &self.layout, &self.shader, format));
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &self.atlas.group, &[]);
-                pass.set_vertex_buffer(0, instances.slice(..size));
-                pass.draw(0..4, 0..self.cells.len() as u32);
+                pass.set_vertex_buffer(0, slots.slice(..slot_size));
+                pass.set_vertex_buffer(1, instances.slice(..size));
+                pass.draw(0..4, 0..layer.quads.len() as u32);
             }
         }
         self.check()?;
@@ -245,48 +406,111 @@ impl Renderer {
         self.check()
     }
 
-    fn build_cells(&mut self, grid: &Grid, p: &Placement, bg: Rgb, w: u32, h: u32) -> bool {
-        self.cells.clear();
+    /// Brings `layer` up to date with the grid and records the quads that
+    /// changed in `layer.dirty`. `None` if the atlas is full: start over
+    /// with a new one.
+    fn update(
+        &mut self,
+        layer: &mut Layer,
+        grid: &Grid,
+        p: &Placement,
+        bg: Rgb,
+        w: u32,
+        h: u32,
+    ) -> Option<()> {
+        if self.ascii_px != p.font_px.to_bits() {
+            self.ascii_px = p.font_px.to_bits();
+            self.ascii = [None; 128];
+        }
         let (cols, rows) = p.visible_cells(grid, w, h);
-        let edge_x = |c: usize| (p.off_x + c as f32 * p.cell_w).round() as i32;
-        let edge_y = |r: usize| (p.off_y + r as f32 * p.cell_h).round() as i32;
-        let ascent = self.font.ascent(p.font_px);
-        for r in rows {
-            let (top, bottom) = (edge_y(r), edge_y(r + 1));
-            let baseline = (p.off_y + r as f32 * p.cell_h + ascent).round() as i32;
-            for c in cols.clone() {
-                let cell = grid.cells()[r * grid.cols() + c];
-                let fill = cell.bg != bg;
-                if !fill && cell.is_blank() {
+        let key = Key {
+            placement: *p,
+            background: bg,
+            size: (w, h),
+            cols: cols.clone(),
+            rows: rows.clone(),
+        };
+        let full = layer.key.take().is_none_or(|k| k != key) || layer.epoch != self.epoch;
+        let width = cols.len();
+        if full {
+            let n = width * rows.len();
+            layer.quads.clear();
+            layer.quads.resize(n, CellQuad::zeroed());
+            layer.cells.clear();
+            layer.cells.resize(n, Cell::blank(bg, bg));
+            // Visible cells overlap the target, so their edges are within
+            // a cell of it; 16 bits are plenty.
+            let short = |v: f32| v.round() as i16;
+            let edge_x = |c: usize| short(p.off_x + c as f32 * p.cell_w);
+            let edge_y = |r: usize| short(p.off_y + r as f32 * p.cell_h);
+            let ascent = self.font.ascent(p.font_px);
+            layer.slots.clear();
+            for r in rows.clone() {
+                let (top, bottom) = (edge_y(r), edge_y(r + 1));
+                let baseline = short(p.off_y + r as f32 * p.cell_h + ascent);
+                layer.slots.extend(cols.clone().map(|c| Slot {
+                    rect: [edge_x(c), top, edge_x(c + 1), bottom],
+                    baseline: [baseline, 0],
+                }));
+            }
+            layer.slots_dirty = true;
+        }
+        layer.dirty.clear();
+        if full && !layer.quads.is_empty() {
+            layer.dirty.push(0..layer.quads.len());
+        }
+        for (i, r) in rows.enumerate() {
+            let at = r * grid.cols();
+            let new = &grid.cells()[at + cols.start..at + cols.end];
+            let slots = i * width..(i + 1) * width;
+            if full {
+                for (quad, cell) in layer.quads[slots.clone()].iter_mut().zip(new) {
+                    *quad = self.quad(cell, bg, p.font_px)?;
+                }
+            } else {
+                let mut any = false;
+                for j in changed_cells(new, &layer.cells[slots.clone()]) {
+                    any = true;
+                    let slot = slots.start + j;
+                    layer.quads[slot] = self.quad(&new[j], bg, p.font_px)?;
+                    match layer.dirty.last_mut() {
+                        Some(last) if slot - last.end < MERGE_GAP => last.end = slot + 1,
+                        _ => layer.dirty.push(slot..slot + 1),
+                    }
+                }
+                if !any {
                     continue;
                 }
-                let (left, right) = (edge_x(c), edge_x(c + 1));
-                let (glyph, origin) = if cell.is_blank() {
-                    (Glyph::default(), [left, top])
-                } else {
-                    let Some(g) = self
-                        .atlas
-                        .glyph(&self.queue, &self.font, cell.ch, p.font_px)
-                    else {
-                        return false;
-                    };
-                    (g, [left + g.offset[0], baseline + g.offset[1]])
-                };
-                self.cells.push(CellQuad {
-                    rect: [left, top, right, bottom],
-                    glyph: [
-                        origin[0],
-                        origin[1],
-                        origin[0] + glyph.size[0],
-                        origin[1] + glyph.size[1],
-                    ],
-                    texel: glyph.texel,
-                    fg: [cell.fg.r, cell.fg.g, cell.fg.b, 255],
-                    bg: [cell.bg.r, cell.bg.g, cell.bg.b, if fill { 255 } else { 0 }],
-                });
             }
+            layer.cells[slots].copy_from_slice(new);
         }
-        true
+        layer.key = Some(key);
+        layer.epoch = self.epoch;
+        Some(())
+    }
+
+    /// What `cell` draws. `None` if the atlas is full.
+    fn quad(&mut self, cell: &Cell, bg: Rgb, px: f32) -> Option<CellQuad> {
+        let fill = cell.bg != bg;
+        if !fill && cell.is_blank() {
+            return Some(CellQuad::zeroed());
+        }
+        let glyph = if cell.is_blank() {
+            Glyph::default()
+        } else if let Some(g) = self.ascii.get(cell.ch as usize).copied().flatten() {
+            g
+        } else {
+            let g = self.atlas.glyph(&self.queue, &self.font, cell.ch, px)?;
+            if let Some(slot) = self.ascii.get_mut(cell.ch as usize) {
+                *slot = Some(g);
+            }
+            g
+        };
+        Some(CellQuad {
+            glyph,
+            fg: [cell.fg.r, cell.fg.g, cell.fg.b, 255],
+            bg: [cell.bg.r, cell.bg.g, cell.bg.b, if fill { 255 } else { 0 }],
+        })
     }
 }
 
@@ -303,11 +527,18 @@ fn pipeline(
             module: shader,
             entry_point: Some("vs"),
             compilation_options: Default::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<CellQuad>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &CellQuad::ATTRIBUTES,
-            })],
+            buffers: &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Slot>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &Slot::ATTRIBUTES,
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<CellQuad>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &CellQuad::ATTRIBUTES,
+                }),
+            ],
         },
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleStrip,

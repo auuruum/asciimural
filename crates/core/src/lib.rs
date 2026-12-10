@@ -18,5 +18,5 @@ pub use asc::{Content, Kind, Meta, Wallpaper};
 pub use color::Rgb;
 pub use config::Config;
 pub use effects::{Effects, InputState};
-pub use grid::{Cell, Grid};
+pub use grid::{Cell, ChangedCells, Grid, changed_cells};
 pub use layout::{CellMetrics, Fit, Placement};

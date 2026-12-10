@@ -122,5 +122,8 @@ Run the first three before every push. The toolchain is pinned in
   changes).
 - Architecture: `ARCHITECTURE.md`. Wallpaper format: `docs/asc-format.md`.
 - Design: `docs/design.md` and `docs/design/mockups/`.
+- Performance: `docs/performance.md` (numbers and how to measure:
+  `asciimural-bench`, `crates/bench/live.sh`). Re-measure when you touch a
+  hot path, and keep optimizations pixel-identical unless the owner agrees.
 - Platforms: `docs/platforms.md`. Settings: `docs/config.md`. Autostart:
   `docs/autostart.md` and `dist/`. Plan: `docs/roadmap.md`.

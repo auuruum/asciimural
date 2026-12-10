@@ -3,12 +3,15 @@
 //! Used for the wallpaper when no GPU is available, for
 //! `asciimural render`, and as the reference for the golden-image tests.
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, OnceLock};
 
 use asciimural_core::effects::{self, InputState, Pointer, Ripple};
 use asciimural_core::{CellMetrics, Effects, Fit, Grid, Placement, Rgb, Wallpaper};
+
+mod draw;
+
+pub use draw::{Damage, Renderer, Shown};
 
 /// JetBrains Mono NL Regular, bundled so output never depends on system
 /// fonts.
@@ -188,10 +191,7 @@ impl<'a> Target<'a> {
     }
 
     fn fill(&mut self, c: Rgb) {
-        let px = self.bytes(c);
-        for p in self.pixels.as_chunks_mut::<4>().0 {
-            *p = px;
-        }
+        fill_pixels(self.pixels, self.bytes(c));
     }
 
     /// Fills the rectangle `x0..x1` × `y0..y1`, clipped to the canvas.
@@ -205,115 +205,27 @@ impl<'a> Target<'a> {
         let px = self.bytes(c);
         let stride = self.width as usize * 4;
         for y in y0..y1 {
-            let row = &mut self.pixels[y * stride + x0 * 4..y * stride + x1 * 4];
-            for p in row.as_chunks_mut::<4>().0 {
-                *p = px;
-            }
+            fill_pixels(
+                &mut self.pixels[y * stride + x0 * 4..y * stride + x1 * 4],
+                px,
+            );
         }
     }
 }
 
-/// A rasterized glyph: coverage bitmap and placement.
-struct Glyph {
-    metrics: fontdue::Metrics,
-    coverage: Vec<u8>,
-}
-
-/// Draws grids into canvases. Keeps a cache of rasterized glyphs, so reuse
-/// one renderer across frames.
-pub struct Renderer {
-    font: Font,
-    glyphs: HashMap<(char, u32), Glyph>,
-}
-
-impl Renderer {
-    /// The most glyphs kept in the cache before it is cleared.
-    const CACHE_LIMIT: usize = 4096;
-
-    pub fn new(font: Font) -> Renderer {
-        Renderer {
-            font,
-            glyphs: HashMap::new(),
+/// Sets every 4-byte pixel of `bytes` to `px`, a word at a time when the
+/// bytes are aligned for it.
+fn fill_pixels(bytes: &mut [u8], px: [u8; 4]) {
+    // SAFETY: every bit pattern is a valid u32 and a valid u8.
+    let (head, words, tail) = unsafe { bytes.align_to_mut::<u32>() };
+    if head.is_empty() {
+        words.fill(u32::from_ne_bytes(px));
+        for (b, v) in tail.iter_mut().zip(px) {
+            *b = v;
         }
-    }
-
-    pub fn cell_metrics(&self) -> CellMetrics {
-        self.font.cell_metrics()
-    }
-
-    /// Draws `grid` at `placement`. Pixels outside the grid get `background`.
-    pub fn draw(
-        &mut self,
-        grid: &Grid,
-        placement: &Placement,
-        background: Rgb,
-        canvas: &mut Canvas,
-    ) {
-        self.draw_into(grid, placement, background, &mut canvas.target());
-    }
-
-    /// Like [`Renderer::draw`], into pixels owned by someone else.
-    pub fn draw_into(
-        &mut self,
-        grid: &Grid,
-        placement: &Placement,
-        background: Rgb,
-        canvas: &mut Target<'_>,
-    ) {
-        canvas.fill(background);
-        if self.glyphs.len() > Self::CACHE_LIMIT {
-            self.glyphs.clear();
-        }
-        let p = placement;
-        let (cols, rows) = p.visible_cells(grid, canvas.width, canvas.height);
-        let edge_x = |c: usize| (p.off_x + c as f32 * p.cell_w).round() as i32;
-        let edge_y = |r: usize| (p.off_y + r as f32 * p.cell_h).round() as i32;
-        let ascent = self.font.ascent(p.font_px);
-        let px_key = p.font_px.to_bits();
-
-        for r in rows {
-            let (top, bottom) = (edge_y(r), edge_y(r + 1));
-            let baseline = (p.off_y + r as f32 * p.cell_h + ascent).round() as i32;
-            for c in cols.clone() {
-                let cell = grid.get(c, r).expect("inside the grid");
-                let (left, right) = (edge_x(c), edge_x(c + 1));
-                if cell.bg != background {
-                    canvas.fill_rect(left, top, right, bottom, cell.bg);
-                }
-                if cell.is_blank() {
-                    continue;
-                }
-                let font = &self.font;
-                let g = self.glyphs.entry((cell.ch, px_key)).or_insert_with(|| {
-                    let (metrics, coverage) = font.rasterize(cell.ch, p.font_px);
-                    Glyph { metrics, coverage }
-                });
-                let gx = left + g.metrics.xmin;
-                let gy = baseline - g.metrics.ymin - g.metrics.height as i32;
-                blend(canvas, g, gx, gy, cell.fg);
-            }
-        }
-    }
-}
-
-/// Blends `fg` into the canvas through the glyph's coverage.
-fn blend(canvas: &mut Target<'_>, g: &Glyph, gx: i32, gy: i32, fg: Rgb) {
-    let (cw, ch) = (canvas.width as i32, canvas.height as i32);
-    let (gw, gh) = (g.metrics.width as i32, g.metrics.height as i32);
-    let fgb = canvas.bytes(fg);
-    let stride = canvas.width as usize * 4;
-    for by in 0.max(-gy)..gh.min(ch - gy) {
-        let y = (gy + by) as usize;
-        for bx in 0.max(-gx)..gw.min(cw - gx) {
-            let a = g.coverage[(by * gw + bx) as usize] as u32;
-            if a == 0 {
-                continue;
-            }
-            let i = y * stride + (gx + bx) as usize * 4;
-            let px = &mut canvas.pixels[i..i + 3];
-            for (dst, src) in px.iter_mut().zip(fgb) {
-                *dst = ((src as u32 * a + *dst as u32 * (255 - a) + 127) / 255) as u8;
-            }
+    } else {
+        for p in bytes.as_chunks_mut::<4>().0 {
+            *p = px;
         }
     }
 }

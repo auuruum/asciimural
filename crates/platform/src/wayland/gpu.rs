@@ -3,7 +3,7 @@
 
 use std::ptr::NonNull;
 
-use asciimural_render_gpu::Renderer;
+use asciimural_render_gpu::{Layer, Renderer};
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WaylandDisplayHandle,
     WaylandWindowHandle, WindowHandle,
@@ -130,6 +130,7 @@ impl Gpu {
 
     pub fn draw(
         &mut self,
+        layer: &mut Layer,
         frame: Frame<'_>,
         texture: &wgpu::SurfaceTexture,
         format: TextureFormat,
@@ -140,6 +141,7 @@ impl Gpu {
             ..Default::default()
         });
         self.renderer.draw(
+            layer,
             frame.grid,
             &frame.placement,
             frame.background,
@@ -205,7 +207,10 @@ fn surface_config(
         width: 0,
         height: 0,
         present_mode: wgpu::PresentMode::Fifo,
-        desired_maximum_frame_latency: 2,
+        // Drawing already waits for the frame callback; a deeper queue only
+        // costs a swapchain image per screen (measured: 28 MiB of video
+        // memory on three 1080p screens, same frame rate).
+        desired_maximum_frame_latency: 1,
         alpha_mode: wgpu::CompositeAlphaMode::Auto,
         view_formats,
     })
@@ -216,6 +221,9 @@ pub(super) struct Surface {
     config: wgpu::SurfaceConfiguration,
     reconfigure: bool,
     timeouts: u8,
+    /// The last presented frame, to skip frames that change nothing and
+    /// rebuild only changed cells.
+    layer: Layer,
 }
 
 impl Surface {
@@ -225,7 +233,25 @@ impl Surface {
             config,
             reconfigure: true,
             timeouts: 0,
+            layer: Layer::new(),
         }
+    }
+
+    /// Whether the screen already shows exactly `frame`.
+    pub fn shows(&self, frame: &Frame<'_>, size: (u32, u32)) -> bool {
+        !self.reconfigure
+            && self
+                .layer
+                .shows(frame.grid, &frame.placement, frame.background, size)
+    }
+
+    /// Treats the screen as showing nothing known.
+    pub fn forget(&mut self) {
+        self.layer.forget();
+    }
+
+    pub fn layer(&mut self) -> &mut Layer {
+        &mut self.layer
     }
 
     pub fn format(&self) -> TextureFormat {
@@ -276,6 +302,7 @@ impl Surface {
     }
 
     fn configure(&mut self, gpu: &Gpu, (w, h): (u32, u32)) -> Result<(), String> {
+        self.layer.forget();
         self.config.width = w;
         self.config.height = h;
         self.surface.configure(gpu.renderer.device(), &self.config);

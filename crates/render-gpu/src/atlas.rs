@@ -1,12 +1,16 @@
 use std::collections::HashMap;
 
 use asciimural_render_cpu::Font;
+use bytemuck::{Pod, Zeroable};
 
-#[derive(Clone, Copy, Default)]
+/// Where a glyph's coverage is in the atlas, packed as the shader reads it.
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+#[repr(C)]
 pub(super) struct Glyph {
-    pub size: [i32; 2],
-    pub offset: [i32; 2],
-    pub texel: [u32; 2],
+    /// Top left of the coverage from the cell's left edge and baseline.
+    pub offset: [i16; 2],
+    pub size: [u16; 2],
+    pub texel: [u16; 2],
 }
 
 pub(super) struct Atlas {
@@ -87,10 +91,12 @@ impl Atlas {
             if self.y + h > self.side {
                 return None;
             }
+            // The atlas side and font size are capped well below 32768.
+            let short = |v: i32| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
             g = Glyph {
-                size: [w as i32, h as i32],
-                offset: [m.xmin, -m.ymin - h as i32],
-                texel: [self.x, self.y],
+                offset: [short(m.xmin), short(-m.ymin - h as i32)],
+                size: [w as u16, h as u16],
+                texel: [self.x as u16, self.y as u16],
             };
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
