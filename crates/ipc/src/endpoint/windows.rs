@@ -1,6 +1,8 @@
+use std::fs::{self, File, OpenOptions};
 use std::mem::{MaybeUninit, size_of};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 use std::ptr::null_mut;
 
 use interprocess::local_socket::{GenericNamespaced, ToNsName};
@@ -32,6 +34,16 @@ pub(super) fn default_directory() -> io::Result<PathBuf> {
     directories::ProjectDirs::from("", "", "asciimural")
         .map(|dirs| dirs.data_local_dir().join("ipc"))
         .ok_or_else(|| io::Error::other("can't find the user data directory"))
+}
+
+pub(super) fn open_lock_file(dir: &Path, name: &str) -> io::Result<File> {
+    fs::create_dir_all(dir)?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(name))
 }
 
 fn sid_string(sid: PSID) -> io::Result<String> {

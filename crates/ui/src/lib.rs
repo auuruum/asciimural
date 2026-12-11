@@ -21,8 +21,16 @@ pub use remote::{Command, Entry, Remote};
 pub const DEFAULT_SIZE: [f32; 2] = [1280.0, 800.0];
 pub const MIN_SIZE: [f32; 2] = [960.0, 640.0];
 
-/// Opens the app window.
+/// Opens the app window unless it is already running.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let endpoint = asciimural_ipc::Endpoint::current()?;
+    let Some(_app_lock) = endpoint
+        .try_lock_app()
+        .map_err(|e| format!("can't reserve the app window: {e}"))?
+    else {
+        return Ok(());
+    };
+
     let env = env_logger::Env::default().default_filter_or("warn");
     let _ = env_logger::Builder::from_env(env)
         .format_target(false)
