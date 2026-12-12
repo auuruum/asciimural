@@ -308,11 +308,27 @@ async fn saving_an_active_file_keeps_the_last_good_version_on_error() {
         })
     };
     let old = current();
-    fs::write(&path, source.replace("fn cell", "fn invalid")).unwrap();
-    event(&mut sub, |e| matches!(e, Event::WallpaperChanged {wallpaper, ..} if wallpaper.warning.is_some() && !wallpaper.error)).await;
+
+    // Replace the file like an editor, then repair it in place. The watch
+    // must survive the replacement and see writes to the new file.
+    let draft = dir.path().join("live.asc.tmp");
+    fs::write(&draft, source.replace("fn cell", "fn invalid")).unwrap();
+    fs::rename(draft, &path).unwrap();
+    eprintln!("waiting for the invalid shader warning after replacement");
+    event(&mut sub, |e| {
+        matches!(e, Event::WallpaperChanged { id: 1, wallpaper }
+            if wallpaper.warning.is_some() && !wallpaper.error)
+    })
+    .await;
     assert!(Arc::ptr_eq(&old, &current()));
+
     fs::write(&path, source).unwrap();
-    event(&mut sub, |e| matches!(e, Event::WallpaperChanged {wallpaper, ..} if wallpaper.warning.is_none() && !wallpaper.error)).await;
+    eprintln!("waiting for the warning to clear after an in-place repair");
+    event(&mut sub, |e| {
+        matches!(e, Event::WallpaperChanged { id: 1, wallpaper }
+            if wallpaper.warning.is_none() && !wallpaper.error)
+    })
+    .await;
     assert!(!Arc::ptr_eq(&old, &current()));
 }
 
