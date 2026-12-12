@@ -1,9 +1,5 @@
 # Shader wallpapers: API 1
 
-> **Planned, not implemented yet.** This is the specification agreed in
-> [ADR 0024](adr/0024-shader-wallpapers.md). The reader rejects
-> `kind = "shader"` until it ships.
-
 A shader wallpaper is one `.asc` file with `kind = "shader"` and WGSL source
 after `@wgsl` ([format](asc-format.md#7-body-of-a-shader-wallpaper)). You
 write one function:
@@ -121,7 +117,7 @@ header holds the defaults.
 | `"number"` | `default`, `min`, `max`, optional `step` | `f32` | slider |
 | `"color"` | `default` (`"#rrggbb"`) | `vec3f` (0..1) | color picker |
 | `"toggle"` | `default` (`true`/`false`) | `bool` | switch |
-| `"choice"` | `default`, `options` (list of strings) | `u32`, index into `options` | dropdown |
+| `"choice"` | `default`, `options` (list of strings) | `u32`, index into `options` | segments for up to four short options, otherwise dropdown |
 
 Every entry needs a `label` (1–32 characters) shown in the app. Names are
 lowercase identifiers (`[a-z][a-z0-9_]*`, at most 32 characters), at most
@@ -200,7 +196,7 @@ Characters must be allowed in cells ([format section 3](asc-format.md#3-cells-an
   `const`s, structs and aliases.
 - No `@group`/`@binding` resources, no module-scope `var`, no entry points
   (`@compute`, `@vertex`, `@fragment`), no `override`, no names starting
-  with `am_`.
+  with `am_` or `AM_`.
 - At most 256 KiB of source. The whole module must pass naga validation.
 
 ## Cost and limits
@@ -210,7 +206,12 @@ and the wallpaper's fps. Budget: **2 ms of GPU time** per frame, and
 **5% of one core** on the software adapter. Over budget, `check` fails and
 `set` refuses the file unless `--force` is given. A running screen that
 stays over budget for 3 seconds halves its fps (down to 10), then shows an
-error wallpaper.
+error wallpaper if still over at the minimum. The live guard scales its
+allowance up for grids larger than 30,000 cells. A GPU without timestamps
+can't report live shader time; offline checks then use elapsed time including
+readback. Validation and the budget are not an execution sandbox: an
+unbounded loop can stall the driver before the first measurement. Only
+run shaders you trust.
 
 What usually costs the most: `fbm` octaves (each one is a `noise`, which is
 four `hash`es), loops that run per cell, and many `prev` reads. Typical

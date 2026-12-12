@@ -14,6 +14,7 @@ asciimural-cli.workspace = true
 [dev-dependencies]
 asciimural-ipc.workspace = true
 png.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 

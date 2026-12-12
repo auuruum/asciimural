@@ -4,7 +4,11 @@ use asciimural_ipc::{Client, Endpoint, Renderer, Request, Response};
 
 use crate::BoxError;
 
-pub(crate) fn set(mut wallpaper: String, screen: Option<String>) -> Result<Request, BoxError> {
+pub(crate) fn set(
+    mut wallpaper: String,
+    screen: Option<String>,
+    force: bool,
+) -> Result<Request, BoxError> {
     let path = Path::new(&wallpaper);
     if !wallpaper.starts_with("~/")
         && (wallpaper.contains(['/', '\\'])
@@ -17,6 +21,13 @@ pub(crate) fn set(mut wallpaper: String, screen: Option<String>) -> Result<Reque
             .into_os_string()
             .into_string()
             .map_err(|_| "wallpaper path is not UTF-8")?;
+    }
+    if !force {
+        wallpaper = asciimural_daemon::resolve(wallpaper, &asciimural_daemon::library_dir()?)?;
+        let source = asciimural_daemon::load_wallpaper(&wallpaper)?;
+        asciimural_daemon::budget::validate(&source).map_err(|e| {
+            format!("{wallpaper}: {e}. Run `asciimural check` for details, or add --force to skip the cost check")
+        })?;
     }
     Ok(Request::Set { wallpaper, screen })
 }

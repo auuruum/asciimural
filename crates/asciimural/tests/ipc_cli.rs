@@ -22,7 +22,7 @@ fn command(dir: &Path) -> Command {
 async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
     let dir = tempfile::tempdir().unwrap();
     let wallpaper_path = dir.path().join("relative.asc");
-    fs::write(&wallpaper_path, "").unwrap();
+    fs::write(&wallpaper_path, include_str!("../../../examples/moon.asc")).unwrap();
     let missing = command(dir.path()).arg("status").output().unwrap();
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("start it with `asciimural daemon`"));

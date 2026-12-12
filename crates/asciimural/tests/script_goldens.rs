@@ -1,4 +1,5 @@
-//! Exercise the public CLI and compare fixed frames of packed script examples.
+//! Exercise the public CLI and compare fixed frames of packed script
+//! examples, and of their shader ports, with the same golden images.
 
 use std::fs;
 use std::path::Path;
@@ -19,29 +20,75 @@ fn decode(path: &Path) -> ((u32, u32), Vec<u8>) {
 
 fn check(name: &str, file: &str, args: &[&str]) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let file = root.join("../../examples/scripts").join(file);
+    compare(
+        name,
+        &root.join("../../examples/scripts").join(file),
+        args,
+        name,
+    );
+}
+
+/// The shader port must draw the script's golden picture.
+fn check_shader(name: &str, file: &str, args: &[&str]) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let adapter =
+        std::env::var("ASCIIMURAL_SHADER_ADAPTER").unwrap_or_else(|_| "software".to_owned());
+    let mut args = args.to_vec();
+    args.extend(["--adapter", &adapter]);
+    compare(
+        name,
+        &root.join("../../examples/shaders").join(file),
+        &args,
+        &format!("shader-{name}"),
+    );
+}
+
+fn compare(name: &str, file: &Path, args: &[&str], out_name: &str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let golden = root.join("tests/golden").join(format!("{name}.png"));
     let out = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("script-goldens")
-        .join(format!("{name}.png"));
+        .join(format!("{out_name}.png"));
     fs::create_dir_all(out.parent().unwrap()).unwrap();
-    let status = Command::new(env!("CARGO_BIN_EXE_asciimural"))
+    let output = Command::new(env!("CARGO_BIN_EXE_asciimural"))
         .arg("render")
         .arg(file)
         .arg("--out")
         .arg(&out)
         .args(["--size", "640x360"])
         .args(args)
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success());
-    if std::env::var_os("ASCIIMURAL_UPDATE_SCRIPT_GOLDENS").is_some() {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        && stderr.contains("no software GPU adapter")
+        && std::env::var_os("ASCIIMURAL_REQUIRE_GPU_TEST").is_none()
+    {
+        eprintln!("skipping {out_name}: {stderr}");
+        return;
+    }
+    assert!(output.status.success(), "{stderr}");
+    if std::env::var_os("ASCIIMURAL_UPDATE_SCRIPT_GOLDENS").is_some() && out_name == name {
         fs::copy(out, golden).unwrap();
         return;
     }
     let (size, actual) = decode(&out);
     let (expected_size, expected) = decode(&golden);
     assert_eq!(size, expected_size);
+    if out_name != name {
+        let max = actual
+            .iter()
+            .zip(&expected)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap();
+        assert!(
+            max <= 1,
+            "{out_name} differs by {max}/255; actual image: {}",
+            out.display()
+        );
+        return;
+    }
     let bad = actual
         .as_chunks::<4>()
         .0
@@ -80,6 +127,33 @@ fn planet() {
 fn fire() {
     check("fire-t0", "fire.asc", &[]);
     check(
+        "fire-t2-cursor",
+        "fire.asc",
+        &["--time", "2", "--cursor", "490,180"],
+    );
+}
+
+#[test]
+fn planet_shader_matches_the_script() {
+    check_shader("planet-t0", "planet.asc", &[]);
+    check_shader(
+        "planet-t4-cursor",
+        "planet.asc",
+        &[
+            "--time",
+            "4",
+            "--cursor",
+            "560,100",
+            "--character-size",
+            "10",
+        ],
+    );
+}
+
+#[test]
+fn fire_shader_matches_the_script() {
+    check_shader("fire-t0", "fire.asc", &[]);
+    check_shader(
         "fire-t2-cursor",
         "fire.asc",
         &["--time", "2", "--cursor", "490,180"],
