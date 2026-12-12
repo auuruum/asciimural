@@ -448,6 +448,15 @@ pub(crate) fn validate(module: &Module, shader: &Shader) -> Result<naga::Module,
     // Without the entry point first: errors land in the author's code and
     // `cell` can be checked before anything calls it.
     let head = parse(&module.wgsl[..module.entry_offset])?;
+    // WGSL accepts whitespace and comments after '@'. Check the parsed
+    // entry point list too, independently of the line-oriented diagnostics.
+    if !head.entry_points.is_empty() {
+        return Err(CompileError {
+            line: None,
+            column: None,
+            message: "entry points are not allowed; write fn cell(c: Cell) -> Out".into(),
+        });
+    }
     check_cell_fn(&head)?;
     let parsed = naga::front::wgsl::parse_str(&module.wgsl).map_err(|e| {
         let mut message = e.message().to_owned();

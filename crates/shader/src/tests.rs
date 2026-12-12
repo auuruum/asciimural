@@ -68,6 +68,10 @@ fn rules_are_enforced_with_lines() {
             "line 7: `@compute` is not allowed",
         ),
         (
+            "@ /* space */ compute @ workgroup_size(1) fn extra() {}\n",
+            "entry points are not allowed",
+        ),
+        (
             "override k: f32 = 1.0;\n",
             "line 7: `override` is not allowed",
         ),
@@ -257,6 +261,12 @@ fn memory_carries_over_and_resets() {
         );
     }
     assert_eq!(runner.frame(), 3);
+    // Reloading identical WGSL resets the scene clock, not the kernel cache.
+    let first = gpu
+        .run(&mut runner, &program, SIZE, &input(0.0, &[]))
+        .unwrap();
+    assert!(first.cells().iter().all(|c| c.ch == '0'));
+    assert_eq!(runner.frame(), 1);
     // A new size starts over.
     let other = GridSize { cols: 9, ..SIZE };
     let grid = gpu

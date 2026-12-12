@@ -441,7 +441,9 @@ impl Runner {
         let fits = self.state.as_ref().is_some_and(|s| {
             s.program == kernel.program && s.size == size && s.cells.usage().contains(extra_usage)
         });
-        if !fits {
+        // A fresh scene starts at time zero even if a save generated the
+        // same kernel (e.g. only the parameter defaults changed).
+        if !fits || (input.time == 0.0 && self.last_time.is_some()) {
             self.reset();
             self.state = Some(State::new(device, kernel, size, extra_usage));
         }
@@ -602,9 +604,19 @@ pub struct Timing {
 impl Gpu {
     /// Opens a device on the adapter `choice` asks for.
     pub fn open(choice: AdapterChoice) -> Result<Gpu, OpenError> {
+        if choice == AdapterChoice::Any {
+            // Merely enumerating a GPU doesn't mean it can open a device.
+            return Self::open(AdapterChoice::Hardware).or_else(|hardware| {
+                Self::open(AdapterChoice::Software).map_err(|software| match hardware {
+                    OpenError::NoHardware => software,
+                    _ => OpenError::Device(format!("{hardware}; fallback failed: {software}")),
+                })
+            });
+        }
         let adapter = adapter::pick(choice)?;
         let info = adapter.get_info();
-        let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let timestamps = choice != AdapterChoice::Software
+            && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("asciimural shaders"),
