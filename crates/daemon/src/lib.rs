@@ -2,6 +2,7 @@
 //! stops it. The desktop backend runs on the main thread; settings, library
 //! access, and socket traffic stay on their own threads.
 
+pub mod budget;
 mod control;
 mod cost;
 mod live;
@@ -10,9 +11,11 @@ pub mod scene;
 mod server;
 mod settings;
 mod tray;
+mod usage;
+pub use usage::ProcessMeter;
 mod watch;
 
-pub use settings::{library, load_wallpaper};
+pub use settings::{library, load_wallpaper, resolve};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -120,6 +123,27 @@ struct Output {
     renderer: Option<ActiveRenderer>,
 }
 
+impl Output {
+    fn usage(&self, limit: u32, software: bool, video_memory: u64) -> live::Usage {
+        let target = self.view.as_ref().map_or(0.0, |v| {
+            if v.shader_cells().is_some() {
+                v.shader_fps()
+            } else {
+                v.fps()
+            }
+        });
+        let (_, frame_cpu, frame_gpu) = self.meter.averages();
+        live::Usage {
+            fps_target: target.min(f64::from(limit)),
+            cpu_share: self.meter.cpu_share(),
+            frame_cpu,
+            frame_gpu,
+            software,
+            video_memory,
+        }
+    }
+}
+
 /// The daemon as the platform backend sees it.
 struct Daemon {
     config: Config,
@@ -138,8 +162,8 @@ struct Daemon {
     watcher: Option<notify::RecommendedWatcher>,
     power_watch: Option<Sender<()>>,
     notices: Notices,
-    /// Process CPU time at the last usage report.
-    cpu_sample: Option<(Instant, std::time::Duration)>,
+    /// When process CPU time was last sampled.
+    cpu_sample: Option<Instant>,
 }
 
 impl Daemon {
@@ -196,6 +220,21 @@ impl Daemon {
             view.inherit_input(previous);
         }
         log::info!("{}: prepared {}", view.screen.name, view.wallpaper.name);
+        if view.wallpaper.is_error()
+            && let Some(message) = view.status().warning
+        {
+            self.notices.once(
+                &view.settings.wallpaper,
+                "failed",
+                format!(
+                    "asciimural can't show the wallpaper on {}",
+                    view.screen.name
+                ),
+                message,
+            );
+        }
+        // A still may never complete a second measurement window.
+        self.live.usage(view.screen.id, live::Usage::default());
         output.view = Some(view);
         output.meter.reset();
         output.heavy = None;
@@ -259,35 +298,19 @@ impl Daemon {
             output.heavy = heavy.clone();
             self.live.heavy(id, heavy);
         }
-        let (fps, cpu, gpu) = output.meter.averages();
-        let target = output.view.as_ref().map_or(0.0, |v| {
-            if v.shader_cells().is_some() {
-                v.shader_fps()
-            } else {
-                v.fps()
-            }
-        });
+        let limit = self.config.fps_limit(self.on_battery);
         self.live.usage(
             id,
-            live::Usage {
-                fps_target: target,
-                fps,
-                cpu_share: output.meter.cpu_share(),
-                frame_cpu: cpu,
-                frame_gpu: gpu,
-                software: window.software,
-                video_memory: window.video_memory,
-            },
+            output.usage(limit, window.software, window.video_memory),
         );
         // The process as a whole, once per window of any screen.
-        if let Some(cpu) = process::cpu_time() {
-            let due = self
-                .cpu_sample
-                .is_none_or(|(at, _)| now.saturating_duration_since(at) >= cost::WINDOW);
-            if due {
-                self.cpu_sample = Some((now, cpu));
-                self.live.process_cpu(now, cpu);
-            }
+        if self
+            .cpu_sample
+            .is_none_or(|at| now.saturating_duration_since(at) >= cost::WINDOW)
+            && let Some(cpu) = process::cpu_time()
+        {
+            self.cpu_sample = Some(now);
+            self.live.process_cpu(now, cpu);
         }
     }
 }
@@ -420,6 +443,7 @@ impl Host for Daemon {
                             && view.settings.wallpaper == wallpaper
                         {
                             view.set_warning(warning.clone());
+                            self.live.reloaded(output.screen.id, view.status());
                         }
                     }
                 }
@@ -452,6 +476,8 @@ impl Host for Daemon {
         let selection = view.settings.wallpaper.clone();
         let name = view.wallpaper.name.clone();
         view.fail(message);
+        let status = view.status();
+        self.live.wallpaper(id, status);
         self.notices.once(
             &selection,
             "failed",
@@ -471,6 +497,9 @@ impl Host for Daemon {
         if let Some(o) = self.outputs.get_mut(&id) {
             o.renderer = renderer;
             o.meter.reset();
+            o.heavy = None;
+            self.live.heavy(id, None);
+            self.live.usage(id, live::Usage::default());
         }
         self.live.renderer(
             id,
@@ -576,6 +605,13 @@ impl Host for Daemon {
             if drawn.presented {
                 output.rate.presented(now);
                 output.drawn += 1;
+            }
+            if output.meter.starting() {
+                // Report the renderer and allocations even for a still that
+                // will never complete a full measurement window.
+                let limit = self.config.fps_limit(self.on_battery);
+                self.live
+                    .usage(id, output.usage(limit, drawn.software, drawn.video_memory));
             }
             window = output.meter.record(&drawn, now);
         }

@@ -99,12 +99,14 @@ impl Control {
             match work {
                 Work::Screen(screen) => {
                     if self.screens.insert(screen.id, screen.clone()).is_none() {
+                        self.watch_wallpapers();
                         let view = self.prepare(screen);
                         self.send(Msg::View(Box::new(view)));
                     }
                 }
                 Work::Removed(id) => {
                     self.screens.remove(&id);
+                    self.watch_wallpapers();
                 }
                 Work::Reload => {
                     if self.settings.reload() {

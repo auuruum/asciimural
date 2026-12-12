@@ -154,7 +154,7 @@ mod linux {
                 continue;
             };
             let mut client = None;
-            let mut bytes = 0u64;
+            let mut bytes = None;
             for line in text.lines() {
                 let Some((key, value)) = line.split_once(':') else {
                     continue;
@@ -167,10 +167,10 @@ mod linux {
                     || key == "drm-total-vram0"
                     || key == "drm-memory-local";
                 if vram {
-                    bytes = bytes.max(parse_size(value.trim()).unwrap_or(0));
+                    bytes = bytes.max(parse_size(value.trim()));
                 }
             }
-            if let Some(c) = client {
+            if let (Some(c), Some(bytes)) = (client, bytes) {
                 let e = clients.entry(c).or_default();
                 *e = (*e).max(bytes);
             }

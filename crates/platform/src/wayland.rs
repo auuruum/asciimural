@@ -393,7 +393,12 @@ impl State {
     fn update_renderer(&mut self) -> Result<(), Error> {
         for v in &mut self.views {
             let mode = self.host.renderer_mode(v.id);
-            if mode != v.mode {
+            // The wallpaper can change without changing the renderer setting.
+            let promote = mode == RendererMode::Auto
+                && matches!(v.paint, Paint::Cpu)
+                && self.host.shows_shader(v.id)
+                && !self.gpu_broken;
+            if mode != v.mode || promote {
                 log::info!("{}: renderer setting is now {mode}", v.name);
                 v.mode = mode;
                 v.paint = Paint::Pending;
@@ -422,7 +427,11 @@ impl State {
             gpu: self.gpu.as_ref().map(gpu::Gpu::adapter_name),
             gpu_memory: self.gpu.as_ref().map_or(0, gpu::Gpu::memory_bytes),
             software: match &self.software {
-                Some(Ok(g)) => Some(g.info().name.clone()),
+                Some(Ok(g)) => Some(format!(
+                    "{} ({:?}, software)",
+                    g.info().name,
+                    g.info().backend
+                )),
                 _ => None,
             },
         };
@@ -551,7 +560,15 @@ impl State {
         };
         if surface.shows(&frame, size) {
             // Same picture as on screen: nothing to send.
-            self.host.shown(id, now, Drawn::default());
+            self.host.shown(
+                id,
+                now,
+                Drawn {
+                    cpu: spent(cpu_before),
+                    video_memory: surface.memory_bytes(),
+                    ..Drawn::default()
+                },
+            );
             return Ok(());
         }
         let Some(texture) = surface.acquire(gpu, size)? else {
@@ -567,6 +584,8 @@ impl State {
                 log::error!("{}: {e}", v.name);
                 self.host.shader_failed(id, &e);
                 self.host.redraw(id);
+                // No frame callback will arrive for the discarded texture.
+                v.retry_at = Some(now);
                 return Ok(());
             }
         }
@@ -639,6 +658,7 @@ impl State {
                         log::error!("{name}: {e}");
                         self.host.shader_failed(id, &e);
                         self.host.redraw(id);
+                        v.retry_at = Some(now);
                         return Ok(());
                     }
                 }

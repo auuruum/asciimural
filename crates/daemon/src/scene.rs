@@ -75,7 +75,7 @@ pub struct Prepared {
     pub fps: f64,
     pub background: Rgb,
     wall_bg: Rgb,
-    error: bool,
+    error: Option<String>,
     /// Color of the dust the glow draws in empty cells.
     pub dust: Rgb,
 }
@@ -153,7 +153,7 @@ impl Prepared {
             fps,
             background,
             wall_bg,
-            error: false,
+            error: None,
             dust,
         })
     }
@@ -186,7 +186,7 @@ impl Prepared {
             fps: 1.0,
             background: bg,
             wall_bg: bg,
-            error: true,
+            error: Some(message.to_owned()),
             dust: dim,
         }
     }
@@ -195,6 +195,13 @@ impl Prepared {
         match &self.art {
             Art::Frames(frames) => frames,
             Art::Script { .. } | Art::Shader(_) => &[],
+        }
+    }
+
+    /// Pin the procedural pattern for an offscreen snapshot, like `render`.
+    pub fn set_shader_seed(&mut self, seed: u32) {
+        if let Art::Shader(shader) = &mut self.art {
+            shader.seed = seed;
         }
     }
 
@@ -207,7 +214,7 @@ impl Prepared {
     }
 
     pub fn is_error(&self) -> bool {
-        self.error
+        self.error.is_some()
     }
 
     /// The frame shown at `t` seconds.
@@ -309,7 +316,7 @@ impl View {
         self.placement = match &mut self.wallpaper.art {
             Art::Frames(frames) => {
                 let frame = &frames[0];
-                let fit = if self.wallpaper.error {
+                let fit = if self.wallpaper.error.is_some() {
                     asciimural_core::Fit::Fit
                 } else {
                     self.settings.fit
@@ -395,7 +402,10 @@ impl View {
             name: self.wallpaper.name.clone(),
             error: self.wallpaper.is_error(),
             kind: self.wallpaper.kind.map(|k| k.as_str().to_owned()),
-            warning: self.warning.clone(),
+            warning: self
+                .warning
+                .clone()
+                .or_else(|| self.wallpaper.error.clone()),
         }
     }
 
@@ -530,14 +540,19 @@ impl View {
                 want(at(w.next_frame_time(t)));
             }
         }
-        if !w.error
+        if !w.is_error()
             && self.settings.effects != asciimural_core::Effects::NONE
             && let Some(change) = self.tracker.next_change(t)
         {
             want(at(change));
         }
         let due = due?;
-        let earliest = self.last_draw? + Duration::from_secs_f64(1.0 / f64::from(limit.max(1)));
+        // Mouse effects must not bypass a slowdown imposed by the guard.
+        let mut cap = f64::from(limit.max(1));
+        if self.slowdown > 1.0 {
+            cap = cap.min(self.shader_fps());
+        }
+        let earliest = self.last_draw? + Duration::from_secs_f64(1.0 / cap);
         Some(due.max(earliest))
     }
 
@@ -595,7 +610,7 @@ impl View {
         };
         let p = self.placement;
         let input = self.tracker.state(t, |x, y| p.cell_at(x, y));
-        let fx = if self.wallpaper.error {
+        let fx = if self.wallpaper.is_error() {
             asciimural_core::Effects::NONE
         } else {
             self.settings.effects
@@ -630,7 +645,7 @@ impl View {
         let p = self.placement;
         let input = self.tracker.state(t, |x, y| p.cell_at(x, y));
         let fps = self.shader_fps();
-        let fx = if self.wallpaper.error {
+        let fx = if self.wallpaper.is_error() {
             Effects::NONE
         } else {
             self.settings.effects
@@ -688,20 +703,19 @@ impl View {
 pub struct Offscreen {
     gpu: Option<Result<shader::Gpu, String>>,
     choice: shader::AdapterChoice,
-    runner: shader::Runner,
 }
 
 impl Offscreen {
     pub fn new(choice: shader::AdapterChoice) -> Offscreen {
-        Offscreen {
-            gpu: None,
-            choice,
-            runner: shader::Runner::new(),
-        }
+        Offscreen { gpu: None, choice }
     }
 
     /// The cells `frame` shows, after any shader ran.
-    pub fn grid<'a>(&mut self, frame: &'a Frame<'_>) -> Result<Cow<'a, Grid>, String> {
+    pub fn grid<'a>(
+        &mut self,
+        frame: &'a Frame<'_>,
+        runner: &mut shader::Runner,
+    ) -> Result<Cow<'a, Grid>, String> {
         match &frame.picture {
             Picture::Grid(g) => Ok(Cow::Borrowed(*g)),
             Picture::Shader(s) => {
@@ -711,7 +725,7 @@ impl Offscreen {
                     .get_or_insert_with(|| shader::Gpu::open(choice).map_err(|e| e.to_string()))
                     .as_mut()
                     .map_err(|e| e.clone())?;
-                gpu.draw(&mut self.runner, s).map(Cow::Owned)
+                gpu.draw(runner, s).map(Cow::Owned)
             }
         }
     }

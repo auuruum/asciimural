@@ -277,7 +277,7 @@ pub fn library(dir: &Path) -> Result<Vec<LibraryEntry>, Failure> {
     Ok(wallpapers)
 }
 
-pub(crate) fn resolve(spec: String, dir: &Path) -> Result<String, Failure> {
+pub fn resolve(spec: String, dir: &Path) -> Result<String, Failure> {
     if builtin::names().any(|name| name == spec) {
         return Ok(spec);
     }

@@ -1,4 +1,4 @@
-# Local IPC protocol (version 1)
+# Local IPC protocol (version 2)
 
 The CLI and app use `asciimural-ipc`. The daemon owns the screens and
 writes settings; closing a client never stops the wallpaper.
@@ -33,10 +33,10 @@ writes settings; closing a client never stops the wallpaper.
   times out, check the current state before retrying: it may have committed.
 
 ```jsonl
-{"version":1,"id":1,"request":"set","wallpaper":"moon","screen":"DP-1"}
-{"version":1,"id":1,"message":"response","response":{"kind":"ok"}}
-{"version":1,"id":2,"request":"set","wallpaper":"moon","screen":"DP-99"}
-{"version":1,"id":2,"message":"error","error":{"code":"unknown_screen","detail":"no connected screen named \"DP-99\"; use `asciimural status`"}}
+{"version":2,"id":1,"request":"set","wallpaper":"moon","screen":"DP-1"}
+{"version":2,"id":1,"message":"response","response":{"kind":"ok"}}
+{"version":2,"id":2,"request":"set","wallpaper":"moon","screen":"DP-99"}
+{"version":2,"id":2,"message":"error","error":{"code":"unknown_screen","detail":"no connected screen named \"DP-99\"; use `asciimural status`"}}
 ```
 
 Application errors don't close the request connection. Invalid framing,
@@ -54,6 +54,7 @@ terminal error and close it. Machine-readable codes are `protocol`,
 | `pause`, `resume` | — | `ok` |
 | `list` | — | `library`, with `wallpapers`: array of `{name, wallpaper, builtin}`; `wallpaper` is the unambiguous selection |
 | `status` | — | `status`, with `status`: current snapshot |
+| `resources` | — | `resources`, with `resources`: [usage snapshot](#resources) |
 | `get_settings` | — | `settings`, with `toml`: last good config text; `disk_error`: `null` or a diagnostic |
 | `set_settings` | `expected`: exact text from `get_settings`; `toml`: complete replacement document | `ok` |
 | `subscribe` | — | `status`, then pushed events on that connection |
@@ -78,6 +79,42 @@ submissions over a trailing two-second window, sampled in 250 ms buckets;
 skipped duplicate frames don't count. FPS reads zero while drawing is
 paused and drops to zero when a static/idle screen stops presenting.
 
+Version 2 adds `wallpaper.kind` (`static`, `frames`, `script`, `shader`, or
+`null` on error), `wallpaper.warning` (diagnostic string or `null`), and
+`screen.heavy` (`null` or `{reason, detail}`). Reasons: `software_no_gpu`,
+`software_chosen`, `slow_shader`, `busy`. Changes arrive as
+`wallpaper_changed` and `screen_changed`, respectively. Upgrade the daemon
+and clients together. A successful file reload sends `wallpaper_changed`
+even if the title and other public fields are unchanged; refresh the preview.
+
+## Resources
+
+```jsonl
+{"version":2,"id":3,"request":"resources"}
+```
+
+The `response.resources` object contains:
+
+- `daemon`: `{pid, cpu_percent, memory_bytes, video_driver_bytes}`. CPU is a
+  percentage of **one core** over roughly ten seconds (shorter at startup).
+  Memory is RSS. Driver-reported video memory is nullable.
+- `gpu`, `software`: adapter names, null when not open. `video_bytes`: the
+  renderer's own estimate, including shared buffers. Do not add it to the
+  driver measurement.
+- `screens`: entries with `id`, `name`, `wallpaper`, `renderer`, `heavy` as
+  in status, plus `software` (boolean), `fps_target`, `fps`, `cpu_percent`,
+  `frame_cpu_ms`, `frame_gpu_ms` (nullable shader timestamps) and
+  `video_bytes` (per-screen estimate, not the shared atlas). Per-screen
+  timings exclude the first draw after a wallpaper or renderer change, so
+  adapter setup and pipeline compilation don't affect the runtime budget.
+
+The CLI's separate `resources --json` format has `resources: 1`,
+`daemon_running`, `daemon` (the IPC resources object), `app` (array of
+process measurements), and `total` (`cpu_percent`, `memory_bytes`,
+`video_bytes`, `video_partial`). With no daemon, `daemon` and `total` are
+null and the command exits 1. In snapshot mode a running app adds a ten
+second CPU sample; `--watch` instead builds a rolling average.
+
 ## Subscription
 
 `subscribe` switches that connection to a read-only event stream, starting
@@ -85,7 +122,7 @@ with a status snapshot from the same point as the event subscription. Use a
 separate connection to send further requests. Every event looks like:
 
 ```jsonl
-{"version":1,"id":null,"message":"event","event":{"kind":"fps","id":1,"fps":12.0}}
+{"version":2,"id":null,"message":"event","event":{"kind":"fps","id":1,"fps":12.0}}
 ```
 
 | `event.kind` | Other fields |

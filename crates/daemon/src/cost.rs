@@ -82,7 +82,12 @@ pub struct Meter {
 impl Meter {
     /// Adds a drawn frame; returns the window it completed, if any.
     pub fn record(&mut self, drawn: &Drawn, now: Instant) -> Option<Window> {
-        let since = *self.since.get_or_insert(now);
+        let Some(since) = self.since else {
+            // The first draw opens the adapter, compiles the pipeline and
+            // allocates buffers. Its cost isn't recurring work.
+            self.since = Some(now);
+            return None;
+        };
         let w = &mut self.current;
         w.cpu += drawn.cpu;
         if drawn.presented {
@@ -112,6 +117,10 @@ impl Meter {
             total -= old.span;
         }
         Some(done)
+    }
+
+    pub fn starting(&self) -> bool {
+        self.since.is_none()
     }
 
     /// Forgets everything, for a new wallpaper or renderer.
@@ -167,7 +176,7 @@ impl Meter {
                 detail: format!("slow shader: frame rate lowered · {percent}"),
             });
         }
-        if full + WINDOW < HEAVY_WINDOW || share <= HEAVY_SHARE {
+        if full < HEAVY_WINDOW || share <= HEAVY_SHARE {
             return None;
         }
         Some(if software {
@@ -249,6 +258,23 @@ mod tests {
             out.extend(meter.record(&d, now));
         }
         out
+    }
+
+    #[test]
+    fn opening_the_adapter_does_not_count_against_the_wallpaper() {
+        let mut m = Meter::default();
+        for _ in 0..2 {
+            let start = Instant::now();
+            assert!(m.starting());
+            assert!(m.record(&drawn(250, None, true), start).is_none());
+            assert!(!m.starting());
+            let windows = feed(&mut m, start, 1, 30, drawn(1, None, true));
+            assert_eq!(windows.len(), 1);
+            assert_eq!(windows[0].frames, 30);
+            assert_eq!(windows[0].cpu, Duration::from_millis(30));
+            assert_eq!(m.guard(&windows[0], 30_000, false), Verdict::Fine);
+            m.reset();
+        }
     }
 
     #[test]

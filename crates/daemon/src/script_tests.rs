@@ -52,7 +52,7 @@ fn draw(daemon: &mut Daemon, id: ScreenId, at: Instant) -> Vec<u8> {
     let frame = daemon.frame(id, at).unwrap();
     let mut canvas = Canvas::new(320, 200, PixelFormat::Bgra);
     let grid = crate::scene::Offscreen::new(asciimural_shader::AdapterChoice::Any)
-        .grid(&frame)
+        .grid(&frame, &mut asciimural_shader::Runner::new())
         .unwrap()
         .into_owned();
     Renderer::new(Font::bundled()).draw(&grid, &frame.placement, frame.background, &mut canvas);

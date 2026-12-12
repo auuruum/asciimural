@@ -173,7 +173,7 @@ impl Gpu {
 
     pub fn adapter_name(&self) -> String {
         let info = self.adapter.get_info();
-        format!("{} ({:?})", info.name, info.backend)
+        format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type)
     }
 
     /// Video memory shared by all surfaces.

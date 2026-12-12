@@ -4,6 +4,7 @@
 //! are dropped along with their script instances.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use asciimural_core::asc::ParamValue;
@@ -49,7 +50,9 @@ pub enum Scale {
 }
 
 struct Preview {
-    entry_spec: String,
+    runner: asciimural_shader::Runner,
+    /// A reload can keep the path and program but change header fields.
+    source: Arc<asciimural_core::Wallpaper>,
     look: ScreenConfig,
     params: Vec<ParamValue>,
     scale: Scale,
@@ -128,11 +131,17 @@ impl Previews {
         let metrics = self.metrics;
 
         let stale = self.map.get(key).is_none_or(|p| {
-            p.entry_spec != entry.spec || p.look != *look || p.scale != scale || p.params != params
+            !Arc::ptr_eq(&p.source, &entry.wallpaper)
+                || p.look != *look
+                || p.scale != scale
+                || p.params != params
         });
         if stale {
             let previous = self.map.remove(key);
             let mut preview = Preview::new(entry, look, params, scale, px, ppp, metrics, now);
+            if matches!(self.clock, Clock::Frozen(_)) {
+                preview.view.wallpaper.set_shader_seed(0);
+            }
             if let Some(old) = previous {
                 // Keep the clock running so animations don't restart.
                 preview.start = old.start;
@@ -184,7 +193,7 @@ impl Previews {
         if let Some(due) = p.view.next_frame(p.start, now, t, MAX_FPS, false) {
             if due <= now {
                 let frame = p.view.frame(now, t);
-                let grid = match self.shaders.grid(&frame) {
+                let grid = match self.shaders.grid(&frame, &mut p.runner) {
                     Ok(grid) => grid,
                     Err(e) => {
                         p.view.fail(&e);
@@ -280,7 +289,8 @@ impl Preview {
         let prepared = Prepared::new(&entry.wallpaper, &scaled, compiled)
             .unwrap_or_else(|e| Prepared::error(&format!("{}: {e}", entry.spec)));
         Preview {
-            entry_spec: entry.spec.clone(),
+            runner: asciimural_shader::Runner::new(),
+            source: entry.wallpaper.clone(),
             look: look.clone(),
             params: params.to_vec(),
             scale,

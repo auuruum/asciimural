@@ -1,4 +1,4 @@
-//! Desktop notifications the daemon sends: at most one of each kind per
+//! Desktop notifications the daemon sends: at most one per
 //! wallpaper per session, so a problem is told once, not every frame.
 
 use std::collections::HashSet;
@@ -7,14 +7,13 @@ use asciimural_platform::notify::{self, Notification, Urgency};
 
 #[derive(Default)]
 pub(crate) struct Notices {
-    sent: HashSet<(String, &'static str)>,
+    sent: HashSet<String>,
 }
 
 impl Notices {
-    /// Sends a notification about `wallpaper` unless one of this `kind`
-    /// was sent for it already.
+    /// Sends a notification about `wallpaper` unless already notified.
     pub fn once(&mut self, wallpaper: &str, kind: &'static str, summary: String, body: String) {
-        if !self.sent.insert((wallpaper.to_owned(), kind)) {
+        if !self.sent.insert(wallpaper.to_owned()) {
             return;
         }
         let urgency = if kind == "heavy" {
@@ -33,10 +32,10 @@ impl Notices {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn once_per_wallpaper_and_kind() {
+    fn once_per_wallpaper() {
         let mut n = super::Notices::default();
-        assert!(n.sent.insert(("a".into(), "heavy")));
-        assert!(!n.sent.insert(("a".into(), "heavy")));
-        assert!(n.sent.insert(("a".into(), "failed")));
+        assert!(n.sent.insert("a".into()));
+        assert!(!n.sent.insert("a".into()));
+        assert!(n.sent.insert("b".into()));
     }
 }
