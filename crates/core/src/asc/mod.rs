@@ -290,7 +290,7 @@ pub fn check_cell_char(c: char) -> Result<(), String> {
     }
 }
 
-/// The body marker words (section 7 of the spec).
+/// The body marker words (section 8 of the spec).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MarkerWord {
     Frame,

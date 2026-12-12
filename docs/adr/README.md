@@ -29,3 +29,5 @@ add a new ADR that supersedes the old one and mark the old one
 | [0021](0021-auto-renderer-by-cost.md) | `auto` renderer: CPU first, GPU only when it pays off |
 | [0022](0022-tray-in-daemon.md) | The tray icon lives in the daemon |
 | [0023](0023-previews-use-daemon-scenes.md) | App previews run the daemon's scene code |
+| [0024](0024-shader-wallpapers.md) | Shader wallpapers: one WGSL file, computed on the GPU or the CPU |
+| [0025](0025-ai-first-authoring.md) | Wallpaper authoring is AI-first: `new`, `check`, the skill |

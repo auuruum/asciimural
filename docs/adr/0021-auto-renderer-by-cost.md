@@ -1,6 +1,6 @@
 # 21. `auto` renderer: CPU first, GPU only when it pays off
 
-- Status: accepted
+- Status: accepted; amended for shader wallpapers by [0024](0024-shader-wallpapers.md)
 - Date: 2026-12-10
 - Amends: [0011](0011-rendering.md)
 

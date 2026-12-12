@@ -1,11 +1,14 @@
 # The `.asc` wallpaper format, version 1
 
 Every asciimural wallpaper is one `.asc` file: a plain-text file holding a
-small header and a body. There are three kinds:
+small header and a body. There are four kinds:
 
 - `static`: one picture.
 - `frames`: an animation made of pictures played in a loop.
 - `script`: a program (Rust compiled to WebAssembly) that computes every frame.
+- `shader`: a WGSL function that computes each cell, on the GPU or the CPU.
+  **Planned** ([ADR 0024](adr/0024-shader-wallpapers.md)); readers reject it
+  until it ships.
 
 This document is the specification. The reader and writer in
 `asciimural-core` follow it exactly; if they disagree, one of them is a bug.
@@ -33,24 +36,27 @@ name = "Moon"
    includes every TOML 1.0 document); the writer only emits TOML 1.0. A file
    without a `---` line is invalid.
 4. **Body**: everything after the `---` line. What it contains depends on
-   `kind` (sections 4 to 6).
+   `kind` (sections 4 to 7).
 
 ## 2. Header
 
 | key | type | required | default | meaning |
 |---|---|---|---|---|
-| `kind` | string | yes | | `"static"`, `"frames"` or `"script"` |
+| `kind` | string | yes | | `"static"`, `"frames"`, `"script"` or `"shader"` |
 | `name` | string | yes | | display name, 1 to 64 characters |
 | `author` | string | no | none | who made it |
 | `description` | string | no | none | one or two sentences for the app |
 | `accent` | color | no | dominant foreground color | the app's accent color while this wallpaper is selected |
-| `fps` | number | no | `static`: none, `frames`: 10, `script`: 30 | frames per second, greater than 0 and at most 240 |
+| `fps` | number | no | `static`: none, `frames`: 10, `script` and `shader`: 30 | frames per second, greater than 0 and at most 240 |
 | `input` | array of strings | no | `[]` | what it reacts to: `"mouse"`, `"keyboard"` |
 | `fg` | color | no | `"#d8d8d8"` | default foreground (character) color |
 | `bg` | color | no | `"#000000"` | default background color, also used outside the art |
-| `size` | `[cols, rows]` | no | inferred from the art | `static`/`frames` only: the grid size, at least the art's size (section 8) |
-| `abi` | integer | `script` only | | host API version the script was built for, currently `1` |
+| `size` | `[cols, rows]` | no | inferred from the art | `static`/`frames` only: the grid size, at least the art's size (section 9) |
+| `abi` | integer | `script` and `shader` | | host API version the script or shader was written for, currently `1` for both ([scripts](script-abi.md), [shaders](shader-api.md)) |
+| `ramps` | table | no | `{}` | `shader` only: named character ramps, see [shader API](shader-api.md#helpers) |
+| `memory` | boolean | no | `false` | `shader` only: keep four numbers per cell between frames |
 | `palette` | table | no | `{}` | color keys for per-cell colors, see section 3 |
+| `params` | table | no | `{}` | `shader` only: settings the user can change, see [shader API](shader-api.md#params-settings-the-user-can-change) |
 
 Rules:
 
@@ -64,9 +70,11 @@ Rules:
     enabled keyboard input globally **and** for this wallpaper, **and** the
     bare desktop has focus (see `docs/adr/0010-input.md`). Static and frames
     wallpapers cannot use the keyboard, so `"keyboard"` is invalid for them.
+    Shaders cannot either (API 1).
   - Unknown values are an error.
-- Keys that don't apply to the kind (`fps` for static, `size` for scripts,
-  `abi` for non-scripts) are ignored with a warning.
+- Keys that don't apply to the kind (`fps` for static, `size` for scripts
+  and shaders, `abi` for static and frames, `ramps`, `memory` and `params`
+  for anything but shaders) are ignored with a warning.
 - Unknown top-level keys are ignored with a warning, so newer files still open
   in older versions when the change is harmless. Incompatible changes bump the
   version on the magic line instead.
@@ -104,7 +112,7 @@ color and a background color.
   - any other character must be a palette key; an unknown key is an error
   - missing cells are default. A layer may also be longer or wider than the
     art (for example a colored background behind spaces); the frame then
-    grows to fit it (section 8).
+    grows to fit it (section 9).
 
 ## 4. Body of a `static` wallpaper
 
@@ -173,11 +181,32 @@ use asciimural_sdk::*;
   its [ABI version](script-abi.md) (ABI 1 has no imports). The loader
   checks this before running anything; see `docs/adr/0009-script-sandbox.md`.
 
-## 7. Markers and escaping
+## 7. Body of a `shader` wallpaper
+
+> **Planned** ([ADR 0024](adr/0024-shader-wallpapers.md)).
+
+```text
+@wgsl
+fn cell(c: Cell) -> Out {
+    ...
+}
+```
+
+- `@wgsl` must be the first non-empty line of the body. Everything after it
+  is WGSL source, kept verbatim, to the end of the file. There are no other
+  sections: the source is both what runs and what people read.
+- `abi` is required in the header. The source must follow the
+  [shader API](shader-api.md) of that version; the loader validates it
+  before any GPU or CPU runs it. At most 256 KiB of source.
+- A source line that reads as a marker (section 8) is escaped like art. WGSL
+  attributes such as `@compute` are not marker words, so in practice this
+  never happens.
+
+## 8. Markers and escaping
 
 A body line is a **marker** if it is exactly one of:
 
-`@frame` · `@fg` · `@bg` · `@wasm` · `@source <path>`
+`@frame` · `@fg` · `@bg` · `@wasm` · `@source <path>` · `@wgsl`
 
 (trailing spaces and tabs allowed). Markers are only valid where the sections
 above allow them; a marker in the wrong place is an error.
@@ -187,7 +216,7 @@ one more `@` in front: a line made of two or more `@` followed by a marker
 word (for example `@@frame` or `@@@source x`) is a normal line with its first
 `@` removed. Nothing else is escaped, so art like `@@@@%%##` is read as is.
 
-## 8. Size and layout
+## 9. Size and layout
 
 - A frame's **width** is its longest row in cells, counting its color
   layers; its **height** is its number of rows, again counting the layers.
@@ -204,17 +233,18 @@ word (for example `@@frame` or `@@@source x`) is a normal line with its first
   either covers the screen (**fill**, the edges may be cropped) or is fully
   visible (**fit**). The art is always centered, and space outside it is
   painted with the header's `bg`.
-- Scripts have no fixed size: they draw a grid that covers the screen at
-  the user's character size.
+- Scripts and shaders have no fixed size: they draw a grid that covers the
+  screen at the user's character size.
 
-## 9. Writing
+## 10. Writing
 
 `asciimural-core` writes files in one canonical form, so a file read and
 written again is unchanged:
 
 - LF line endings, a final newline.
-- Header keys in the order of the table in section 2; `palette` last as a
-  `[palette]` table after an empty line. Optional keys are written only when
+- Header keys in the order of the table in section 2; `palette` and then
+  `params` last as `[palette]` and `[params]` tables, each after an empty
+  line, with one `params` entry per line as an inline table. Optional keys are written only when
   set.
 - `size` is always written for `static` and `frames`.
 - Art rows with trailing spaces removed (`size` keeps the grid size), and
@@ -225,15 +255,15 @@ written again is unchanged:
 - The palette holds exactly the colors used, sorted by key. Keys from the
   file that was read are kept; new colors get the first free key from
   `a`–`z`, `A`–`Z`, `0`–`9`, then punctuation, then other letters.
-- Lines that would read as markers are escaped (section 7).
+- Lines that would read as markers are escaped (section 8).
 
-## 10. Errors
+## 11. Errors
 
 The reader reports the line number and a plain-English reason, for example
 `fire.asc: line 14: palette key "q" is not defined`. A broken file never stops the
 daemon: it shows the error wallpaper instead.
 
-## 11. Examples
+## 12. Examples
 
 ### A static wallpaper
 
@@ -297,4 +327,26 @@ name = "planet"
 ...
 @source src/lib.rs
 ...
+```
+
+### A shader wallpaper
+
+```text
+asciimural 1
+kind = "shader"
+name = "Rain"
+fps = 30
+abi = 1
+ramps = { rain = " .:|" }
+
+[params]
+density = { type = "number", default = 0.3, min = 0.05, max = 1.0, label = "Density" }
+---
+@wgsl
+fn cell(c: Cell) -> Out {
+    let speed = 8.0 + 10.0 * hash(i32(c.col), 0, c.seed);
+    let y = fract((c.pos.y - c.time * speed) / c.size.y + hash(i32(c.col), 1, c.seed));
+    let v = (1.0 - smoothstep(0.0, params.density, y)) * step(0.5, hash(i32(c.col), 2, c.seed));
+    return draw(ramp_rain(v), mix(rgb(0x0d1a2b), rgb(0x8fb8ff), v), rgb(0x04060b));
+}
 ```
