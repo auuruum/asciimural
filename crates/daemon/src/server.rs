@@ -54,7 +54,7 @@ impl Server {
                 match endpoint.bind().await {
                     Ok(listener) => {
                         let _ = ready.send(Ok(()));
-                        serve(listener, live, work, closed).await;
+                        serve(listener, endpoint, live, work, closed).await;
                     }
                     Err(e) => {
                         let _ = ready.send(Err(e));
@@ -83,6 +83,7 @@ impl Drop for Server {
 
 async fn serve(
     listener: Listener,
+    endpoint: Endpoint,
     live: Arc<Live>,
     work: mpsc::Sender<Work>,
     mut closed: oneshot::Receiver<()>,
@@ -120,8 +121,15 @@ async fn serve(
         }
     }
     if live.quitting() {
-        // Let subscriptions flush Quit before cancelling the client tasks.
-        let _ = timeout(WRITE_TIMEOUT, live.wait_for_subscribers()).await;
+        if let Err(e) = endpoint.signal_app_quit() {
+            log::warn!("can't notify a disconnected app of Quit: {e}");
+        }
+        // An accepted session may not have read Subscribe yet. Give all
+        // sessions one shared deadline, including any blocked writers.
+        let _ = timeout(WRITE_TIMEOUT, async {
+            while clients.join_next().await.is_some() {}
+        })
+        .await;
     }
     clients.shutdown().await;
 }
@@ -288,9 +296,13 @@ async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(lines: &mut Lines<S>, id: 
             }
             event = events.recv() => {
                 match event {
+                    // Quit supersedes queued updates and a lagged receiver's Busy reply.
+                    _ if live.quitting() => {
+                        send(lines, None, Message::Event { event: Event::Quit }).await;
+                        return;
+                    }
                     Ok(event) => {
-                        let quit = matches!(event, Event::Quit);
-                        if !send(lines, None, Message::Event { event }).await || quit { return; }
+                        if !send(lines, None, Message::Event { event }).await { return; }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         reject(lines, None, Failure::new(ErrorCode::Busy, "missed events; reconnect and subscribe again")).await;
@@ -310,5 +322,98 @@ async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(lines: &mut Lines<S>, id: 
                 fps = next;
             }
         }
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+    use asciimural_ipc::{Client, ClientError};
+
+    #[tokio::test]
+    async fn quit_drains_an_accepted_session_before_it_subscribes() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+        let listener = endpoint.bind().await.unwrap();
+        let live = Arc::new(Live::new());
+        let (work, _inbox) = mpsc::channel();
+        let (stop, closed) = oneshot::channel();
+        let mut client = Client::connect(&endpoint).await.unwrap();
+        let server = serve(listener, endpoint, live.clone(), work, closed);
+        tokio::pin!(server);
+        // A reply proves the session was accepted, but it has no receiver yet.
+        tokio::select! {
+            _ = &mut server => panic!("server stopped before Quit"),
+            reply = client.request(Request::Status) => { reply.unwrap(); }
+        }
+
+        live.quit();
+        drop(stop);
+        // Poll shutdown before the client writes Subscribe.
+        let ((), result) = tokio::join!(biased; server, client.subscribe());
+        let (_, mut events) = result.unwrap();
+        assert_eq!(events.next_event().await.unwrap(), Event::Quit);
+        assert!(matches!(
+            events.next_event().await,
+            Err(ClientError::Disconnected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn quit_takes_priority_over_a_lagged_subscription() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+        let listener = endpoint.bind().await.unwrap();
+        let live = Arc::new(Live::new());
+        let (work, _inbox) = mpsc::channel();
+        let (stop, closed) = oneshot::channel();
+        let server = tokio::spawn(serve(
+            listener,
+            endpoint.clone(),
+            live.clone(),
+            work,
+            closed,
+        ));
+        for quit in [false, true] {
+            let client = Client::connect(&endpoint).await.unwrap();
+            let (_, mut events) = client.subscribe().await.unwrap();
+            // Overflow the broadcast queue without yielding to the session.
+            for _ in 0..128 {
+                live.settings(false, None);
+            }
+            if quit {
+                live.quit();
+                assert_eq!(events.next_event().await.unwrap(), Event::Quit);
+            } else {
+                assert!(matches!(events.next_event().await,
+                    Err(ClientError::Rejected(e)) if e.code == ErrorCode::Busy));
+            }
+        }
+        drop(stop);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnected_window_remembers_quit_but_not_an_ordinary_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+        let app = endpoint.try_lock_app().unwrap().unwrap();
+        let (work, _inbox) = mpsc::channel();
+        let live = Arc::new(Live::new());
+        drop(Server::start(endpoint.clone(), live.clone(), work.clone()).unwrap());
+        assert!(!endpoint.app_quit_requested());
+
+        let server = Server::start(endpoint.clone(), live.clone(), work).unwrap();
+        live.quit();
+        drop(server);
+        assert!(Client::connect(&endpoint).await.is_err());
+        assert!(endpoint.try_lock_app().unwrap().is_none());
+        assert!(endpoint.app_quit_requested());
+        let _restart = endpoint.bind().await.unwrap();
+        assert!(endpoint.app_quit_requested());
+
+        drop(app);
+        let _next_window = endpoint.try_lock_app().unwrap().unwrap();
+        assert!(!endpoint.app_quit_requested());
     }
 }

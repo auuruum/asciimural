@@ -131,10 +131,6 @@ impl Live {
         self.quitting.load(Relaxed)
     }
 
-    pub async fn wait_for_subscribers(&self) {
-        self.events.closed().await;
-    }
-
     pub fn status(&self) -> Status {
         self.state.lock().unwrap().snapshot()
     }

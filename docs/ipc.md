@@ -16,7 +16,10 @@ writes settings; closing a client never stops the wallpaper.
   implemented and tested independently of the Windows wallpaper backend.
 - The GUI holds a separate `app.lock` in the same runtime directory. It does
   not need the daemon to be running. Do not remove the lock file; the OS
-  releases the lock when the GUI exits.
+  releases the lock when the GUI exits. Tray Quit leaves an empty `app.quit`
+  file in the private directory so the current window can observe it even
+  between subscriptions, after the listener closes or the daemon restarts.
+  Only a new window that acquires `app.lock` clears the file.
 - Tests can set `ASCIIMURAL_RUNTIME_DIR` to the same **absolute, private**
   scratch path for clients and daemon. Use `daemon --config` with a scratch
   config too. This changes the IPC endpoint, not the desktop backend; it
@@ -144,6 +147,9 @@ separate connection to send further requests. Every event looks like:
 | `fps` | `id`, `fps` (sampled once a second and only sent when it changes) |
 
 Events aren't a log. The daemon drops a slow subscriber rather than queuing
-unbounded events. Reconnect and subscribe again after other disconnects; the
-new snapshot replaces prior state. Status reads and subscription sampling
-never wake a sleeping compositor.
+unbounded events. On tray Quit, `quit` takes priority over queued updates
+and the usual `busy` error for missed events. The daemon gives all accepted
+sessions **two seconds total** to finish, including clients still sending
+`subscribe`. Reconnect and subscribe again after other disconnects; the new
+snapshot replaces prior state. Status reads and subscription sampling never
+wake a sleeping compositor.

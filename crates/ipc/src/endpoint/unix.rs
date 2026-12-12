@@ -20,7 +20,7 @@ pub(super) fn default_directory() -> io::Result<PathBuf> {
     Ok(PathBuf::from(format!("/tmp/asciimural-{}", uid())))
 }
 
-fn private_directory(path: &Path) -> io::Result<()> {
+pub(super) fn private_directory(path: &Path) -> io::Result<()> {
     let info = fs::symlink_metadata(path)?;
     if !info.is_dir() || info.uid() != uid() || info.mode() & 0o077 != 0 {
         return Err(denied(&format!(

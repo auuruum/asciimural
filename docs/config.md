@@ -126,6 +126,10 @@ trust, and remove the entry when you no longer want it to receive keys.
 |---|---|---|
 | `tray` | `true` | Show a tray icon with Pause/Resume, Next wallpaper, Open asciimural and Quit asciimural (closes the app and stops the daemon). Linux only for now, and only where the desktop has a StatusNotifier tray. |
 
+The tray trusts callers allowed to activate its menu on the session D-Bus.
+`ksni` does not restrict menu actions to a particular tray host. If you
+don't trust other clients on that bus to choose Quit, turn off `tray`.
+
 "Start at login" is not a setting in this file: the app's switch installs or
 removes the autostart entry (see [autostart](autostart.md)).
 
