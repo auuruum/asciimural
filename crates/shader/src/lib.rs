@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use asciimural_core::asc::{Param, ParamValue};
-use asciimural_core::{Cell, Grid, Rgb, Wallpaper};
+use asciimural_core::{Cell, Effects, Grid, InputState, Rgb, Wallpaper, effects};
 use bytemuck::{Pod, Zeroable};
 
 pub use adapter::{AdapterChoice, OpenError, install_hint};
@@ -154,6 +154,79 @@ pub struct GridSize {
 impl GridSize {
     pub fn cells(&self) -> u64 {
         u64::from(self.cols) * u64::from(self.rows)
+    }
+}
+
+/// What happens to the cells after `cell`, the same steps the daemon takes
+/// for every other kind: the screen's color settings, then the mouse
+/// effects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finish {
+    /// `color = "#..."`: every character in this color.
+    pub fg: Option<Rgb>,
+    /// `background = "#..."`: cells with the first background get the second.
+    pub bg: Option<(Rgb, Rgb)>,
+    pub effects: Effects,
+    pub input: InputState,
+    /// Seconds, for the dust pattern.
+    pub time: f64,
+    /// Color of the dust the glow draws in empty cells.
+    pub dust: Rgb,
+}
+
+impl Finish {
+    /// Nothing to do: no color settings, no effects.
+    pub fn none() -> Finish {
+        Finish {
+            fg: None,
+            bg: None,
+            effects: Effects::NONE,
+            input: InputState::default(),
+            time: 0.0,
+            dust: Rgb::WHITE,
+        }
+    }
+}
+
+/// Everything needed to draw one shader frame on a screen.
+#[derive(Clone, Debug)]
+pub struct ShaderFrame<'a> {
+    pub program: &'a Program,
+    pub size: GridSize,
+    pub input: Input<'a>,
+    pub finish: &'a Finish,
+}
+
+impl ShaderFrame<'_> {
+    /// Applies [`Finish`] to the cells `cell` produced, on the CPU.
+    pub fn finish_on_cpu(&self, grid: &Grid, out: &mut Grid) {
+        let f = self.finish;
+        out.resize(grid.cols(), grid.rows(), Cell::blank(f.dust, Rgb::BLACK));
+        out.cells_mut().copy_from_slice(grid.cells());
+        if f.fg.is_some() || f.bg.is_some() {
+            for cell in out.cells_mut() {
+                if let Some(fg) = f.fg {
+                    cell.fg = fg;
+                }
+                if let Some((from, to)) = f.bg
+                    && cell.bg == from
+                {
+                    cell.bg = to;
+                }
+            }
+        }
+        if f.effects.visible(&f.input) {
+            let src = out.clone();
+            effects::apply(
+                f.effects,
+                &src,
+                out,
+                &f.input,
+                self.size.aspect,
+                f.time,
+                f.dust,
+            );
+        }
     }
 }
 
@@ -574,6 +647,15 @@ impl Gpu {
     ) -> Result<Grid, String> {
         self.run_timed(runner, program, size, input)
             .map(|(grid, _)| grid)
+    }
+
+    /// Runs one frame and finishes it ([`ShaderFrame::finish_on_cpu`]):
+    /// the grid the CPU renderer draws.
+    pub fn draw(&mut self, runner: &mut Runner, frame: &ShaderFrame<'_>) -> Result<Grid, String> {
+        let cells = self.run(runner, frame.program, frame.size, &frame.input)?;
+        let mut out = Grid::new(0, 0, Cell::blank(Rgb::BLACK, Rgb::BLACK));
+        frame.finish_on_cpu(&cells, &mut out);
+        Ok(out)
     }
 
     /// Like [`Gpu::run`], and says how long it took.

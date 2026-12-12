@@ -2,6 +2,7 @@
 //! quads. Coverage comes from the same font rasterizer as the CPU renderer.
 
 mod atlas;
+mod cells;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -12,6 +13,7 @@ use asciimural_render_cpu::Font;
 use bytemuck::{Pod, Zeroable, cast_slice};
 
 use atlas::{Atlas, Glyph};
+pub use cells::ShaderLayer;
 
 /// Where one cell slot is on the target. Changes only with the layout, so
 /// it is uploaded only when the whole layer is rebuilt.
@@ -138,6 +140,10 @@ pub struct Renderer {
     shader: wgpu::ShaderModule,
     atlas: Atlas,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    /// Shader wallpapers' pipelines, made on first use.
+    shaders: Option<cells::Shaders>,
+    /// The device measures GPU time.
+    timestamps: bool,
     belt: wgpu::util::StagingBelt,
     /// Counts atlas rebuilds; layers built on an older atlas start over.
     epoch: u64,
@@ -154,9 +160,16 @@ impl Renderer {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let limits = adapter.limits();
+        // Shader wallpapers report their GPU time to the budget guard.
+        let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let (device, queue) = pollster::block_on(
             adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("asciimural"),
+                required_features: if timestamps {
+                    wgpu::Features::TIMESTAMP_QUERY
+                } else {
+                    wgpu::Features::empty()
+                },
                 // The default (`Performance`) reserves 128 MiB blocks of video
                 // memory up front; a wallpaper needs a few MiB of buffers.
                 // Measured on three 1080p screens: 255 → 75 MiB, same fps
@@ -239,6 +252,8 @@ impl Renderer {
             atlas,
             font: Font::bundled(),
             pipelines: HashMap::new(),
+            shaders: None,
+            timestamps,
             belt,
             epoch: 0,
             extent_size: (0, 0),
@@ -365,50 +380,85 @@ impl Renderer {
                     _ => self.queue.write_buffer(instances, offset, bytes),
                 }
             }
-            if self.extent_size != (w, h) {
-                self.extent_size = (w, h);
-                self.queue.write_buffer(
-                    &self.extent,
-                    0,
-                    cast_slice(&[w as f32, h as f32, 0.0, 0.0]),
-                );
-            }
         }
         self.belt.finish_and_recall_on_submit(&encoder);
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ASCII grid"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: f64::from(background.r) / 255.0,
-                            g: f64::from(background.g) / 255.0,
-                            b: f64::from(background.b) / 255.0,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            if let Some((instances, slots)) = buffers {
-                let pipeline = self
-                    .pipelines
-                    .entry(format)
-                    .or_insert_with(|| pipeline(&self.device, &self.layout, &self.shader, format));
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &self.atlas.group, &[]);
-                pass.set_vertex_buffer(0, slots.slice(..slot_size));
-                pass.set_vertex_buffer(1, instances.slice(..size));
-                pass.draw(0..4, 0..layer.quads.len() as u32);
-            }
-        }
+        self.encode_grid(
+            &mut encoder,
+            view,
+            format,
+            (w, h),
+            background,
+            buffers.map(|(instances, slots)| {
+                (
+                    slots.slice(..slot_size),
+                    instances.slice(..size),
+                    layer.quads.len() as u32,
+                )
+            }),
+        );
         self.check()?;
         self.queue.submit([encoder.finish()]);
         self.check()
+    }
+
+    /// Records the render pass that clears to `background` and draws
+    /// `count` glyph quads from the slot and instance buffers.
+    fn encode_grid(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        (w, h): (u32, u32),
+        background: Rgb,
+        buffers: Option<(wgpu::BufferSlice<'_>, wgpu::BufferSlice<'_>, u32)>,
+    ) {
+        if buffers.is_some() && self.extent_size != (w, h) {
+            self.extent_size = (w, h);
+            self.queue
+                .write_buffer(&self.extent, 0, cast_slice(&[w as f32, h as f32, 0.0, 0.0]));
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ASCII grid"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: f64::from(background.r) / 255.0,
+                        g: f64::from(background.g) / 255.0,
+                        b: f64::from(background.b) / 255.0,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        if let Some((slots, instances, count)) = buffers {
+            let pipeline = self
+                .pipelines
+                .entry(format)
+                .or_insert_with(|| pipeline(&self.device, &self.layout, &self.shader, format));
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.atlas.group, &[]);
+            pass.set_vertex_buffer(0, slots);
+            pass.set_vertex_buffer(1, instances);
+            pass.draw(0..4, 0..count);
+        }
+    }
+
+    /// A new, larger atlas, for glyphs that no longer fit.
+    fn grow_atlas(&mut self) -> Result<(), String> {
+        let limit = self.device.limits().max_texture_dimension_2d.min(1 << 15);
+        let side = (self.atlas.side * 2).min(limit);
+        if side == self.atlas.side {
+            return Err(format!("glyphs cannot fit a {side} × {side} GPU atlas"));
+        }
+        self.atlas = Atlas::new(&self.device, &self.bindings, &self.extent, side);
+        self.ascii = [None; 128];
+        self.epoch += 1;
+        Ok(())
     }
 
     /// Brings `layer` up to date with the grid and records the quads that

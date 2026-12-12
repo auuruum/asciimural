@@ -155,6 +155,123 @@ fn matches_cpu_pixels() {
     }
 }
 
+#[test]
+fn shader_frames_match_the_cpu_path() {
+    use asciimural_core::effects::{InputState, Pointer, Ripple};
+    use asciimural_core::{Effects, Wallpaper};
+    use asciimural_shader::{AdapterChoice, Finish, GridSize, Input, Mouse, Program, Runner};
+
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
+        Ok(adapter) => adapter,
+        Err(e) if std::env::var_os("ASCIIMURAL_REQUIRE_GPU_TEST").is_none() => {
+            eprintln!("skipping shader parity: {e}");
+            return;
+        }
+        Err(e) => panic!("shader parity needs an adapter: {e}"),
+    };
+    let mut gpu = Renderer::new(&adapter, || {}).unwrap();
+    let cpu = asciimural_render_cpu::Renderer::new(Font::bundled());
+    let mut shaders = asciimural_shader::Gpu::open(AdapterChoice::Any).unwrap();
+    let wallpaper = Wallpaper::parse(
+        "asciimural 1\nkind = \"shader\"\nname = \"t\"\nabi = 1\nramps = { b = \" ░▒▓█\" }\n---\n@wgsl\nfn cell(c: Cell) -> Out {\n    let v = fract(c.pos.x * 0.093 + c.pos.y * 0.071 + c.time * 0.3);\n    var ch = ramp(v);\n    if c.row % 5u == 0u { ch = ramp_b(v); }\n    if c.col % 7u == 0u { ch = 32u; }\n    let bg = select(rgb(0x05060a), rgb(0x203040), c.col % 11u == 0u);\n    return draw(ch, vec3f(v, 0.6, 1.0 - v), bg);\n}\n",
+    )
+    .unwrap()
+    .wallpaper;
+    let program = Program::compile(&wallpaper).unwrap();
+    let (w, h) = (643, 359);
+    let background = Rgb::new(5, 6, 10);
+    let p = Placement::covering(9.0, w, h, cpu.cell_metrics());
+    let size = GridSize {
+        cols: p.cols as u32,
+        rows: p.rows as u32,
+        aspect: p.cell_aspect(),
+    };
+    let effects = [
+        Effects::NONE,
+        Effects {
+            glow: true,
+            ripple: true,
+            lens: true,
+        },
+    ];
+    let mut layer = ShaderLayer::new();
+    for (i, fx) in effects.into_iter().enumerate() {
+        let finish = Finish {
+            fg: (i == 1).then_some(Rgb::new(200, 220, 255)),
+            bg: (i == 1).then_some((Rgb::new(0x20, 0x30, 0x40), Rgb::new(90, 10, 10))),
+            effects: fx,
+            input: InputState {
+                pointer: Some(Pointer {
+                    col: 30.2,
+                    row: 11.7,
+                    presence: 0.8,
+                }),
+                ripples: vec![Ripple {
+                    col: 60.0,
+                    row: 20.0,
+                    age: 0.25,
+                }],
+            },
+            time: 1.75,
+            dust: Rgb::new(120, 140, 160),
+        };
+        let frame = asciimural_shader::ShaderFrame {
+            program: &program,
+            size,
+            input: Input {
+                time: 1.75,
+                seed: 3,
+                mouse: Mouse::default(),
+                params: &[],
+            },
+            finish: &finish,
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let actual = read_with(&mut gpu, (w, h), format, |gpu, view| {
+            gpu.draw_shader(&mut layer, &frame, &p, background, view, format, (w, h))
+        });
+        let cells = shaders
+            .run(&mut Runner::new(), &program, size, &frame.input)
+            .unwrap();
+        let mut finished = cells.clone();
+        frame.finish_on_cpu(&cells, &mut finished);
+        // The grid renderer is checked against the CPU renderer above;
+        // here the GPU's finishing pass must match the CPU's finishing.
+        let expected = read(
+            &mut gpu,
+            &mut Layer::new(),
+            &finished,
+            &p,
+            background,
+            (w, h),
+            format,
+        );
+        let off = actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count();
+        if i == 0 {
+            assert_eq!(off, 0, "without effects the paths must agree exactly");
+        }
+        // Effects use sqrt and exp; a GPU may round a cell's sample
+        // position or character differently right at a boundary.
+        assert!(
+            off * 1000 <= actual.len() / 4,
+            "effects {fx}: {off} of {} pixels differ",
+            actual.len() / 4
+        );
+        assert!(
+            finished != cells || i == 0,
+            "the effects should change something"
+        );
+    }
+}
+
 fn compare(
     name: &str,
     gpu: &mut Renderer,
@@ -208,6 +325,18 @@ fn read(
     (w, h): (u32, u32),
     format: wgpu::TextureFormat,
 ) -> Vec<u8> {
+    read_with(gpu, (w, h), format, |gpu, view| {
+        gpu.draw(layer, grid, p, bg, view, format, (w, h))
+    })
+}
+
+/// Lets `draw` draw into a new texture and reads it back.
+fn read_with(
+    gpu: &mut Renderer,
+    (w, h): (u32, u32),
+    format: wgpu::TextureFormat,
+    draw: impl FnOnce(&mut Renderer, &wgpu::TextureView) -> Result<(), String>,
+) -> Vec<u8> {
     let size = wgpu::Extent3d {
         width: w,
         height: h,
@@ -223,16 +352,7 @@ fn read(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    gpu.draw(
-        layer,
-        grid,
-        p,
-        bg,
-        &texture.create_view(&Default::default()),
-        format,
-        (w, h),
-    )
-    .unwrap();
+    draw(gpu, &texture.create_view(&Default::default())).unwrap();
 
     let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let copy = gpu.device.create_buffer(&wgpu::BufferDescriptor {

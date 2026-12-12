@@ -412,6 +412,7 @@ version = "0.0.0"
 dependencies = [
  "asciimural-core",
  "asciimural-render-cpu",
+ "asciimural-shader",
  "bytemuck",
  "pollster",
  "wgpu",
