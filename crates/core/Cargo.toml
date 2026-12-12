@@ -13,5 +13,5 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
-toml.workspace = true
+toml = { workspace = true, features = ["display", "preserve_order"] }
 unicode-width.workspace = true

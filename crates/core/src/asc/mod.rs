@@ -3,8 +3,14 @@
 //! [`Wallpaper::parse`] reads a file, [`Wallpaper::to_asc`] writes one in
 //! canonical form.
 
+mod params;
 mod read;
 mod write;
+
+pub use params::{
+    MAX_LABEL, MAX_NAME, MAX_OPTIONS, MAX_PARAMS, MAX_RAMP_CHARS, MAX_RAMPS, Param, ParamKind,
+    ParamValue, Ramp, check_name, resolve_values,
+};
 
 use std::fmt;
 
@@ -18,6 +24,8 @@ pub const DEFAULT_BG: Rgb = Rgb::new(0, 0, 0);
 pub const DEFAULT_FRAMES_FPS: f32 = 10.0;
 /// Default frames per second for `script` wallpapers.
 pub const DEFAULT_SCRIPT_FPS: f32 = 30.0;
+/// Default frames per second for `shader` wallpapers.
+pub const DEFAULT_SHADER_FPS: f32 = 30.0;
 /// Highest allowed `fps`.
 pub const MAX_FPS: f32 = 240.0;
 /// Largest width or height of a frame, in cells.
@@ -32,13 +40,18 @@ pub const MAX_WASM_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// The script host API version this build understands.
 pub const SCRIPT_ABI: u32 = 1;
+/// The shader API version this build understands (`docs/shader-api.md`).
+pub const SHADER_ABI: u32 = 1;
+/// Largest WGSL source of a shader wallpaper, in bytes.
+pub const MAX_WGSL_BYTES: usize = 256 * 1024;
 
-/// The three kinds of wallpaper.
+/// The four kinds of wallpaper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Static,
     Frames,
     Script,
+    Shader,
 }
 
 impl Kind {
@@ -47,6 +60,7 @@ impl Kind {
             Kind::Static => "static",
             Kind::Frames => "frames",
             Kind::Script => "script",
+            Kind::Shader => "shader",
         }
     }
 }
@@ -128,6 +142,42 @@ pub struct Script {
     pub sources: Vec<SourceFile>,
 }
 
+/// A WGSL function that computes each cell, with what the header adds for
+/// it (`docs/shader-api.md`).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Shader {
+    pub abi: u32,
+    /// The author's WGSL; every line ends with a newline.
+    pub source: String,
+    /// Keep four numbers per cell between frames.
+    pub memory: bool,
+    /// Named character ramps, in header order.
+    pub ramps: Vec<Ramp>,
+    /// Settings the user can change, in header order.
+    pub params: Vec<Param>,
+}
+
+impl Shader {
+    /// Every character the shader can draw besides printable ASCII: the
+    /// non-ASCII characters of its ramps, sorted, without duplicates.
+    pub fn extra_chars(&self) -> Vec<char> {
+        let mut chars: Vec<char> = self
+            .ramps
+            .iter()
+            .flat_map(|r| r.chars.chars())
+            .filter(|c| !(' '..='~').contains(c))
+            .collect();
+        chars.sort_unstable();
+        chars.dedup();
+        chars
+    }
+
+    /// The param called `name`.
+    pub fn param(&self, name: &str) -> Option<&Param> {
+        self.params.iter().find(|p| p.name == name)
+    }
+}
+
 /// What a wallpaper draws.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
@@ -137,6 +187,8 @@ pub enum Content {
     Frames(Vec<Grid>),
     /// A program that draws every frame.
     Script(Script),
+    /// A function computed for every cell of every frame.
+    Shader(Shader),
 }
 
 /// A wallpaper: header plus content.
@@ -205,6 +257,15 @@ impl Wallpaper {
             Content::Static(_) => Kind::Static,
             Content::Frames(_) => Kind::Frames,
             Content::Script(_) => Kind::Script,
+            Content::Shader(_) => Kind::Shader,
+        }
+    }
+
+    /// The shader, for a shader wallpaper.
+    pub fn shader(&self) -> Option<&Shader> {
+        match &self.content {
+            Content::Shader(s) => Some(s),
+            _ => None,
         }
     }
 
@@ -214,19 +275,22 @@ impl Wallpaper {
             Kind::Static => None,
             Kind::Frames => Some(self.meta.fps.unwrap_or(DEFAULT_FRAMES_FPS)),
             Kind::Script => Some(self.meta.fps.unwrap_or(DEFAULT_SCRIPT_FPS)),
+            Kind::Shader => Some(self.meta.fps.unwrap_or(DEFAULT_SHADER_FPS)),
         }
     }
 
-    /// The frames of a static or frames wallpaper; empty for scripts.
+    /// The frames of a static or frames wallpaper; empty for scripts and
+    /// shaders.
     pub fn frames(&self) -> &[Grid] {
         match &self.content {
             Content::Static(g) => std::slice::from_ref(g),
             Content::Frames(f) => f,
-            Content::Script(_) => &[],
+            Content::Script(_) | Content::Shader(_) => &[],
         }
     }
 
-    /// Size of the art in cells (`cols`, `rows`), or `None` for scripts.
+    /// Size of the art in cells (`cols`, `rows`), or `None` for scripts and
+    /// shaders.
     pub fn art_size(&self) -> Option<(usize, usize)> {
         self.frames().first().map(|g| (g.cols(), g.rows()))
     }
@@ -298,6 +362,7 @@ pub(crate) enum MarkerWord {
     Bg,
     Wasm,
     Source,
+    Wgsl,
 }
 
 /// If `line` (without its trailing spaces and tabs) is some number of `@`
@@ -316,6 +381,7 @@ pub(crate) fn marker_shape(line: &str) -> Option<(usize, MarkerWord, &str)> {
         "bg" => (MarkerWord::Bg, ""),
         "wasm" => (MarkerWord::Wasm, ""),
         "source" => (MarkerWord::Source, ""),
+        "wgsl" => (MarkerWord::Wgsl, ""),
         _ => (MarkerWord::Source, rest.strip_prefix("source ")?.trim()),
     };
     Some((ats, word, arg))

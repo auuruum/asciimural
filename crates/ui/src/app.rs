@@ -466,6 +466,7 @@ pub fn describe(w: &Wallpaper) -> String {
         Kind::Static => "Static picture".to_owned(),
         Kind::Frames => format!("Animation · {} frames", w.frames().len()),
         Kind::Script => "Live script".to_owned(),
+        Kind::Shader => "Live shader".to_owned(),
     }];
     let mouse = w.meta.input.contains(&Input::Mouse);
     let keys = w.meta.input.contains(&Input::Keyboard);

@@ -36,6 +36,31 @@ pub enum RendererMode {
     Cpu,
 }
 
+impl FromStr for RendererMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(RendererMode::Auto),
+            "gpu" => Ok(RendererMode::Gpu),
+            "cpu" => Ok(RendererMode::Cpu),
+            _ => Err(format!(
+                "unknown renderer \"{s}\" (expected auto, gpu or cpu)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for RendererMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            RendererMode::Auto => "auto",
+            RendererMode::Gpu => "gpu",
+            RendererMode::Cpu => "cpu",
+        })
+    }
+}
+
 /// How the wallpaper reacts to the mouse.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MouseMode {
@@ -128,6 +153,8 @@ pub struct ScreenConfig {
     pub color: ColorChoice,
     pub background: ColorChoice,
     pub effects: Effects,
+    /// This screen's renderer; `None` uses the top-level `renderer`.
+    pub renderer: Option<RendererMode>,
 }
 
 impl Default for ScreenConfig {
@@ -140,6 +167,7 @@ impl Default for ScreenConfig {
             color: ColorChoice::Wallpaper,
             background: ColorChoice::Wallpaper,
             effects: Effects::default(),
+            renderer: None,
         }
     }
 }
@@ -154,6 +182,7 @@ pub struct ScreenOverride {
     pub color: Option<ColorChoice>,
     pub background: Option<ColorChoice>,
     pub effects: Option<Effects>,
+    pub renderer: Option<RendererMode>,
 }
 
 /// Both switches must agree before a script can receive keys.
@@ -196,6 +225,10 @@ pub struct Config {
     pub default_screen: ScreenConfig,
     /// `[screens."NAME"]`, keyed by the output's connector name (`DP-1`).
     pub screens: Vec<(String, ScreenOverride)>,
+    /// `[params."WALLPAPER"]`: a shader's params the user changed, keyed by
+    /// the exact `wallpaper` setting. Checked against the wallpaper's
+    /// `[params]` when it loads ([`crate::asc::resolve_values`]).
+    pub params: Vec<(String, Table)>,
 }
 
 /// A parsed config and anything in it that was ignored.
@@ -224,17 +257,10 @@ impl Config {
         let mut config = Config::default();
 
         if let Some(v) = table.remove("renderer") {
-            config.renderer = match p.string("renderer", v)?.as_str() {
-                "auto" => RendererMode::Auto,
-                "gpu" => RendererMode::Gpu,
-                "cpu" => RendererMode::Cpu,
-                s => {
-                    return Err(p.err(
-                        "renderer",
-                        format!("unknown renderer \"{s}\" (expected auto, gpu or cpu)"),
-                    ));
-                }
-            };
+            config.renderer = p
+                .string("renderer", v)?
+                .parse()
+                .map_err(|e| p.err("renderer", e))?;
         }
 
         if let Some(v) = table.remove("playback") {
@@ -318,6 +344,15 @@ impl Config {
             }
         }
 
+        if let Some(v) = table.remove("params") {
+            let t = p.table("params", v)?;
+            for (wallpaper, v) in t {
+                let path = format!("params.{wallpaper}");
+                let values = p.table(&path, v)?;
+                config.params.push((wallpaper, values));
+            }
+        }
+
         p.unknown("", table);
         p.warnings.sort_by_key(|w| w.line);
         Ok(ParsedConfig {
@@ -332,6 +367,19 @@ impl Config {
             Some((_, o)) => self.default_screen.with(o),
             None => self.default_screen.clone(),
         }
+    }
+
+    /// The renderer for the screen with connector name `name`.
+    pub fn renderer_for(&self, name: &str) -> RendererMode {
+        self.screen(name).renderer.unwrap_or(self.renderer)
+    }
+
+    /// The user's param values for the wallpaper setting `wallpaper`.
+    pub fn params_for(&self, wallpaper: &str) -> Option<&Table> {
+        self.params
+            .iter()
+            .find(|(w, _)| w == wallpaper)
+            .map(|(_, t)| t)
     }
 
     /// The frame rate limit right now.
@@ -358,6 +406,7 @@ impl ScreenConfig {
             color: o.color.unwrap_or(self.color),
             background: o.background.unwrap_or(self.background),
             effects: o.effects.unwrap_or(self.effects),
+            renderer: o.renderer.or(self.renderer),
         }
     }
 }
@@ -502,6 +551,10 @@ impl Parser<'_> {
                     .parse()
                     .map_err(|e: String| self.err(&key("effects"), e))?,
             );
+        }
+        if let Some(v) = t.remove("renderer") {
+            let s = self.string(&key("renderer"), v)?;
+            o.renderer = Some(s.parse().map_err(|e| self.err(&key("renderer"), e))?);
         }
         self.unknown(path, t);
         Ok(o)
@@ -658,6 +711,22 @@ effects = []
         assert_eq!(p.config, Config::default());
         let lines: Vec<_> = p.warnings.iter().map(|w| w.line).collect();
         assert_eq!(lines, [Some(1), Some(3)]);
+    }
+
+    #[test]
+    fn per_screen_renderer_and_params() {
+        let c = parse(
+            "renderer = 'gpu'\n[screens.\"DP-1\"]\nrenderer = 'cpu'\n[params.\"~/rain.asc\"]\ndensity = 0.5\ntint = '#ffffff'\n",
+        );
+        assert_eq!(c.renderer_for("DP-1"), RendererMode::Cpu);
+        assert_eq!(c.renderer_for("DP-2"), RendererMode::Gpu);
+        let p = c.params_for("~/rain.asc").unwrap();
+        assert_eq!(p.get("density").and_then(Value::as_float), Some(0.5));
+        assert!(c.params_for("rain.asc").is_none());
+        let e = Config::parse("[screens.default]\nrenderer = 'fast'\n").unwrap_err();
+        assert_eq!(e.line, Some(2));
+        let e = Config::parse("[params]\nx = 1\n").unwrap_err();
+        assert_eq!(e.line, Some(2));
     }
 
     #[test]

@@ -53,6 +53,7 @@ pub(super) fn parse(text: &str) -> Result<Parsed, Problem> {
         }
         Kind::Frames => Content::Frames(parse_frames(&body, &header)?),
         Kind::Script => Content::Script(parse_script(&body, &header)?),
+        Kind::Shader => Content::Shader(parse_shader(&body, header.shader.clone())?),
     };
 
     let wallpaper = Wallpaper {
@@ -89,6 +90,8 @@ struct Header {
     size: Option<(usize, usize)>,
     abi: Option<u32>,
     palette: HashMap<char, Rgb>,
+    /// Header parts of a shader; the source is filled in from the body.
+    shader: Shader,
 }
 
 impl Header {
@@ -122,10 +125,11 @@ impl Header {
                 "static" => Kind::Static,
                 "frames" => Kind::Frames,
                 "script" => Kind::Script,
+                "shader" => Kind::Shader,
                 _ => {
                     return Err(Problem::at(
                         l,
-                        format!("unknown kind \"{s}\" (expected static, frames or script)"),
+                        format!("unknown kind \"{s}\" (expected static, frames, script or shader)"),
                     ));
                 }
             },
@@ -227,8 +231,11 @@ impl Header {
                     })
                     .collect::<Result<_, _>>()?;
                 let [c, r] = dims[..] else { return Err(bad()) };
-                if kind == Kind::Script {
-                    warnings.push(Problem::at(l, "`size` is ignored for script wallpapers"));
+                if matches!(kind, Kind::Script | Kind::Shader) {
+                    warnings.push(Problem::at(
+                        l,
+                        format!("`size` is ignored for {kind} wallpapers"),
+                    ));
                     None
                 } else {
                     Some((c, r))
@@ -236,15 +243,24 @@ impl Header {
             }
         };
 
-        let abi = if kind == Kind::Script {
+        let abi = if let Some(supported) = match kind {
+            Kind::Script => Some(SCRIPT_ABI),
+            Kind::Shader => Some(SHADER_ABI),
+            _ => None,
+        } {
             match take("abi") {
-                None => return Err(Problem::at(2, "script wallpapers need `abi` in the header")),
+                None => {
+                    return Err(Problem::at(
+                        2,
+                        format!("{kind} wallpapers need `abi` in the header"),
+                    ));
+                }
                 Some((l, Value::Integer(i))) if i >= 1 && i <= u32::MAX as i64 => {
-                    if i as u32 != SCRIPT_ABI {
+                    if i as u32 != supported {
                         return Err(Problem::at(
                             l,
                             format!(
-                                "script abi {i} is not supported (this build runs abi {SCRIPT_ABI})"
+                                "{kind} abi {i} is not supported (this build runs abi {supported})"
                             ),
                         ));
                     }
@@ -253,8 +269,65 @@ impl Header {
                 Some((l, _)) => return Err(Problem::at(l, "`abi` must be a positive integer")),
             }
         } else {
+            if let Some((l, _)) = take("abi") {
+                warnings.push(Problem::at(
+                    l,
+                    format!("`abi` is ignored for {kind} wallpapers"),
+                ));
+            }
             None
         };
+
+        let mut shader = Shader {
+            abi: abi.unwrap_or(SHADER_ABI),
+            ..Shader::default()
+        };
+        let shader_only = |l: usize, key: &str, warnings: &mut Vec<Problem>| {
+            warnings.push(Problem::at(
+                l,
+                format!("`{key}` is ignored for {kind} wallpapers"),
+            ));
+        };
+        if let Some((l, v)) = take("ramps") {
+            if kind == Kind::Shader {
+                shader.ramps = super::params::parse_ramps(v, l)?;
+            } else {
+                shader_only(l, "ramps", warnings);
+            }
+        }
+        if let Some((l, v)) = take("memory") {
+            let Value::Boolean(b) = v else {
+                return Err(Problem::at(l, "`memory` must be true or false"));
+            };
+            if kind == Kind::Shader {
+                shader.memory = b;
+            } else {
+                shader_only(l, "memory", warnings);
+            }
+        }
+        if let Some((l, v)) = take("params") {
+            if kind != Kind::Shader {
+                shader_only(l, "params", warnings);
+            } else {
+                let Value::Table(t) = v else {
+                    return Err(Problem::at(l, "`params` must be a table"));
+                };
+                if t.len() > MAX_PARAMS {
+                    return Err(Problem::at(l, format!("at most {MAX_PARAMS} params")));
+                }
+                for (name, v) in t {
+                    let pl = lines
+                        .iter()
+                        .position(|line| {
+                            let line = line.trim_start();
+                            line.strip_prefix(name.as_str())
+                                .is_some_and(|r| r.trim_start().starts_with('='))
+                        })
+                        .map_or(l, |i| i + 2);
+                    shader.params.push(Param::parse(&name, v, pl, warnings)?);
+                }
+            }
+        }
 
         let mut palette = HashMap::new();
         let mut palette_list = Vec::new();
@@ -317,6 +390,7 @@ impl Header {
             size,
             abi,
             palette,
+            shader,
         })
     }
 }
@@ -390,6 +464,7 @@ fn parse_frame(lines: &[Line], header: &Header, framed: bool) -> Result<RawFrame
                 let what = match w {
                     MarkerWord::Wasm => "@wasm",
                     MarkerWord::Source => "@source",
+                    MarkerWord::Wgsl => "@wgsl",
                     _ => "@frame",
                 };
                 return Err(Problem::at(
@@ -616,6 +691,48 @@ fn parse_script(body: &[Line], header: &Header) -> Result<Script, Problem> {
         wasm,
         sources,
     })
+}
+
+fn parse_shader(body: &[Line], mut shader: Shader) -> Result<Shader, Problem> {
+    let mut i = 0;
+    while i < body.len() && body[i].1.trim().is_empty() {
+        i += 1;
+    }
+    match body.get(i) {
+        Some(&(_, l)) if matches!(classify(l), BodyLine::Marker(MarkerWord::Wgsl, _)) => i += 1,
+        Some(&(n, _)) => return Err(Problem::at(n, "a shader body must start with `@wgsl`")),
+        None => return Err(Problem::general("a shader body must start with `@wgsl`")),
+    }
+    let start = body.get(i - 1).map_or(0, |l| l.0);
+    let mut source = String::new();
+    for &(n, line) in &body[i..] {
+        match classify(line) {
+            BodyLine::Marker(..) => {
+                return Err(Problem::at(
+                    n,
+                    "markers are not allowed after `@wgsl`; write `@@` to keep this line",
+                ));
+            }
+            BodyLine::Text(t) => {
+                source.push_str(t);
+                source.push('\n');
+            }
+        }
+    }
+    if source.len() > MAX_WGSL_BYTES {
+        return Err(Problem::at(
+            start,
+            format!(
+                "the WGSL source is larger than {} KiB",
+                MAX_WGSL_BYTES / 1024
+            ),
+        ));
+    }
+    if source.trim().is_empty() {
+        return Err(Problem::at(start, "the `@wgsl` section is empty"));
+    }
+    shader.source = source;
+    Ok(shader)
 }
 
 fn check_source_path(line: usize, path: &str) -> Result<(), Problem> {

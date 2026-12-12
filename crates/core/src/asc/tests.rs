@@ -54,12 +54,6 @@ fn spec_examples_parse() {
             // The spec's script example is abbreviated ("...").
             continue;
         }
-        if b.contains("kind = \"shader\"") {
-            // Planned (ADR 0024). When the reader supports shaders, parse
-            // this example like the others.
-            assert!(err(b).contains("unknown kind \"shader\""));
-            continue;
-        }
         parse(b);
     }
 }
@@ -356,4 +350,182 @@ fn accent_falls_back_to_dominant_foreground() {
     assert_eq!(wp.accent(), Rgb::new(255, 0, 0));
     let wp = parse("asciimural 1\nkind = \"static\"\nname = \"x\"\n---\n");
     assert_eq!(wp.accent(), DEFAULT_FG);
+}
+
+const SHADER: &str = "asciimural 1\nkind = \"shader\"\nname = \"Rain\"\nfps = 24\ninput = [\"mouse\"]\nabi = 1\nramps = { rain = \" .:|\", blocks = \" ░▒▓█\" }\nmemory = true\n\n[params]\ndensity = { type = \"number\", default = 0.3, min = 0.05, max = 1.0, step = 0.05, label = \"Density\" }\ntint = { type = \"color\", default = \"#7fd4ff\", label = \"Color\" }\nstorm = { type = \"toggle\", default = false, label = \"Storm\" }\nmood = { type = \"choice\", default = \"calm\", options = [\"calm\", \"wild\"], label = \"Mood\" }\n---\n@wgsl\nfn cell(c: Cell) -> Out {\n@@frame\n    return draw(32u, vec3f(1.0), vec3f(0.0));\n}\n";
+
+#[test]
+fn shader_round_trip() {
+    round_trip(SHADER);
+    let wp = parse(SHADER);
+    assert_eq!(wp.kind(), Kind::Shader);
+    assert_eq!(wp.fps(), Some(24.0));
+    let s = wp.shader().unwrap();
+    assert!(s.memory);
+    assert!(s.source.starts_with("fn cell"));
+    assert!(s.source.contains("\n@frame\n"), "escape removed");
+    let names: Vec<&str> = s.ramps.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["rain", "blocks"], "header order");
+    assert_eq!(s.extra_chars(), ['█', '░', '▒', '▓']);
+    let names: Vec<&str> = s.params.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["density", "tint", "storm", "mood"], "header order");
+    assert_eq!(
+        s.param("mood").unwrap().kind,
+        ParamKind::Choice {
+            default: 0,
+            options: vec!["calm".into(), "wild".into()]
+        }
+    );
+}
+
+#[test]
+fn shader_defaults_and_warnings() {
+    let p = Wallpaper::parse(
+        "asciimural 1\nkind = \"shader\"\nname = \"x\"\nabi = 1\nsize = [3, 3]\n---\n\n@wgsl\nfn cell(c: Cell) -> Out { return draw(32u, vec3f(0.0), vec3f(0.0)); }\n",
+    )
+    .unwrap();
+    assert_eq!(p.wallpaper.fps(), Some(DEFAULT_SHADER_FPS));
+    assert!(!p.wallpaper.shader().unwrap().memory);
+    let w: Vec<String> = p.warnings.iter().map(|w| w.to_string()).collect();
+    assert_eq!(w, ["line 5: `size` is ignored for shader wallpapers"]);
+
+    let p = Wallpaper::parse(
+        "asciimural 1\nkind = \"static\"\nname = \"x\"\nmemory = true\nramps = { a = \"ab\" }\n---\nx\n",
+    )
+    .unwrap();
+    let w: Vec<String> = p.warnings.iter().map(|w| w.to_string()).collect();
+    assert_eq!(
+        w,
+        [
+            "line 5: `ramps` is ignored for static wallpapers",
+            "line 4: `memory` is ignored for static wallpapers"
+        ]
+    );
+}
+
+#[test]
+fn shader_errors() {
+    let head = "asciimural 1\nkind = \"shader\"\nname = \"x\"\n";
+    let body =
+        "---\n@wgsl\nfn cell(c: Cell) -> Out { return draw(32u, vec3f(0.0), vec3f(0.0)); }\n";
+    let cases = [
+        ("", body, "shader wallpapers need `abi`"),
+        ("abi = 2\n", body, "shader abi 2 is not supported"),
+        (
+            "abi = 1\n",
+            "---\nfn cell\n",
+            "line 6: a shader body must start with `@wgsl`",
+        ),
+        (
+            "abi = 1\n",
+            "---\n@wgsl\n\n",
+            "line 6: the `@wgsl` section is empty",
+        ),
+        (
+            "abi = 1\n",
+            "---\n@wgsl\n@frame\n",
+            "line 7: markers are not allowed",
+        ),
+        (
+            "abi = 1\ninput = [\"keyboard\"]\n",
+            body,
+            "only script wallpapers can use keyboard",
+        ),
+        (
+            "abi = 1\nmemory = 1\n",
+            body,
+            "`memory` must be true or false",
+        ),
+        (
+            "abi = 1\nramps = { Rain = \"ab\" }\n",
+            body,
+            "ramp \"Rain\" must be a lowercase name",
+        ),
+        (
+            "abi = 1\nramps = { rain = \"\" }\n",
+            body,
+            "1 to 64 characters",
+        ),
+        (
+            "abi = 1\nramps = { rain = \"a\u{301}\" }\n",
+            body,
+            "combining",
+        ),
+        (
+            "abi = 1\n[params]\nx = { type = \"number\", default = 5, min = 0, max = 1, label = \"X\" }\n",
+            body,
+            "line 6: param `x`: `default` must be from `min` to `max`",
+        ),
+        (
+            "abi = 1\n[params]\nx = { type = \"number\", default = 0, min = 0, max = 1 }\n",
+            body,
+            "needs a `label`",
+        ),
+        (
+            "abi = 1\n[params]\nx = { type = \"slider\", default = 0, label = \"X\" }\n",
+            body,
+            "unknown type \"slider\"",
+        ),
+        (
+            "abi = 1\n[params]\nx = { type = \"choice\", default = \"c\", options = [\"a\", \"b\"], label = \"X\" }\n",
+            body,
+            "must be one of \"a\", \"b\"",
+        ),
+        (
+            "abi = 1\n[params]\nx = { type = \"choice\", default = \"a\", options = [\"a\", \"a\"], label = \"X\" }\n",
+            body,
+            "needs `options`",
+        ),
+        (
+            "abi = 1\n[params]\nx = { type = \"color\", default = \"red\", label = \"X\" }\n",
+            body,
+            "must be a color",
+        ),
+        (
+            "abi = 1\n[params]\n_x = { type = \"toggle\", default = true, label = \"X\" }\n",
+            body,
+            "param \"_x\" must be a lowercase name",
+        ),
+    ];
+    for (header, body, expected) in cases {
+        let e = err(&format!("{head}{header}{body}"));
+        assert!(e.contains(expected), "{header:?}: {e}");
+    }
+    let big = format!("{head}abi = 1\n---\n@wgsl\n{}", "// x\n".repeat(60_000));
+    assert!(err(&big).contains("larger than 256 KiB"));
+}
+
+#[test]
+fn param_values_from_the_config() {
+    let wp = parse(SHADER);
+    let params = &wp.shader().unwrap().params;
+    let user: toml::Table =
+        "density = 0.5\ntint = \"#010203\"\nstorm = 3\nmood = \"wild\"\nother = 1\n"
+            .parse()
+            .unwrap();
+    let (values, warnings) = resolve_values(params, Some(&user));
+    assert_eq!(
+        values,
+        [
+            ParamValue::Number(0.5),
+            ParamValue::Color(Rgb::new(1, 2, 3)),
+            ParamValue::Toggle(false),
+            ParamValue::Choice(1)
+        ]
+    );
+    assert_eq!(
+        warnings,
+        [
+            "`storm` must be true or false; using the default",
+            "the wallpaper has no param `other`; ignored"
+        ]
+    );
+    let user: toml::Table = "density = 2\n".parse().unwrap();
+    let (values, warnings) = resolve_values(params, Some(&user));
+    assert_eq!(values[0], ParamValue::Number(0.3));
+    assert_eq!(warnings.len(), 1);
+    let (defaults, _) = resolve_values(params, None);
+    for (p, v) in params.iter().zip(&defaults) {
+        assert_eq!(p.value_from_toml(&p.value_to_toml(v).unwrap()).unwrap(), *v);
+    }
 }

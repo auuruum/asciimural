@@ -266,7 +266,7 @@ fn controls(
 ) -> (bool, bool) {
     let accent = app.accent;
     let kind = entry.wallpaper.kind();
-    let script = kind == Kind::Script;
+    let script = matches!(kind, Kind::Script | Kind::Shader);
 
     widgets::label(
         ui,
@@ -317,7 +317,7 @@ fn controls(
         state.look.fps = Some(v);
     }
     let note = match kind {
-        Kind::Script => None,
+        Kind::Script | Kind::Shader => None,
         Kind::Frames => Some("Character size applies to scripts; art is scaled to the screen."),
         Kind::Static => Some("A still picture: art is scaled to the screen."),
     };
