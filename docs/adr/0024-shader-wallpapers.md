@@ -1,6 +1,6 @@
 # 24. Shader wallpapers: one WGSL file, computed on the GPU or the CPU
 
-- Status: accepted (not implemented yet)
+- Status: accepted
 - Date: 2026-12-12
 - Amends: [0021](0021-auto-renderer-by-cost.md) for shader wallpapers
 
@@ -64,7 +64,7 @@ The same WGSL runs in two places:
   drawn by the CPU renderer. macOS has no software adapter: shaders there
   are GPU only. When no software adapter is installed, the screen shows an
   error wallpaper that names the package to install (Linux:
-  `mesa-vulkan-swrast` or the distribution's lavapipe package) or suggests
+  `vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian or Fedora) or suggests
   the GPU.
 
 Renderer choice for shader wallpapers:
@@ -105,10 +105,12 @@ can loop for a long time and stall the GPU, and with it the desktop.
 - The loader parses and validates the whole module with naga before any GPU
   sees it. The author's code may not declare bindings, global variables,
   entry points or names starting with `am_`. Source is limited to 256 KiB.
-- `asciimural check` and `set` refuse a shader over budget (more than 2 ms
+- `asciimural check` reports a failing verdict for a shader over budget (more than 2 ms
   of GPU time, or 5% of one core on the software adapter, at 1920×1080,
-  12 px and the wallpaper's fps) unless `--force` is given.
-- While running, a screen that stays over budget for 3 seconds halves its
+  12 px and the wallpaper's fps). `set` refuses it unless `--force` is given.
+- The live guard scales the reference allowance proportionally above
+  30,000 cells so that higher resolution alone need not disqualify a shader.
+  While running, a screen that stays over budget for 3 seconds halves its
   fps, down to 10. If it is still over budget, it shows an error wallpaper,
   like a script that runs out of time.
 - A shader that hangs the GPU for seconds is only stopped by the driver's

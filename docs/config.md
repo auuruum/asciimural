@@ -53,16 +53,38 @@ fit = "fit"
 ## `renderer`
 
 Set this at the top of the file, before any `[table]` headers. It applies to
-all screens and can be changed while the daemon is running.
+all screens unless overridden under `[screens.default]` or `[screens."NAME"]`.
+It can be changed while the daemon is running.
 
 | Value | Meaning |
 |---|---|
-| `"auto"` (default) | Start every screen on the CPU. A screen moves to the GPU once drawing it on the CPU takes more than 2% of one core (dense, fast wallpapers), and back to the CPU after 30 seconds without drawing; the GPU device closes when no screen needs it. If the GPU fails, log why and stay on the CPU. |
+| `"auto"` (default) | Start shaders on hardware, other wallpapers on the CPU. A screen moves to the GPU once drawing it on the CPU takes more than 2% of one core (dense, fast wallpapers), and back to the CPU after 30 seconds without drawing; the GPU device closes when no screen needs it. If the GPU fails, log why and stay on the CPU. |
 | `"gpu"` | Require hardware GPU rendering. If it fails, the daemon exits with an error instead of falling back. |
-| `"cpu"` | Use shared-memory buffers without opening a GPU device. |
+| `"cpu"` | Use shared-memory buffers. Shaders run on a software adapter; other kinds need no GPU API. |
 
-This controls the live wallpaper. `asciimural render` still uses the CPU for
-reproducible PNGs.
+Shaders in `auto` fall back to the same software adapter as `cpu`. Install
+Mesa lavapipe on Linux (`vulkan-swrast` on Arch/CachyOS,
+`mesa-vulkan-drivers` on Debian/Ubuntu/Fedora, `libvulkan_lvp` on openSUSE).
+Windows uses WARP. macOS needs a hardware GPU. `asciimural render` defaults
+to software for shaders; use `--adapter gpu` or `--adapter any` to override.
+
+## Shader parameters
+
+```toml
+[screens."DP-1"]
+wallpaper = "planet"
+renderer = "auto"
+
+[params."planet"]
+spin = 0.4
+palette = "dusk"
+```
+
+The key is the exact wallpaper setting, including the path for files.
+All screens using that setting share its values. Use the declared number,
+boolean, hex color string, or choice string, not the option index. Missing
+or invalid values use the header defaults. Customize previews edits before
+Apply; Reset to defaults removes overrides for the declared parameters.
 
 ## `[playback]`
 
@@ -116,18 +138,19 @@ daemon logs each screen's name when it starts ("DP-1: 1920 × 1080").
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `wallpaper` | `"fire"` | A built-in wallpaper (`fire`, `moon`, `donut`) or the path to an `.asc` file. `~/` means your home folder. |
+| `renderer` | inherited | `auto`, `gpu` or `cpu`, just for this screen. |
+| `wallpaper` | `"fire"` | A built-in wallpaper (`fire`, `moon`, `donut`, `fire-shader`, `planet`) or the path to an `.asc` file. `~/` means your home folder. |
 | `fit` | `"fill"` | Static and frames only: `fill` covers the screen, cropping the edges; `fit` shows the whole picture. |
-| `character_size` | `12` | Font size (6–24 px) for a script's grid. The grid covers the whole screen; `fit` does not apply. |
-| `fps` | the wallpaper's | Playback speed of a frames or script wallpaper (above 0, up to 240). |
+| `character_size` | `12` | Font size (6–24 px) for a script or shader grid. The grid covers the whole screen; `fit` does not apply. |
+| `fps` | the wallpaper's | Playback speed of a frames, script or shader wallpaper (above 0, up to 240). |
 | `color` | `"wallpaper"` | `"wallpaper"` keeps the wallpaper's colors; a color such as `"#ededed"` draws every character in it. |
 | `background` | `"wallpaper"` | `"wallpaper"` or a color such as `"#0b0d14"`. |
 | `effects` | `["glow", "ripple"]` | Any of `"glow"`, `"ripple"` and `"lens"`; `[]` for none. |
 
 A wallpaper that can't be loaded (a missing file, a typo in the name) is
-replaced by an error wallpaper that says what went wrong. Saving the config
-file by hand also re-reads every wallpaper file, so after editing an `.asc`
-file, save `config.toml` to see the change.
+replaced by an error wallpaper that says what went wrong. The daemon watches active `.asc` files. About 200 ms after a save it
+loads the replacement and resets shader memory. A parse or compilation
+error keeps the last working version; `status` and Screens explain why.
 
 A script that crashes, runs too long, or exceeds its memory budget is stopped
 on that screen and replaced by an error wallpaper. The other screens keep
@@ -135,7 +158,7 @@ drawing. Saving the config starts a new instance.
 
 ## Wallpaper library and live commands
 
-`asciimural list` asks the daemon for the built-ins (`fire`, `moon`, `donut`)
+`asciimural list` asks the daemon for the built-ins listed above
 followed by valid `.asc` files directly inside the OS data directory's
 `asciimural/wallpapers` folder (on Linux, `~/.local/share/asciimural/wallpapers`
 by default). Create the folder and copy files there to add them to the
@@ -147,7 +170,9 @@ library scan is limited to 512 `.asc` files.
 path to an `.asc` file anywhere. Use the path to disambiguate a title; built-in
 names take precedence. CLI paths are resolved relative to the calling terminal,
 not the daemon. If the file can't be loaded, the command fails without changing
-settings. `--screen DP-1` changes just one connected screen. Without it, `set`
+settings. The CLI and app import also [check cost](authoring.md) for
+shaders and scripts; `set --force` skips the preflight, not the live guard.
+`--screen DP-1` changes just one connected screen. Without it, `set`
 changes `screens.default.wallpaper` and clears wallpaper overrides, including
 for disconnected screens, but keeps other screen settings. `next` uses the
 current default wallpaper's selection to cycle through `list` in order, wraps

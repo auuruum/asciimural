@@ -1,6 +1,6 @@
 # 25. Wallpaper authoring is AI-first
 
-- Status: accepted (not implemented yet)
+- Status: accepted
 - Date: 2026-12-12
 
 ## Context

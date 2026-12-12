@@ -65,20 +65,21 @@ quick start and this roadmap.
 ## Shader wallpapers and AI-first authoring
 
 Decided in [ADR 0024](adr/0024-shader-wallpapers.md) and
-[ADR 0025](adr/0025-ai-first-authoring.md). One pull request each, in order:
+[ADR 0025](adr/0025-ai-first-authoring.md). Runtime, gallery and authoring ship together on `feat/shader`:
 
 - [x] `docs/shader-wallpapers`: the ADRs, [shader API](shader-api.md) and
       format spec
-- [ ] `feat/shader`: `kind = "shader"`: loader and validation, GPU and
+- [x] `feat/shader`: `kind = "shader"`: loader and validation, GPU and
       software-adapter paths, per-screen `renderer`, `[params]` in config
       and the app, memory, mouse effects on the GPU, heavy-screen warnings,
       the runtime budget guard, picture tests on lavapipe in CI
-- [ ] `feat/shader-examples`: Fire and Planet as shaders; replace the
-      built-ins only if they match the picture tests and cost less
-- [ ] `feat/authoring`: `asciimural new`, `check`, `skill install`, the skill
+- [x] `fire-shader` and `planet` built-ins; keep the distinct `fire` animation
+- [x] Live reload, Linux desktop notifications, `resources` CLI and Settings
+- [x] `feat/authoring`: `asciimural new`, `check`, `skill install`, the skill
       in `skills/asciimural-wallpaper/` and the gallery in `examples/shaders/`
-- [ ] `docs/authoring-eval`: the agent exam and its first results
-- [ ] Separate: `MemoryHints::MemoryUsage` for the GPU renderer (255 → 75 MiB
+- [x] [Authoring exam](authoring-eval.md)
+- [ ] Owner: run the exam and record the first results
+- [x] Separate: `MemoryHints::MemoryUsage` for the GPU renderer (255 → 75 MiB
       video memory in the Planet experiment)
 
 ## After the first version
@@ -93,8 +94,8 @@ Same workflow, one prompt each:
   current wallpaper whenever it changes, or hand it the wallpaper's palette
   directly. Then do the same for other shells and tools (matugen, pywal).
 - [ ] GNOME fallback
-- [ ] Windows 10/11
-- [ ] macOS
+- [ ] Windows 10/11, including desktop toasts and native resource reporting
+- [ ] macOS, including `UNUserNotificationCenter` and native resource reporting
 - [ ] X11
 - [ ] Image/GIF import
 - [ ] Playlists (design and approve in `docs/design.md` first)
