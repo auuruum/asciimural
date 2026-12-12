@@ -278,7 +278,7 @@ impl Remote {
                 }
             }
             Event::PlaybackChanged { paused } => self.status.paused = paused,
-            Event::SettingsChanged { .. } => {}
+            Event::SettingsChanged { .. } | Event::Quit => {}
         }
     }
 
@@ -373,6 +373,10 @@ fn worker(
                     loop {
                         tokio::select! {
                             event = events.next_event() => match event {
+                                Ok(Event::Quit) => {
+                                    notify.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    return;
+                                }
                                 Ok(event) => {
                                     if matches!(event, Event::SettingsChanged { .. }) {
                                         fetch_settings(&endpoint, notify).await;

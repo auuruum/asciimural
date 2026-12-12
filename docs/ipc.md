@@ -139,10 +139,11 @@ separate connection to send further requests. Every event looks like:
 | `wallpaper_changed` | `id`, `wallpaper` |
 | `renderer_changed` | `id`, `renderer` |
 | `playback_changed` | `paused` |
+| `quit` | none; the user chose Quit in the tray. Close the app instead of reconnecting. |
 | `settings_changed` | `disk_error` (`null` on success); fetch updated text with `get_settings` |
 | `fps` | `id`, `fps` (sampled once a second and only sent when it changes) |
 
 Events aren't a log. The daemon drops a slow subscriber rather than queuing
-unbounded events. Reconnect and subscribe again after any disconnect; the
+unbounded events. Reconnect and subscribe again after other disconnects; the
 new snapshot replaces prior state. Status reads and subscription sampling
 never wake a sleeping compositor.

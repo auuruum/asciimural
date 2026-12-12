@@ -148,6 +148,7 @@ pub struct LibraryEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
+    Quit,
     ScreenAdded { screen: ScreenStatus },
     ScreenRemoved { id: u32 },
     ScreenChanged { screen: ScreenStatus },

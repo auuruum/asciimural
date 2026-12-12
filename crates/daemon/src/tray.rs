@@ -1,14 +1,16 @@
-//! The optional tray icon: Pause or Resume, Next wallpaper, Open asciimural.
-//! It runs on its own thread and sends its commands over the daemon's own
-//! IPC socket, so they take the same path as the CLI's.
+//! The optional tray icon. Playback commands use the same IPC path as the
+//! CLI. Quit wakes the backend directly, even when playback is paused.
 
 use std::sync::Arc;
+
+use asciimural_platform::Waker;
 
 use crate::live::Live;
 
 /// Starts and stops the tray icon to follow `system.tray`.
 pub(crate) struct Tray {
     live: Arc<Live>,
+    waker: Waker,
     #[cfg(all(unix, not(target_os = "macos")))]
     handle: Option<ksni::blocking::Handle<sni::Icon>>,
     #[cfg(not(all(unix, not(target_os = "macos"))))]
@@ -16,9 +18,10 @@ pub(crate) struct Tray {
 }
 
 impl Tray {
-    pub fn new(live: Arc<Live>) -> Self {
+    pub fn new(live: Arc<Live>, waker: Waker) -> Self {
         Tray {
             live,
+            waker,
             #[cfg(all(unix, not(target_os = "macos")))]
             handle: None,
             #[cfg(not(all(unix, not(target_os = "macos"))))]
@@ -33,7 +36,7 @@ impl Tray {
         }
         match (on, self.handle.take()) {
             (true, Some(handle)) => self.handle = Some(handle),
-            (true, None) => match sni::start(self.live.clone()) {
+            (true, None) => match sni::start(self.live.clone(), self.waker.clone()) {
                 Ok(handle) => self.handle = Some(handle),
                 Err(e) => log::warn!("no tray icon: {e}"),
             },
@@ -46,7 +49,7 @@ impl Tray {
 
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     pub fn enable(&mut self, on: bool) {
-        let _ = &self.live;
+        let _ = (&self.live, &self.waker);
         if on && !std::mem::replace(&mut self.warned, true) {
             log::info!(
                 "the tray icon is not supported yet on this platform \
@@ -61,6 +64,7 @@ mod sni {
     use std::sync::Arc;
 
     use asciimural_ipc::{Event, Request};
+    use asciimural_platform::Waker;
     use asciimural_render_cpu::Font;
     use ksni::blocking::TrayMethods;
     use ksni::menu::StandardItem;
@@ -111,11 +115,15 @@ mod sni {
 
     pub struct Icon {
         live: Arc<Live>,
+        waker: Waker,
     }
 
-    pub fn start(live: Arc<Live>) -> Result<ksni::blocking::Handle<Icon>, ksni::Error> {
+    pub fn start(
+        live: Arc<Live>,
+        waker: Waker,
+    ) -> Result<ksni::blocking::Handle<Icon>, ksni::Error> {
         let (_, mut events) = live.subscribe();
-        let handle = Icon { live }.spawn()?;
+        let handle = Icon { live, waker }.spawn()?;
         // Relabel Pause/Resume when playback changes.
         let watcher = handle.clone();
         let _ = std::thread::Builder::new()
@@ -129,6 +137,7 @@ mod sni {
                                 break;
                             }
                         }
+                        Ok(Event::Quit) => break,
                         Ok(_) if watcher.is_closed() => break,
                         Ok(_) => {}
                         Err(RecvError::Closed) => break,
@@ -188,8 +197,51 @@ mod sni {
                     ..Default::default()
                 }
                 .into(),
+                StandardItem {
+                    label: "Quit asciimural".into(),
+                    activate: Box::new(|icon: &mut Icon| {
+                        icon.live.quit();
+                        icon.waker.wake();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
             ]
         }
+    }
+
+    #[tokio::test]
+    async fn quit_wakes_paused_desktop_and_reaches_app_before_shutdown() {
+        use asciimural_ipc::{Client, Endpoint};
+        use ksni::Tray;
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+        let live = Arc::new(Live::new());
+        live.pause(true);
+        let (work, _inbox) = mpsc::channel();
+        let server = crate::server::Server::start(endpoint.clone(), live.clone(), work).unwrap();
+        let client = Client::connect(&endpoint).await.unwrap();
+        let (status, mut app) = client.subscribe().await.unwrap();
+        assert!(status.paused);
+
+        let (wake, woken) = mpsc::channel();
+        let mut icon = Icon {
+            live,
+            waker: Waker::new(move || wake.send(()).unwrap()),
+        };
+        let Some(ksni::MenuItem::Standard(quit)) = icon.menu().pop() else {
+            panic!("expected Quit at the bottom of the tray menu");
+        };
+        assert_eq!(quit.label, "Quit asciimural");
+        (quit.activate)(&mut icon);
+        woken.try_recv().unwrap();
+        assert!(icon.live.quitting());
+        drop(server);
+        assert_eq!(app.next_event().await.unwrap(), Event::Quit);
+        assert!(app.next_event().await.is_err());
+        let _restart = endpoint.bind().await.unwrap();
     }
 
     /// An `@` in JetBrains Mono, light grey on transparent, `size` pixels

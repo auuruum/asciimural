@@ -119,6 +119,10 @@ async fn serve(
             }
         }
     }
+    if live.quitting() {
+        // Let subscriptions flush Quit before cancelling the client tasks.
+        let _ = timeout(WRITE_TIMEOUT, live.wait_for_subscribers()).await;
+    }
     clients.shutdown().await;
 }
 
@@ -264,6 +268,11 @@ async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(lines: &mut Lines<S>, id: 
     {
         return;
     }
+    // A subscription opened during shutdown may have missed the broadcast.
+    if live.quitting() {
+        send(lines, None, Message::Event { event: Event::Quit }).await;
+        return;
+    }
     let sample = Duration::from_secs(1);
     let mut tick = interval(sample);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -280,7 +289,8 @@ async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(lines: &mut Lines<S>, id: 
             event = events.recv() => {
                 match event {
                     Ok(event) => {
-                        if !send(lines, None, Message::Event { event }).await { return; }
+                        let quit = matches!(event, Event::Quit);
+                        if !send(lines, None, Message::Event { event }).await || quit { return; }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         reject(lines, None, Failure::new(ErrorCode::Busy, "missed events; reconnect and subscribe again")).await;

@@ -124,7 +124,7 @@ trust, and remove the entry when you no longer want it to receive keys.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `tray` | `true` | Show a tray icon with Pause/Resume, Next wallpaper and Open asciimural. Linux only for now, and only where the desktop has a StatusNotifier tray. |
+| `tray` | `true` | Show a tray icon with Pause/Resume, Next wallpaper, Open asciimural and Quit asciimural (closes the app and stops the daemon). Linux only for now, and only where the desktop has a StatusNotifier tray. |
 
 "Start at login" is not a setting in this file: the app's switch installs or
 removes the autostart entry (see [autostart](autostart.md)).

@@ -218,6 +218,8 @@ pub trait Host {
     fn started(&mut self, waker: Waker) -> Result<(), Error>;
     /// Someone called the [`Waker`]: reload whatever changed.
     fn woken(&mut self);
+    /// Return from the event loop successfully when the user requests Quit.
+    fn should_quit(&self) -> bool;
     /// How the backend should handle the mouse. Read after every call.
     fn mouse_mode(&self) -> MouseMode;
     /// The renderer setting for this screen.
@@ -251,8 +253,7 @@ pub trait Host {
     fn shown(&mut self, id: ScreenId, now: Instant, drawn: Drawn);
 }
 
-/// Runs the wallpaper with the backend for the current desktop until an
-/// error stops it.
+/// Runs the wallpaper until the host requests exit or an error stops it.
 pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
