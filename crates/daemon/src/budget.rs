@@ -1,4 +1,4 @@
-//! The cost check of `asciimural check`, `set` and the app's import
+//! The cost check of `asciimural check`, `set` and `import`
 //! (ADR 0024, ADR 0025): one frame of a wallpaper at 1920 × 1080 and 12 px,
 //! at its own frame rate, against the budget.
 
@@ -82,7 +82,7 @@ impl Cost {
     }
 }
 
-/// Preflight for both CLI selection and drag and drop.
+/// Preflight for CLI selection and imports from the CLI or the app.
 pub fn validate(wallpaper: &Wallpaper) -> Result<(), String> {
     if matches!(wallpaper.content, Content::Static(_) | Content::Frames(_)) {
         return Ok(());

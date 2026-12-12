@@ -65,15 +65,29 @@ customize it and change settings; every change applies at once:
 asciimural          # no arguments opens the app
 ```
 
-Drop `.asc` files onto its window to add them to your library. The app
-can start the daemon for you and turn on starting at login. The daemon also
+Drop `.asc` files onto the app window or import one from a terminal.
+Neither command below needs a running daemon:
+
+```sh
+asciimural import test.asc
+asciimural list
+```
+
+`import` checks the file, copies it into the library and prints the copy's
+path. An open Library tab updates automatically. Importing identical content
+again returns the existing path. If the name is taken by different content,
+the new copy gets a suffix such as `test-2.asc`.
+
+`import` doesn't change your wallpaper. Conversely, `set test.asc` displays
+the file directly without adding it to the library.
+
+The app can start the daemon for you and turn on starting at login. The daemon also
 shows a tray icon (pause, next wallpaper, open the app) where your desktop
 has a tray.
 
 Or, from a terminal, control the running daemon:
 
 ```sh
-asciimural list
 asciimural set moon                        # every screen
 asciimural set examples/donut.asc --screen DP-1
 asciimural next

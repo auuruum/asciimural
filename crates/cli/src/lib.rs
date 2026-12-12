@@ -52,7 +52,16 @@ pub enum Command {
     Pause,
     /// Resume drawing.
     Resume,
-    /// List the wallpapers in the library.
+    /// Check and copy an .asc file into the library without changing the wallpaper.
+    ///
+    /// Prints the library path. Reuses identical files and adds a numeric
+    /// suffix on name conflicts. No running daemon required.
+    Import {
+        /// Wallpaper file to add to the library.
+        #[arg(value_name = "FILE.asc")]
+        file: PathBuf,
+    },
+    /// List the wallpapers in the library, even when the daemon is stopped.
     List,
     /// Show each screen, its wallpaper, the renderer and the fps.
     Status,
@@ -312,6 +321,7 @@ pub fn main() -> ExitCode {
         Some(Command::Next) => remote::run(Ok(asciimural_ipc::Request::Next)),
         Some(Command::Pause) => remote::run(Ok(asciimural_ipc::Request::Pause)),
         Some(Command::Resume) => remote::run(Ok(asciimural_ipc::Request::Resume)),
+        Some(Command::Import { file }) => import(&file),
         Some(Command::List) => remote::run(Ok(asciimural_ipc::Request::List)),
         Some(Command::Status) => remote::run(Ok(asciimural_ipc::Request::Status)),
     };
@@ -325,6 +335,13 @@ pub fn main() -> ExitCode {
 }
 
 type BoxError = Box<dyn std::error::Error>;
+
+fn import(path: &Path) -> Result<(), BoxError> {
+    let dir = asciimural_daemon::library_dir()?;
+    let result = asciimural_daemon::import(path, &dir)?;
+    println!("{}", result.path.display());
+    Ok(())
+}
 
 /// Loads an `.asc` file, printing its warnings.
 fn load(path: &Path) -> Result<Wallpaper, BoxError> {

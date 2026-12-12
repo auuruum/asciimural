@@ -1,0 +1,88 @@
+//! File import shared by the CLI and the app's drop target. No IPC or settings writes.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use crate::settings::{MAX_LIBRARY_ENTRIES, library_paths, read_disk, read_wallpaper};
+
+pub struct Import {
+    /// The new copy or the identical file already in the library.
+    pub path: PathBuf,
+    pub added: bool,
+}
+
+/// Validate the exact bytes that will be installed, then publish the whole
+/// file at once. A concurrent import must never replace another wallpaper.
+pub fn import(path: &Path, dir: &Path) -> Result<Import, String> {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("asc"))
+    {
+        return Err(format!("{} isn't an .asc wallpaper", path.display()));
+    }
+    let (wallpaper, text) = read_wallpaper(path)?;
+    crate::budget::validate(&wallpaper).map_err(|e| format!("{}: {e}", path.display()))?;
+
+    let paths = library_paths(dir).map_err(|e| e.to_string())?;
+    // Check all names, including numbered copies even if an earlier one was deleted.
+    let identical = |p: &Path| {
+        p.to_str().is_some()
+            && p.metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == text.len() as u64)
+            && read_disk(p, text.len()).is_ok_and(|existing| existing == text)
+    };
+    if let Some(existing) = paths.iter().find(|p| identical(p)) {
+        return Ok(Import {
+            path: existing.clone(),
+            added: false,
+        });
+    }
+    if paths.len() >= MAX_LIBRARY_ENTRIES {
+        return Err(format!(
+            "{}: library is full ({MAX_LIBRARY_ENTRIES} files)",
+            dir.display()
+        ));
+    }
+
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut target = dir.join(format!("{stem}.asc"));
+    if target.to_str().is_none() {
+        return Err(format!("{}: library path is not UTF-8", dir.display()));
+    }
+    let err = |e: io::Error| {
+        format!(
+            "can't import {} into {}: {e}",
+            path.display(),
+            dir.display()
+        )
+    };
+    fs::create_dir_all(dir).map_err(err)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
+    file.write_all(text.as_bytes()).map_err(err)?;
+    file.as_file().sync_all().map_err(err)?;
+    let mut n = 2;
+    loop {
+        match file.persist_noclobber(&target) {
+            Ok(_) => {
+                return Ok(Import {
+                    path: target,
+                    added: true,
+                });
+            }
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                // Another process may have published the same file since the scan.
+                if identical(&target) {
+                    return Ok(Import {
+                        path: target,
+                        added: false,
+                    });
+                }
+                file = e.file;
+                target = dir.join(format!("{stem}-{n}.asc"));
+                n += 1;
+            }
+            Err(e) => return Err(err(e.error)),
+        }
+    }
+}

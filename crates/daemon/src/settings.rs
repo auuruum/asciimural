@@ -13,7 +13,7 @@ use asciimural_ipc::{ErrorCode, Failure, LibraryEntry};
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
 const MAX_SETTINGS: usize = 128 * 1024;
-const MAX_LIBRARY_ENTRIES: usize = 512;
+pub(crate) const MAX_LIBRARY_ENTRIES: usize = 512;
 
 pub(crate) struct Settings {
     pub path: PathBuf,
@@ -130,7 +130,7 @@ fn parent(path: &Path) -> &Path {
     path.parent().unwrap_or(Path::new("."))
 }
 
-fn read_disk(path: &Path, limit: usize) -> Result<String, String> {
+pub(crate) fn read_disk(path: &Path, limit: usize) -> Result<String, String> {
     let err = |e: io::Error| format!("{}: {e}", path.display());
     if !path.metadata().map_err(err)?.is_file() {
         return Err(format!("{}: expected a regular file", path.display()));
@@ -258,7 +258,7 @@ pub(crate) fn looks_like_path(spec: &str) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("asc"))
 }
 
-fn read_wallpaper(path: &Path) -> Result<(Wallpaper, String), String> {
+pub(crate) fn read_wallpaper(path: &Path) -> Result<(Wallpaper, String), String> {
     let text = read_disk(path, MAX_FILE_BYTES)?;
     let parsed = Wallpaper::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     for w in &parsed.warnings {
@@ -267,15 +267,8 @@ fn read_wallpaper(path: &Path) -> Result<(Wallpaper, String), String> {
     Ok((parsed.wallpaper, text))
 }
 
-/// The built-ins followed by the valid `.asc` files in `dir`.
-pub fn library(dir: &Path) -> Result<Vec<LibraryEntry>, Failure> {
-    let mut wallpapers: Vec<_> = builtin::names()
-        .map(|name| LibraryEntry {
-            name: name.into(),
-            wallpaper: name.into(),
-            builtin: true,
-        })
-        .collect();
+/// Sorted, bounded scan shared by listing and import.
+pub(crate) fn library_paths(dir: &Path) -> Result<Vec<PathBuf>, Failure> {
     let io_error = |e| {
         Failure::new(
             ErrorCode::Io,
@@ -284,7 +277,7 @@ pub fn library(dir: &Path) -> Result<Vec<LibraryEntry>, Failure> {
     };
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(wallpapers),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(io_error(e)),
     };
     let mut paths = Vec::new();
@@ -305,6 +298,19 @@ pub fn library(dir: &Path) -> Result<Vec<LibraryEntry>, Failure> {
         }
     }
     paths.sort_unstable();
+    Ok(paths)
+}
+
+/// The built-ins followed by the valid `.asc` files in `dir`.
+pub fn library(dir: &Path) -> Result<Vec<LibraryEntry>, Failure> {
+    let mut wallpapers: Vec<_> = builtin::names()
+        .map(|name| LibraryEntry {
+            name: name.into(),
+            wallpaper: name.into(),
+            builtin: true,
+        })
+        .collect();
+    let paths = library_paths(dir)?;
     for path in paths {
         let Some(spec) = path.to_str() else {
             log::warn!("{}: skipping non-UTF-8 library path", path.display());
