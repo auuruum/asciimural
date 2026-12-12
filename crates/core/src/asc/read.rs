@@ -732,6 +732,7 @@ fn parse_shader(body: &[Line], mut shader: Shader) -> Result<Shader, Problem> {
         return Err(Problem::at(start, "the `@wgsl` section is empty"));
     }
     shader.source = source;
+    shader.first_line = start + 1;
     Ok(shader)
 }
 

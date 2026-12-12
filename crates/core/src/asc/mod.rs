@@ -155,6 +155,9 @@ pub struct Shader {
     pub ramps: Vec<Ramp>,
     /// Settings the user can change, in header order.
     pub params: Vec<Param>,
+    /// The file line of the source's first line, for error messages; 0
+    /// when the shader was not read from a file.
+    pub first_line: usize,
 }
 
 impl Shader {

@@ -15,6 +15,7 @@ asciimural-core = { path = "crates/core" }
 asciimural-render-cpu = { path = "crates/render-cpu" }
 asciimural-render-gpu = { path = "crates/render-gpu" }
 asciimural-script = { path = "crates/script" }
+asciimural-shader = { path = "crates/shader" }
 asciimural-sdk = { path = "crates/sdk" }
 asciimural-ipc = { path = "crates/ipc" }
 asciimural-platform = { path = "crates/platform" }
@@ -41,6 +42,7 @@ wayland-client = "0.31"
 raw-window-handle = "0.6"
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "gles", "metal", "dx12"] }
 pollster = "1"
+naga = { version = "30", features = ["wgsl-in"] }
 xkbcommon = "0.8"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 fontdue = "0.9.5"

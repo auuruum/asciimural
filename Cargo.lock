@@ -433,6 +433,18 @@ name = "asciimural-sdk"
 version = "0.0.0"
 
 [[package]]
+name = "asciimural-shader"
+version = "0.0.0"
+dependencies = [
+ "asciimural-core",
+ "asciimural-sdk",
+ "bytemuck",
+ "naga",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "asciimural-ui"
 version = "0.0.0"
 dependencies = [
