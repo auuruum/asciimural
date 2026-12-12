@@ -144,7 +144,7 @@ fonts.
     the right
   - selected: an accent outline. No hover lift and no shadow.
   - a hover brightens the name to `#fff`
-- **Filter pills**: All · Static · Frames · Script. Each is a text button; the
+- **Filter pills**: All · Static · Frames · Script · Shader. Each is a text button; the
   active one gets `#1c1c1c` fill + `text`.
 - **Primary button**: accent fill, `on-accent` 700 text, radius 8, 44 tall.
 - **Ghost button**: `ghost-bg` fill, `ghost-border`, `text` 500, radius 8.
@@ -190,7 +190,8 @@ fonts.
    - dropping `.asc` files onto the window imports them: valid files are
      copied into the library folder (never overwriting; files already
      there are skipped), and the Library tab opens
-   - script previews use a fixed character size: 10 px in the hero, 8 in
+   - check scripts and shaders against the authoring budget before copying
+   - script and shader previews use a fixed character size: 10 px in the hero, 8 in
      tiles, 7 in the screen diagram and 6 in the strip. At the real size a
      1080p screen shrunk into a tile would be a blur of 2 px characters.
      Everything else (colors, background, effects, fill/fit) comes from
@@ -198,6 +199,9 @@ fonts.
 2. **Screens**:
    - the screen diagram, then a sentence "<SCREEN> is showing <Wallpaper>"
      (title size) with "Use on all screens" (ghost) and "Customize" (primary)
+   - under each screen label show a short error-colored warning when heavy,
+     broken or running the last good revision. Show the selected screen's
+     full reason below the diagram, wrapping long diagnostics.
    - then the wallpaper strip; clicking a tile assigns it to the selected
      screen
    - each tile shows which screens use it (mono, `text-3`)
@@ -213,11 +217,17 @@ fonts.
      the primary screen when opened from Library
    - the right column (320–380 wide), in this order:
      - wallpaper name and description
+     - PARAMETERS (only when declared): in header order, stepped number
+       sliders, a color swatch with hex value opening inline RGB sliders,
+       switches and a segmented choice (dropdown list above four options
+       or for long names). Reset to defaults resets just the parameters.
+       Apply saves them by wallpaper, shared across screens.
      - TEXT: character size slider (6–24 px) and frame rate slider (1–60).
-       Character size applies to scripts only and frame rate to animated
+       Character size applies to scripts and shaders and frame rate to animated
        wallpapers; otherwise the control is disabled and a 12px `text-3`
        note says why
-     - LAYOUT · COLOR: Fill/Fit (disabled for scripts, which always cover
+     - RENDERER: Inherit / Auto / GPU / CPU for this screen
+     - LAYOUT · COLOR: Fill/Fit (disabled for scripts and shaders, which always cover
        the screen), then Wallpaper colors / One color (`#ededed`), then
        background swatches: Wallpaper's own, Black `#000000`, Ink
        `#0b0d14`, Graphite `#161616`, Ember `#140904`
@@ -234,9 +244,12 @@ fonts.
      - PLAYBACK: pause behind fullscreen apps, save battery, frame rate cap
        (30/60/120/144)
      - RENDERING: Auto/GPU/CPU, with a hint that changes per choice. Auto:
-       "Starts on the CPU and moves busy screens to the GPU" (ADR 0021);
-       GPU: "Vulkan, Metal or DirectX. Errors if unavailable"; CPU: "Never
-       opens the GPU. Works everywhere"
+       "GPU first for shaders; moves other busy screens to the GPU";
+       GPU: "Vulkan, Metal or DirectX. Errors if unavailable"; CPU: "Shaders need a software adapter (unavailable on macOS)"
+     - RESOURCES: read-only card refreshed once a second while Settings is
+       open. Adapter, daemon and app CPU, RSS and video memory, then one
+       row per screen with renderer, fps, frame times and warnings. Mono
+       numbers, same hairlines and spacing as other settings. No new tab.
      - MOUSE · KEYBOARD: Desktop/Everywhere/Off, with a hint per choice; allow
        keyboard input
      - SYSTEM: start at login (the app installs or removes the autostart

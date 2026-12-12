@@ -154,6 +154,9 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
             Request::Status => Ok(Response::Status {
                 status: live.status(),
             }),
+            Request::Resources => Ok(Response::Resources {
+                resources: live.resources(),
+            }),
             Request::Subscribe => {
                 subscribe(&mut lines, id, &live).await;
                 return;

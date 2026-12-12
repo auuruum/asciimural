@@ -427,8 +427,35 @@ pub fn slider(
     accent: Color32,
     enabled: bool,
 ) -> Option<f32> {
+    stepped_slider(
+        ui,
+        label_text,
+        value,
+        range,
+        (unit, Some(1.0)),
+        accent,
+        enabled,
+    )
+}
+
+/// Fractional steps are anchored at the lower end of the declared range.
+/// With no step, pointer input is continuous and arrows move by 1%.
+pub fn stepped_slider(
+    ui: &mut Ui,
+    label_text: &str,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    (unit, step): (&str, Option<f32>),
+    accent: Color32,
+    enabled: bool,
+) -> Option<f32> {
     let width = ui.available_width();
-    let value_text = format!("{} {unit}", value.round());
+    let value_text = if unit.is_empty() {
+        let s = format!("{value:.6}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        format!("{} {unit}", value.round())
+    };
     let title_color = if enabled {
         theme::TEXT
     } else {
@@ -462,7 +489,12 @@ pub fn slider(
     );
     ui.add_space(6.0);
 
-    let (rect, response) = clickable(ui, vec2(width, 20.0), enabled);
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 20.0), sense);
     let (lo, hi) = (*range.start(), *range.end());
     let mut new = value;
     if enabled {
@@ -470,15 +502,15 @@ pub fn slider(
             && (response.dragged() || response.clicked())
         {
             let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            new = (lo + t * (hi - lo)).round();
+            new = slider_value(t, lo, hi, step);
         }
         if response.has_focus() {
             ui.input(|i| {
                 if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowDown) {
-                    new = (new - 1.0).max(lo);
+                    new = slider_nudge(new, lo, hi, step, -1.0);
                 }
                 if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowUp) {
-                    new = (new + 1.0).min(hi);
+                    new = slider_nudge(new, lo, hi, step, 1.0);
                 }
             });
             // Keep arrow keys on the slider rather than moving focus.
@@ -494,7 +526,7 @@ pub fn slider(
             });
         }
     }
-    let t = ((new - lo) / (hi - lo)).clamp(0.0, 1.0);
+    let t = slider_fraction(new, lo, hi);
     let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
     let p = ui.painter();
     p.rect_filled(track, 2, theme::SWITCH_OFF);
@@ -520,6 +552,46 @@ pub fn slider(
     }
     response.widget_info(|| WidgetInfo::slider(enabled, f64::from(new), label_text));
     (new != value).then_some(new)
+}
+
+// Slider arithmetic runs in f64: with bounds near f32's limits `hi - lo`
+// overflows f32, and a tiny step overflows `offset / step`.
+
+/// The value at `t` (0 to 1) along the track, on a step if there is one.
+fn slider_value(t: f32, lo: f32, hi: f32, step: Option<f32>) -> f32 {
+    if t >= 1.0 {
+        return hi;
+    }
+    let (lo64, hi64) = (f64::from(lo), f64::from(hi));
+    let offset = f64::from(t) * (hi64 - lo64);
+    let offset = step.map_or(offset, |s| {
+        let s = f64::from(s);
+        (offset / s).round() * s
+    });
+    to_f32_in(lo64 + offset, lo, hi)
+}
+
+/// `value` moved one step (or a hundredth of the range) in `direction`.
+fn slider_nudge(value: f32, lo: f32, hi: f32, step: Option<f32>, direction: f64) -> f32 {
+    let delta = step.map_or((f64::from(hi) - f64::from(lo)) / 100.0, f64::from);
+    to_f32_in(f64::from(value) + direction * delta, lo, hi)
+}
+
+/// Where `value` sits along the track, 0 to 1.
+fn slider_fraction(value: f32, lo: f32, hi: f32) -> f32 {
+    let span = f64::from(hi) - f64::from(lo);
+    if span <= 0.0 {
+        return 0.0;
+    }
+    ((f64::from(value) - f64::from(lo)) / span).clamp(0.0, 1.0) as f32
+}
+
+/// `v` as an f32 within `lo..=hi`; `lo` if it isn't a number.
+fn to_f32_in(v: f64, lo: f32, hi: f32) -> f32 {
+    if v.is_nan() {
+        return lo;
+    }
+    (v.clamp(f64::from(lo), f64::from(hi)) as f32).clamp(lo, hi)
 }
 
 /// A round color swatch with an accent ring when selected.
@@ -557,4 +629,21 @@ pub fn selection_ring(painter: &Painter, rect: Rect, radius: f32, offset: f32, a
         Stroke::new(2.0, accent),
         StrokeKind::Outside,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sliders_handle_huge_ranges_and_tiny_steps() {
+        assert_eq!(slider_value(0.0, -3e38, 3e38, None), -3e38);
+        assert_eq!(slider_value(0.5, -3e38, 3e38, None), 0.0);
+        assert_eq!(slider_value(1.0, -3e38, 3e38, None), 3e38);
+        assert_eq!(slider_fraction(0.0, -3e38, 3e38), 0.5);
+        assert!((slider_value(0.5, 0.0, 1.0, Some(1e-45)) - 0.5).abs() < 1e-6);
+        assert_eq!(slider_value(0.26, 0.0, 1.0, Some(0.5)), 0.5);
+        assert_eq!(slider_nudge(3e38, -3e38, 3e38, None, 1.0), 3e38);
+        assert_eq!(slider_nudge(0.0, 0.0, 1.0, Some(0.25), -1.0), 0.0);
+    }
 }

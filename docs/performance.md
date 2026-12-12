@@ -19,6 +19,39 @@ crates/bench/live.sh [seconds-per-case] [name-regex]
 CPU is the share of one core for the whole process, PSS is its
 proportional memory (shared pages split between the processes using them).
 
+## Live shaders vs scripts (2026-12-12)
+
+Hyprland, three 1080p outputs, RTX 4060 (Vulkan). Same release binary,
+GPU presentation for both paths, 30 fps target, 12 px, mouse and effects
+off. Short smoke measurements: 5 s warmup, then 4 s of process CPU from
+`/proc`, one run each. These are not cross-machine thresholds.
+
+```sh
+bash crates/bench/live.sh 4 '(script|shader).*30fps.*\(gpu\)'
+```
+
+| Scene | Wasm CPU | Shader CPU | Wasm PSS | Shader PSS |
+|---|---:|---:|---:|---:|
+| Fire | 2.7% | 1.5% | 83 MiB | 103 MiB |
+| Planet | 8.2% | 1.2% | 106 MiB | 104 MiB |
+
+The shaders reduce CPU time, not necessarily resident memory. Both are
+built in as `fire-shader` and `planet`. The original `fire` is a different
+12 fps frame animation and stays the default. The script examples remain
+available, including keyboard control in Planet. Both shader ports are
+tested against the scripts' four golden PNGs: at most one level per
+channel (GPU rounding). On this machine lavapipe matched exactly.
+
+Run `asciimural resources` for current measurements, `--watch` to refresh
+once per second, or `--json` for the [machine format](ipc.md#resources).
+Screen CPU is process time during drawing, including software workers;
+the daemon total also includes work outside frames. Per-screen video
+memory estimates include up to three presentation images, buffers and
+shader memory. Driver totals come from Linux DRM fdinfo or dynamically
+loaded NVML when available. They overlap the estimates; don't sum them.
+Heavy means more than 5% of a core for ten seconds, automatic software
+fallback, or a guard slowdown. See [shader limits](shader-api.md#cost-and-limits).
+
 ## Live daemon, before and after (2026-12-10)
 
 Hyprland, three screens (2 × 1920 × 1080, 1 × 1080 × 1920), Ryzen 7 7700X,

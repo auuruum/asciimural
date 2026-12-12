@@ -7,8 +7,7 @@ small header and a body. There are four kinds:
 - `frames`: an animation made of pictures played in a loop.
 - `script`: a program (Rust compiled to WebAssembly) that computes every frame.
 - `shader`: a WGSL function that computes each cell, on the GPU or the CPU.
-  **Planned** ([ADR 0024](adr/0024-shader-wallpapers.md)); readers reject it
-  until it ships.
+  See the [API](shader-api.md).
 
 This document is the specification. The reader and writer in
 `asciimural-core` follow it exactly; if they disagree, one of them is a bug.
@@ -182,8 +181,6 @@ use asciimural_sdk::*;
   checks this before running anything; see `docs/adr/0009-script-sandbox.md`.
 
 ## 7. Body of a `shader` wallpaper
-
-> **Planned** ([ADR 0024](adr/0024-shader-wallpapers.md)).
 
 ```text
 @wgsl

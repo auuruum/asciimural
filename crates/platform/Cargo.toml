@@ -14,7 +14,11 @@ workspace = true
 [dependencies]
 asciimural-core.workspace = true
 asciimural-sdk.workspace = true
+asciimural-shader.workspace = true
 log.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 serde_json.workspace = true
@@ -27,3 +31,5 @@ wgpu.workspace = true
 wayland-client = { workspace = true, features = ["system", "dlopen"] }
 wayland-protocols-wlr.workspace = true
 xkbcommon.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+zbus.workspace = true

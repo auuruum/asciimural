@@ -3,8 +3,7 @@
 //! library wallpapers; the UI thread only reads the results.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use asciimural_core::asc::Content;
@@ -35,13 +34,19 @@ pub struct Entry {
     pub wallpaper: Arc<Wallpaper>,
     /// Compiled once, started per preview.
     pub program: Option<Program>,
+    /// A shader wallpaper's compiled shader.
+    pub shader: Option<Arc<asciimural_shader::Program>>,
     pub accent: Color32,
 }
 
 impl Entry {
-    /// A static or frames wallpaper (scripts need a compiled program).
+    /// A bundled wallpaper for a preview (scripts use the background loader).
     pub fn new(spec: String, builtin: bool, wallpaper: Wallpaper) -> Entry {
-        Entry::with_program(spec, builtin, wallpaper, None)
+        let shader = wallpaper
+            .shader()
+            .and_then(|_| asciimural_shader::Program::compile(&wallpaper).ok())
+            .map(Arc::new);
+        Entry::with_program(spec, builtin, wallpaper, None, shader)
     }
 
     fn with_program(
@@ -49,6 +54,7 @@ impl Entry {
         builtin: bool,
         wallpaper: Wallpaper,
         program: Option<Program>,
+        shader: Option<Arc<asciimural_shader::Program>>,
     ) -> Entry {
         Entry {
             accent: theme::accent(wallpaper.accent()),
@@ -57,6 +63,22 @@ impl Entry {
             builtin,
             wallpaper: Arc::new(wallpaper),
             program,
+            shader,
+        }
+    }
+
+    /// A shader's param values from `config` (defaults where unset).
+    pub fn params(&self, config: &Config) -> Vec<asciimural_core::asc::ParamValue> {
+        self.params_as(config, &self.spec)
+    }
+
+    /// Parameter values saved under the `wallpaper` setting `spec`. The
+    /// entry found for a selection may be keyed differently (an absolute
+    /// path for a `~/` selection); values belong to the selection.
+    pub fn params_as(&self, config: &Config, spec: &str) -> Vec<asciimural_core::asc::ParamValue> {
+        match &self.shader {
+            Some(s) => asciimural_core::asc::resolve_values(&s.params, config.params_for(spec)).0,
+            None => Vec::new(),
         }
     }
 }
@@ -84,12 +106,17 @@ pub enum Command {
 enum Update {
     Link(Link),
     Status(Status),
+    Resources(
+        asciimural_ipc::Resources,
+        Option<asciimural_ipc::ProcessUsage>,
+    ),
     Event(Event),
     Settings {
         toml: String,
         disk_error: Option<String>,
     },
     Library(Vec<Entry>),
+    Active(Entry),
     Failed(String),
 }
 
@@ -97,12 +124,17 @@ enum Update {
 pub struct Remote {
     pub link: Link,
     pub status: Status,
+    pub resources: Option<asciimural_ipc::Resources>,
+    pub app_usage: Option<asciimural_ipc::ProcessUsage>,
+    sampled: Option<std::time::Instant>,
     /// Settings text as last read; edits are applied to it optimistically.
     pub settings: String,
     pub config: Config,
     /// Why the file on disk isn't in use, if it's broken.
     pub disk_error: Option<String>,
     pub library: Vec<Entry>,
+    /// A file selected from the CLI need not be in the library.
+    pub(crate) active: Vec<Entry>,
     /// The last command that failed, for the header.
     pub notice: Option<String>,
     /// Commands sent, kept only without a background thread (tests).
@@ -148,6 +180,9 @@ impl Remote {
     fn empty() -> Remote {
         Remote {
             link: Link::Connecting,
+            resources: None,
+            app_usage: None,
+            sampled: None,
             status: Status {
                 paused: false,
                 screens: Vec::new(),
@@ -156,6 +191,7 @@ impl Remote {
             config: Config::default(),
             disk_error: None,
             library: Vec::new(),
+            active: Vec::new(),
             notice: None,
             sent: Vec::new(),
             tx: None,
@@ -174,17 +210,38 @@ impl Remote {
                 Update::Link(link) => {
                     if link != Link::Up {
                         self.status.screens.clear();
+                        self.active.clear();
+                        self.resources = None;
+                        self.sampled = None;
                         self.status.paused = false;
                     }
                     self.link = link;
                 }
                 Update::Status(status) => self.status = status,
+                Update::Resources(resources, app) => {
+                    self.resources = Some(resources);
+                    self.app_usage = app;
+                }
                 Update::Event(event) => self.event(event),
                 Update::Settings { toml, disk_error } => self.set_settings(toml, disk_error),
                 Update::Library(entries) => self.library = entries,
+                Update::Active(entry) => {
+                    if let Some(old) = self.library.iter_mut().find(|e| e.spec == entry.spec) {
+                        *old = entry.clone();
+                    }
+                    self.active.retain(|e| e.spec != entry.spec);
+                    self.active.push(entry);
+                }
                 Update::Failed(message) => self.notice = Some(message),
             }
         }
+        self.active.retain(|entry| {
+            self.status.screens.iter().any(|s| {
+                s.wallpaper
+                    .as_ref()
+                    .is_some_and(|w| w.selection == entry.spec)
+            })
+        });
     }
 
     fn set_settings(&mut self, toml: String, disk_error: Option<String>) {
@@ -249,11 +306,26 @@ impl Remote {
         }
     }
 
+    /// Called only from the visible Settings tab. Sample off the UI thread;
+    /// polling must not clear an unrelated command error or change test state.
+    pub fn refresh_resources(&mut self, ctx: &egui::Context) {
+        if let Some(tx) = &self.tx
+            && self.is_up()
+        {
+            if self.sampled.is_none_or(|t| t.elapsed() >= RETRY) {
+                self.sampled = Some(std::time::Instant::now());
+                let _ = tx.send(Command::Request(Request::Resources));
+            }
+            ctx.request_repaint_after(RETRY.saturating_sub(self.sampled.unwrap().elapsed()));
+        }
+    }
+
     pub fn is_up(&self) -> bool {
         self.link == Link::Up
     }
 }
 
+#[derive(Clone)]
 struct Notify {
     tx: mpsc::Sender<Update>,
     ctx: egui::Context,
@@ -279,7 +351,8 @@ fn worker(
         .build()
         .map_err(|e| format!("can't start: {e}"))?;
     let endpoint = Endpoint::current().map_err(|e| format!("no IPC endpoint: {e}"))?;
-    let loader = Loader::default();
+    let loader = Loader::start(notify.clone())?;
+    let mut meter = asciimural_daemon::ProcessMeter::default();
     runtime.block_on(async {
         let mut listed_locally = false;
         loop {
@@ -291,7 +364,10 @@ fn worker(
                 Ok((status, mut events)) => {
                     listed_locally = false;
                     notify.send(Update::Link(Link::Up));
-                    notify.send(Update::Status(status));
+                    notify.send(Update::Status(status.clone()));
+                    for w in status.screens.into_iter().filter_map(|s| s.wallpaper) {
+                        active(&endpoint, &loader, w).await;
+                    }
                     fetch_settings(&endpoint, notify).await;
                     list(&endpoint, notify, &loader).await;
                     loop {
@@ -301,11 +377,23 @@ fn worker(
                                     if matches!(event, Event::SettingsChanged { .. }) {
                                         fetch_settings(&endpoint, notify).await;
                                     }
-                                    notify.send(Update::Event(event));
+                                    if let Event::WallpaperChanged {id, wallpaper} = event {
+                                        notify.send(Update::Event(Event::WallpaperChanged { id, wallpaper: wallpaper.clone() }));
+                                        active(&endpoint, &loader, wallpaper).await;
+                                    } else {
+                                        notify.send(Update::Event(event));
+                                    }
                                 }
                                 Err(_) => break,
                             },
                             command = commands.recv() => match command {
+                                Some(Command::Request(Request::Resources)) => {
+                                    use asciimural_platform::process;
+                                    if let Ok(Response::Resources { resources }) = request(&endpoint, Request::Resources).await {
+                                        let app = process::process(process::own_pid()).map(|p| meter.sample(&p));
+                                        notify.send(Update::Resources(resources, app));
+                                    }
+                                }
                                 Some(command) => run(&endpoint, notify, &loader, command).await,
                                 None => return,
                             },
@@ -349,6 +437,24 @@ fn describe(e: &ClientError) -> String {
         ClientError::Connect(_) => "not running".into(),
         other => other.to_string(),
     }
+}
+
+/// Loads the preview of a wallpaper on screen: the version the daemon
+/// shows, which the file may no longer hold (a later save failed, or was
+/// saved again since).
+async fn active(endpoint: &Endpoint, loader: &Loader, w: asciimural_ipc::WallpaperStatus) {
+    if !Loader::previews(&w) {
+        return;
+    }
+    let source = Request::Source {
+        wallpaper: w.selection.clone(),
+    };
+    let text = match request(endpoint, source).await {
+        Ok(Response::Source { text }) => Some(text),
+        // Too large to send, or an older daemon: read the file.
+        _ => None,
+    };
+    loader.active(w, text);
 }
 
 async fn request(endpoint: &Endpoint, request: Request) -> Result<Response, ClientError> {
@@ -419,7 +525,7 @@ async fn fetch_settings(endpoint: &Endpoint, notify: &Notify) {
 
 async fn list(endpoint: &Endpoint, notify: &Notify, loader: &Loader) {
     match request(endpoint, Request::List).await {
-        Ok(Response::Library { wallpapers }) => loader.load(wallpapers, notify),
+        Ok(Response::Library { wallpapers }) => loader.send(Load::Library(wallpapers)),
         Ok(_) => {}
         Err(e) => notify.send(Update::Failed(format!("can't list wallpapers: {e}"))),
     }
@@ -430,7 +536,7 @@ fn list_locally(notify: &Notify, loader: &Loader) {
         .map_err(|e| e.to_string())
         .and_then(|dir| asciimural_daemon::library(&dir).map_err(|e| e.to_string()));
     match entries {
-        Ok(entries) => loader.load(entries, notify),
+        Ok(entries) => loader.send(Load::Library(entries)),
         Err(e) => notify.send(Update::Failed(format!("can't list wallpapers: {e}"))),
     }
 }
@@ -446,41 +552,92 @@ fn read_settings_locally(notify: &Notify) {
     }
 }
 
-/// Loads library wallpapers and compiles scripts on its own thread.
-#[derive(Default)]
-struct Loader {
-    engine: Arc<Mutex<Option<Engine>>>,
+/// One worker keeps expensive compiles off the IPC thread and delivers
+/// repeated saves of the same wallpaper in order.
+struct Loader(mpsc::Sender<Load>);
+
+enum Load {
+    Library(Vec<LibraryEntry>),
+    /// A wallpaper on screen, with the text the daemon shows if known.
+    Active(LibraryEntry, Option<String>),
 }
 
 impl Loader {
-    fn load(&self, entries: Vec<LibraryEntry>, notify: &Notify) {
-        let engine = self.engine.clone();
-        let (tx, ctx) = (notify.tx.clone(), notify.ctx.clone());
-        let _ = std::thread::Builder::new()
+    fn start(notify: Notify) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
             .name("library".into())
             .spawn(move || {
-                let notify = Notify { tx, ctx };
-                let mut loaded = Vec::new();
-                for e in entries {
-                    match load(&e, &engine) {
-                        Ok(entry) => loaded.push(entry),
-                        Err(message) => log::warn!("{}: {message}", e.wallpaper),
+                let mut engine = None;
+                for job in rx {
+                    let mut read =
+                        |e: LibraryEntry, text: Option<&str>| match load(&e, text, &mut engine) {
+                            Ok(entry) => Some(entry),
+                            Err(message) => {
+                                log::warn!("{}: {message}", e.wallpaper);
+                                None
+                            }
+                        };
+                    match job {
+                        Load::Library(entries) => {
+                            notify.send(Update::Library(
+                                entries.into_iter().filter_map(|e| read(e, None)).collect(),
+                            ));
+                        }
+                        Load::Active(e, text) => {
+                            if let Some(entry) = read(e, text.as_deref()) {
+                                notify.send(Update::Active(entry));
+                            }
+                        }
                     }
                 }
-                notify.send(Update::Library(loaded));
-            });
+            })
+            .map_err(|e| format!("can't start wallpaper loader: {e}"))?;
+        Ok(Self(tx))
+    }
+
+    fn send(&self, job: Load) {
+        let _ = self.0.send(job);
+    }
+
+    /// Whether `w` gets a preview of its own: not the error wallpaper (its
+    /// last good preview stays) and not a built-in (the library has it).
+    fn previews(w: &asciimural_ipc::WallpaperStatus) -> bool {
+        !w.error && !builtin::names().any(|n| n == w.selection)
+    }
+
+    /// Loads the preview of `w` from `text`, or from its file.
+    fn active(&self, w: asciimural_ipc::WallpaperStatus, text: Option<String>) {
+        if !Self::previews(&w) {
+            return;
+        }
+        self.send(Load::Active(
+            LibraryEntry {
+                name: w.name,
+                wallpaper: w.selection,
+                builtin: false,
+            },
+            text,
+        ));
     }
 }
 
-fn load(e: &LibraryEntry, engine: &Mutex<Option<Engine>>) -> Result<Entry, String> {
+fn load(
+    e: &LibraryEntry,
+    text: Option<&str>,
+    engine: &mut Option<Engine>,
+) -> Result<Entry, String> {
     let wallpaper = if e.builtin {
         builtin::get(&e.wallpaper).ok_or("unknown built-in")?
+    } else if let Some(text) = text {
+        Wallpaper::parse(text)
+            .map_err(|err| err.to_string())?
+            .wallpaper
     } else {
         asciimural_daemon::load_wallpaper(&e.wallpaper)?
     };
     let program = match &wallpaper.content {
         Content::Script(s) => {
-            let mut engine = engine.lock().unwrap_or_else(|p| p.into_inner());
             if engine.is_none() {
                 *engine = Some(Engine::new().map_err(|e| e.to_string())?);
             }
@@ -489,11 +646,18 @@ fn load(e: &LibraryEntry, engine: &Mutex<Option<Engine>>) -> Result<Entry, Strin
         }
         _ => None,
     };
+    let shader = match &wallpaper.content {
+        Content::Shader(_) => Some(Arc::new(
+            asciimural_shader::Program::compile(&wallpaper).map_err(|e| e.to_string())?,
+        )),
+        _ => None,
+    };
     Ok(Entry::with_program(
         e.wallpaper.clone(),
         e.builtin,
         wallpaper,
         program,
+        shader,
     ))
 }
 
@@ -513,11 +677,13 @@ pub fn import(paths: &[PathBuf], dir: &Path) -> Result<usize, String> {
             ));
         }
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Wallpaper::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let parsed = Wallpaper::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         let canonical = |p: &Path| std::fs::canonicalize(p).ok();
         if path.parent().and_then(canonical) == canonical(dir) {
             continue;
         }
+        asciimural_daemon::budget::validate(&parsed.wallpaper)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         let stem = path
             .file_stem()
             .unwrap_or_default()
@@ -538,6 +704,61 @@ pub fn import(paths: &[PathBuf], dir: &Path) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_preview_shows_the_version_the_daemon_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outside-library.asc");
+        let (tx, rx) = mpsc::channel();
+        let loader = Loader::start(Notify {
+            tx,
+            ctx: egui::Context::default(),
+        })
+        .unwrap();
+        let mut status = asciimural_ipc::WallpaperStatus {
+            selection: path.to_string_lossy().into_owned(),
+            name: "Plasma".into(),
+            kind: Some("shader".into()),
+            error: false,
+            warning: None,
+        };
+        let source = include_str!("../../../examples/shaders/plasma.asc");
+        let read = || {
+            let Update::Active(e) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                panic!("expected an active preview")
+            };
+            e
+        };
+        std::fs::write(&path, source).unwrap();
+        loader.active(status.clone(), None);
+        let first = read();
+        assert!(first.shader.is_some());
+        // The daemon kept an accepted version while the file moved on to
+        // a broken one: the preview follows the daemon, warning or not.
+        let accepted = format!("{source}\n// accepted\n");
+        std::fs::write(&path, "broken").unwrap();
+        status.warning = Some("the saved file can't be shown".into());
+        loader.active(status.clone(), Some(accepted.clone()));
+        let second = read();
+        assert_eq!(first.spec, second.spec);
+        assert!(
+            second
+                .wallpaper
+                .shader()
+                .unwrap()
+                .source
+                .contains("// accepted")
+        );
+        // The error wallpaper leaves the last good preview alone.
+        status.error = true;
+        loader.active(status, Some(accepted));
+        // A job on the same queue acts as a barrier.
+        loader.send(Load::Library(Vec::new()));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Update::Library(_))
+        ));
+    }
 
     #[test]
     fn import_copies_valid_wallpapers_without_overwriting() {

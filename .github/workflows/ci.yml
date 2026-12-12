@@ -52,7 +52,19 @@ jobs:
         env:
           ASCIIMURAL_REQUIRE_GPU_TEST: '1'
           WGPU_BACKEND: vulkan
-        run: cargo test -p asciimural-render-gpu
+        run: |
+          cargo test -p asciimural-render-gpu -p asciimural-shader
+          cargo test -p asciimural --test script_goldens
+
+      - name: Check shader gallery on lavapipe
+        if: runner.os == 'Linux'
+        env:
+          WGPU_BACKEND: vulkan
+        run: |
+          cargo build --locked --release -p asciimural
+          for file in examples/shaders/*.asc; do
+            target/release/asciimural check "$file" --adapter software --out "target/gallery/$(basename "$file" .asc)"
+          done
 
       - name: Build the sdk for wasm32
         run: cargo build -p asciimural-sdk --target wasm32-unknown-unknown

@@ -30,14 +30,15 @@ are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
 |---|---|---|
 | `core` | | grid, cells, `.asc` reader/writer, fill/fit layout, effects. Pure functions, no I/O. |
 | `render-cpu` | core | grid → RGBA pixels with fontdue and a glyph cache |
-| `render-gpu` | core, render-cpu (font) | grid → GPU texture with wgpu: glyph atlas + one instance per cell |
+| `shader` | core | generates and validates WGSL, runs compute on hardware or software, optionally reads cells back |
+| `render-gpu` | core, shader, render-cpu (font) | grid → GPU texture with wgpu: glyph atlas + one instance per cell |
 | `script` | core, sdk | loads a script's WASM module in wasmtime and calls it each frame |
 | `sdk` | | the script author's API; builds for `wasm32-unknown-unknown` |
 | `ipc` | | request/response/event types, line framing and local transport |
-| `platform` | core, sdk, render-cpu/gpu | draws and presents frames for each desktop backend, behind `cfg` |
-| `daemon` | core, render-cpu (font metrics), script, ipc, platform | the background process |
-| `ui` | core, daemon (scenes, library), render-cpu, script, ipc | the egui app; previews run the daemon's scene code (ADR 0023) |
-| `cli` | core, daemon, ipc, ui, render-cpu, script | argument parsing (clap) and commands |
+| `platform` | core, shader, sdk, render-cpu/gpu | draws and presents frames for each desktop backend, behind `cfg` |
+| `daemon` | core, shader, render-cpu (font metrics), script, ipc, platform | the background process |
+| `ui` | core, daemon (scenes, library), platform, render-cpu, script, shader, ipc | the egui app; previews run the daemon's scene code (ADR 0023) |
+| `cli` | core, daemon, platform, ipc, ui, render-cpu, script, shader | argument parsing (clap) and commands |
 | `asciimural` | cli | `main()` |
 
 ## Data flow
@@ -54,7 +55,7 @@ are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
    list of frames, or a WASM module.
 2. **Grid.** Static and frames art keeps its own grid; `core::layout`
    scales the character size so it covers the screen (fill) or fits on it
-   (fit), centered. Scripts get a grid that covers the screen at the user's
+   (fit), centered. Scripts and shaders get a grid that covers the screen at the user's
    character size and draw directly into it.
 3. **Effects.** Glow, ripple and lens are pure functions
    `(grid, input state, time) → grid`, so they work on every kind and every
@@ -80,7 +81,7 @@ The daemon implements `asciimural_platform::Host`, and the backend calls it:
   scenes or apply a runtime flag. IPC accept, reads, writes, library scans,
   and settings/scene preparation do not run on the compositor thread.
 
-The backend follows the daemon's `renderer` setting. In `auto`, every output
+The backend follows the daemon's `renderer` setting. In `auto`, a shader starts on the GPU; other art
 starts on the CPU and moves to the GPU only when CPU drawing gets expensive,
 then back after 30 idle seconds (ADR 0021). A GPU surface failure switches
 that output to the CPU; device failure switches every output using that
@@ -93,7 +94,8 @@ has arrived). The daemon keeps one `View` per screen (wallpaper prepared with
 that screen's colors, mouse tracker, timing) in `crates/daemon/src/scene.rs`.
 
 The app's previews use the daemon's own `scene::View` and the CPU renderer,
-so a preview is exactly what the wallpaper will look like (ADR 0023).
+with one offscreen compute device and private shader memory for each preview
+(ADR 0023).
 
 ## Frame scheduling and saving resources
 
@@ -114,7 +116,7 @@ the screen drops back to the wallpaper's own rate (`core::input::Tracker`).
   Status includes each screen's place in the desktop layout, for the app's
   screen diagram.
   Events (pushed to the app): screen, wallpaper, renderer, playback, settings,
-  and fps changes. See the [version 1 wire contract](docs/ipc.md).
+  and fps changes. See the [version 2 wire contract](docs/ipc.md).
 
 ## Config
 
@@ -123,6 +125,20 @@ the screen drops back to the wallpaper's own rate (`core::input::Tracker`).
 - The daemon watches the file and applies changes live. The app and CLI
   change settings by asking the daemon, which writes the file.
 - A broken file is reported and the last good config stays in use.
+
+## Shader host
+
+The format reader checks the container; `shader::Program` generates the
+ABI 1 prelude and validates the whole module with naga. Each screen owns a
+`Runner` and optionally two state buffers. A new program or grid clears
+both. On hardware, a second compute pass finishes colors and mouse effects
+and writes instances directly to the renderer. Software and PNG paths
+read cells back and use the CPU renderer. See [shader API](docs/shader-api.md).
+
+The control thread watches active files and prepares new views after a
+200 ms debounce. A failed parse or compile keeps the last good view.
+`Live` supplies IPC resource snapshots without drawing; the per-screen
+meter drives warnings and fps reductions. See [performance](docs/performance.md).
 
 ## Script host
 

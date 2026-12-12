@@ -22,7 +22,7 @@ fn command(dir: &Path) -> Command {
 async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
     let dir = tempfile::tempdir().unwrap();
     let wallpaper_path = dir.path().join("relative.asc");
-    fs::write(&wallpaper_path, "").unwrap();
+    fs::write(&wallpaper_path, include_str!("../../../examples/moon.asc")).unwrap();
     let missing = command(dir.path()).arg("status").output().unwrap();
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("start it with `asciimural daemon`"));
@@ -52,7 +52,12 @@ async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
             .unwrap();
         let RequestFrame { request, id, .. } = RequestFrame::decode(&line).unwrap();
         let response = match (args[0], request) {
-            ("set", Request::Set { wallpaper, screen }) => {
+            (
+                "set",
+                Request::Set {
+                    wallpaper, screen, ..
+                },
+            ) => {
                 assert_eq!(screen.as_deref(), Some("DP-1"));
                 // The CLI resolves relative paths against its own directory.
                 // The OS may return the physical path for a symlinked cwd.
@@ -92,10 +97,13 @@ async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
                             selection: "moon".into(),
                             name: "moon".into(),
                             error: false,
+                            kind: Some("static".into()),
+                            warning: None,
                         }),
                         renderer: Some(Renderer::Cpu),
                         covered: false,
                         fps: 0.0,
+                        heavy: None,
                     }],
                 },
             },

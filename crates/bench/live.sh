@@ -87,6 +87,8 @@ for r in auto cpu gpu; do
   run "fire.asc frames 12fps ($r)" "$r" fire
   run "script fire 30fps @12px ($r)" "$r" "$ex/scripts/fire.asc"
   run "script planet 30fps @12px ($r)" "$r" "$ex/scripts/planet.asc"
+  run "shader fire 30fps @12px ($r)" "$r" "$ex/shaders/fire.asc"
+  run "shader planet 30fps @12px ($r)" "$r" "$ex/shaders/planet.asc"
   run "script planet 60fps @6px ($r)" "$r" "$ex/scripts/planet.asc" \
     $'character_size = 6\nfps = 60'
 done

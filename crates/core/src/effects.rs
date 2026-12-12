@@ -137,6 +137,13 @@ const DENSITY_INDEX: [u8; 128] = {
     table
 };
 
+/// The density table for ports of these effects (the GPU's): for each
+/// ASCII code, its position in the density order or 255, and the last
+/// position. A character's ink is `position / last`.
+pub fn density_table() -> ([u8; 128], usize) {
+    (DENSITY_INDEX, DENSITY.len() - 1)
+}
+
 /// How much ink `ch` has, 0 to 1, if it is in [`DENSITY`].
 fn density(ch: char) -> Option<f32> {
     let i = *DENSITY_INDEX.get(ch as usize)?;

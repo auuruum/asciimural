@@ -81,7 +81,14 @@ impl Desktop {
                             return false;
                         }
                         // One duplicate is displayed but not submitted.
-                        host.shown(id, now, i != 0);
+                        host.shown(
+                            id,
+                            now,
+                            asciimural_platform::Drawn {
+                                presented: i != 0,
+                                ..Default::default()
+                            },
+                        );
                     }
                     true
                 }) {
@@ -160,11 +167,19 @@ async fn library_selection_next_and_live_settings_preserve_hand_edits() {
             .iter()
             .map(|w| w.name.as_str())
             .collect::<Vec<_>>(),
-        ["fire", "moon", "donut", "Nébuleuse"]
+        [
+            "fire",
+            "moon",
+            "donut",
+            "fire-shader",
+            "planet",
+            "Nébuleuse"
+        ]
     );
     let set = |wallpaper: &str, screen: &str| Request::Set {
         wallpaper: wallpaper.into(),
         screen: Some(screen.into()),
+        checked: None,
     };
     rejected(&mut client, set("moon", "DP-404"), ErrorCode::UnknownScreen).await;
     rejected(
@@ -264,6 +279,104 @@ async fn library_selection_next_and_live_settings_preserve_hand_edits() {
 }
 
 #[tokio::test]
+async fn saving_an_active_file_keeps_the_last_good_version_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.asc");
+    let source = include_str!("../../../examples/shaders/plasma.asc");
+    fs::write(&path, source).unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        format!(
+            "[system]\ntray = false\n[screens.default]\nwallpaper = '{}'\n",
+            path.display()
+        ),
+    )
+    .unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| host.screen(&screen(1)));
+    desktop.draw(1, 1).await;
+    let (initial, mut sub) = desktop.connect().await.subscribe().await.unwrap();
+    let w = initial.screens[0].wallpaper.as_ref().unwrap();
+    assert_eq!(w.kind.as_deref(), Some("shader"));
+    let current = || {
+        desktop.call(|host| {
+            host.view_mut(1)
+                .unwrap()
+                .wallpaper
+                .shader()
+                .unwrap()
+                .clone()
+        })
+    };
+    let old = current();
+
+    // Replace the file like an editor, then repair it in place. The watch
+    // must survive the replacement and see writes to the new file.
+    let draft = dir.path().join("live.asc.tmp");
+    fs::write(&draft, source.replace("fn cell", "fn invalid")).unwrap();
+    fs::rename(draft, &path).unwrap();
+    eprintln!("waiting for the invalid shader warning after replacement");
+    event(&mut sub, |e| {
+        matches!(e, Event::WallpaperChanged { id: 1, wallpaper }
+            if wallpaper.warning.is_some() && !wallpaper.error)
+    })
+    .await;
+    assert!(Arc::ptr_eq(&old, &current()));
+    // Clients previewing it get the version on screen, not the file.
+    let mut client = desktop.connect().await;
+    let spec = path.display().to_string();
+    let Response::Source { text } = client
+        .request(Request::Source {
+            wallpaper: spec.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected the source")
+    };
+    assert_eq!(text, source);
+    rejected(
+        &mut client,
+        Request::Source {
+            wallpaper: "moon".into(),
+        },
+        ErrorCode::Unavailable,
+    )
+    .await;
+
+    fs::write(&path, source).unwrap();
+    eprintln!("waiting for the warning to clear after an in-place repair");
+    event(&mut sub, |e| {
+        matches!(e, Event::WallpaperChanged { id: 1, wallpaper }
+            if wallpaper.warning.is_none() && !wallpaper.error)
+    })
+    .await;
+    assert!(!Arc::ptr_eq(&old, &current()));
+}
+
+#[tokio::test]
+async fn set_refuses_a_file_changed_since_it_was_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("checked.asc");
+    let source = include_str!("../../../examples/shaders/plasma.asc");
+    fs::write(&path, source).unwrap();
+    fs::write(dir.path().join("config.toml"), "[system]\ntray = false\n").unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| host.screen(&screen(1)));
+    let mut client = desktop.connect().await;
+    let set = |checked: &str| Request::Set {
+        wallpaper: path.display().to_string(),
+        screen: None,
+        checked: Some(checked.into()),
+    };
+    let measured = crate::revision(source);
+    fs::write(&path, format!("{source}\n// saved after the check\n")).unwrap();
+    rejected(&mut client, set(&measured), ErrorCode::InvalidWallpaper).await;
+    fs::write(&path, source).unwrap();
+    ok(&mut client, set(&measured)).await;
+}
+
+#[tokio::test]
 async fn inline_screen_settings_can_be_patched_without_reformatting_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -280,6 +393,7 @@ async fn inline_screen_settings_can_be_patched_without_reformatting_the_file() {
         Request::Set {
             wallpaper: "moon".into(),
             screen: Some("DP-1".into()),
+            checked: None,
         },
     )
     .await;
@@ -351,6 +465,14 @@ async fn status_observes_presentations_and_subscribers_can_reconnect() {
     .await;
     let mut client = desktop.connect().await;
     let current = status(&mut client).await;
+    let Response::Resources { resources } = client.request(Request::Resources).await.unwrap()
+    else {
+        panic!("missing resources");
+    };
+    assert_eq!(resources.daemon.pid, std::process::id());
+    assert_eq!(resources.screens.len(), 2);
+    assert_eq!(resources.screens[0].wallpaper, current.screens[0].wallpaper);
+    assert_eq!(resources.screens[1].renderer, Some(Renderer::Gpu));
     assert_eq!(
         current.screens[0].wallpaper.as_ref().unwrap().selection,
         "fire"
@@ -446,12 +568,12 @@ async fn protocol_errors_and_partial_clients_do_not_stop_the_service() {
             Some(14),
         ),
         (
-            b"{\"version\":1,\"id\":15,\"request\":\"unknown\"}\n",
+            b"{\"version\":2,\"id\":15,\"request\":\"unknown\"}\n",
             ErrorCode::Protocol,
             Some(15),
         ),
         (
-            b"{\"version\":1,\"id\":16,\"request\":\"status\",\"ignored\":\"\xff\"}\n",
+            b"{\"version\":2,\"id\":16,\"request\":\"status\",\"ignored\":\"\xff\"}\n",
             ErrorCode::Protocol,
             None,
         ),
@@ -466,12 +588,12 @@ async fn protocol_errors_and_partial_clients_do_not_stop_the_service() {
             id: got,
             message,
         } = serde_json::from_slice(&reply).unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, asciimural_ipc::PROTOCOL_VERSION);
         assert_eq!(got, id);
         assert!(matches!(message, Message::Error { error } if error.code == code));
     }
     let mut partial = desktop.endpoint.connect().await.unwrap();
-    partial.write_all(b"{\"version\":1,").await.unwrap();
+    partial.write_all(b"{\"version\":2,").await.unwrap();
     assert!(
         status(&mut desktop.connect().await)
             .await
@@ -480,7 +602,7 @@ async fn protocol_errors_and_partial_clients_do_not_stop_the_service() {
     );
     partial
         .write_all(
-            b"\"id\":1,\"request\":\"status\"}\n{\"version\":1,\"id\":2,\"request\":\"status\"}\n",
+            b"\"id\":1,\"request\":\"status\"}\n{\"version\":2,\"id\":2,\"request\":\"status\"}\n",
         )
         .await
         .unwrap();

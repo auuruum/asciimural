@@ -4,7 +4,11 @@ use asciimural_ipc::{Client, Endpoint, Renderer, Request, Response};
 
 use crate::BoxError;
 
-pub(crate) fn set(mut wallpaper: String, screen: Option<String>) -> Result<Request, BoxError> {
+pub(crate) fn set(
+    mut wallpaper: String,
+    screen: Option<String>,
+    force: bool,
+) -> Result<Request, BoxError> {
     let path = Path::new(&wallpaper);
     if !wallpaper.starts_with("~/")
         && (wallpaper.contains(['/', '\\'])
@@ -18,7 +22,21 @@ pub(crate) fn set(mut wallpaper: String, screen: Option<String>) -> Result<Reque
             .into_string()
             .map_err(|_| "wallpaper path is not UTF-8")?;
     }
-    Ok(Request::Set { wallpaper, screen })
+    let mut checked = None;
+    if !force {
+        wallpaper = asciimural_daemon::resolve(wallpaper, &asciimural_daemon::library_dir()?)?;
+        let source = asciimural_daemon::load_source(&wallpaper)?;
+        asciimural_daemon::budget::validate(&source.wallpaper).map_err(|e| {
+            format!("{wallpaper}: {e}. Run `asciimural check` for details, or add --force to skip the cost check")
+        })?;
+        // The daemon reads the file again: it must be the version measured.
+        checked = source.revision();
+    }
+    Ok(Request::Set {
+        wallpaper,
+        screen,
+        checked,
+    })
 }
 
 pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
@@ -30,7 +48,8 @@ pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
     let response =
         runtime.block_on(async { Client::connect(&endpoint).await?.request(request).await })?;
     match response {
-        Response::Ok => (),
+        // The CLI never asks for a wallpaper's source.
+        Response::Ok | Response::Source { .. } => (),
         Response::Library { wallpapers } => {
             for wallpaper in wallpapers {
                 if wallpaper.builtin {
@@ -55,6 +74,7 @@ pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
                     Some(Renderer::Gpu) => "gpu",
                     None => "no active renderer",
                 };
+                let warning = screen.wallpaper.as_ref().and_then(|w| w.warning.clone());
                 let wallpaper = match screen.wallpaper {
                     Some(w) if w.name == w.selection => w.name.escape_debug().to_string(),
                     Some(w) => {
@@ -70,9 +90,17 @@ pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
                     screen.fps,
                     if screen.covered { " (covered)" } else { "" }
                 );
+                if let Some(h) = screen.heavy {
+                    println!("  heavy: {}", h.detail.escape_debug());
+                }
+                if let Some(w) = warning {
+                    println!("  warning: {}", w.escape_debug());
+                }
             }
         }
-        Response::Settings { .. } => return Err("unexpected settings reply from daemon".into()),
+        Response::Settings { .. } | Response::Resources { .. } => {
+            return Err("unexpected reply from daemon".into());
+        }
     }
     Ok(())
 }

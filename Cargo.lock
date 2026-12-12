@@ -299,6 +299,7 @@ dependencies = [
  "asciimural-cli",
  "asciimural-ipc",
  "png",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
@@ -322,10 +323,13 @@ dependencies = [
  "asciimural-core",
  "asciimural-daemon",
  "asciimural-ipc",
+ "asciimural-platform",
  "asciimural-render-cpu",
  "asciimural-script",
+ "asciimural-shader",
  "asciimural-ui",
  "clap",
+ "directories",
  "serde_json",
  "tempfile",
  "tokio",
@@ -350,6 +354,7 @@ dependencies = [
  "asciimural-platform",
  "asciimural-render-cpu",
  "asciimural-script",
+ "asciimural-shader",
  "directories",
  "env_logger",
  "ksni",
@@ -386,15 +391,19 @@ dependencies = [
  "asciimural-render-cpu",
  "asciimural-render-gpu",
  "asciimural-sdk",
+ "asciimural-shader",
+ "libc",
  "log",
  "pollster",
  "raw-window-handle",
  "serde_json",
  "smithay-client-toolkit 0.21.1",
+ "tokio",
  "wayland-client",
  "wayland-protocols-wlr",
  "wgpu",
  "xkbcommon",
+ "zbus",
 ]
 
 [[package]]
@@ -412,6 +421,7 @@ version = "0.0.0"
 dependencies = [
  "asciimural-core",
  "asciimural-render-cpu",
+ "asciimural-shader",
  "bytemuck",
  "pollster",
  "wgpu",
@@ -433,6 +443,18 @@ name = "asciimural-sdk"
 version = "0.0.0"
 
 [[package]]
+name = "asciimural-shader"
+version = "0.0.0"
+dependencies = [
+ "asciimural-core",
+ "asciimural-sdk",
+ "bytemuck",
+ "naga",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "asciimural-ui"
 version = "0.0.0"
 dependencies = [
@@ -442,6 +464,7 @@ dependencies = [
  "asciimural-platform",
  "asciimural-render-cpu",
  "asciimural-script",
+ "asciimural-shader",
  "directories",
  "eframe",
  "egui",

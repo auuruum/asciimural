@@ -9,11 +9,12 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub use asciimural_core::config::{MouseMode, RendererMode};
 use asciimural_core::{Grid, Placement, Rgb};
 pub use asciimural_sdk::{Button, Key};
+pub use asciimural_shader::ShaderFrame;
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod gnome;
@@ -21,7 +22,9 @@ pub mod gnome;
 mod hyprland;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod notify;
 pub mod power;
+pub mod process;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod wayland;
 #[cfg(windows)]
@@ -158,9 +161,47 @@ impl fmt::Debug for Waker {
 
 /// A wallpaper frame ready to draw, after scripts, layout and effects.
 pub struct Frame<'a> {
-    pub grid: &'a Grid,
+    pub picture: Picture<'a>,
     pub placement: Placement,
     pub background: Rgb,
+}
+
+/// What a frame shows.
+pub enum Picture<'a> {
+    /// Cells ready to draw (static, frames and scripts).
+    Grid(&'a Grid),
+    /// A shader still to run: on the GPU it never leaves the GPU; on the
+    /// CPU the backend runs it on the software adapter first.
+    Shader(ShaderFrame<'a>),
+}
+
+/// What drawing one frame cost, reported with [`Host::shown`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Drawn {
+    /// The frame reached the screen; `false` if the screen already showed
+    /// it and the backend skipped the duplicate.
+    pub presented: bool,
+    /// CPU time of the whole process while preparing and drawing it.
+    pub cpu: Duration,
+    /// GPU time of a recent shader frame on this screen, when the GPU can
+    /// measure it.
+    pub gpu: Option<Duration>,
+    /// The shader ran on the software adapter.
+    pub software: bool,
+    /// Bytes of video memory this screen holds (its swapchain, buffers and
+    /// shader state; the shared glyph atlas is in [`Adapters`]).
+    pub video_memory: u64,
+}
+
+/// The GPU devices the backend has open.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Adapters {
+    /// The hardware GPU, by name and API, when a screen uses it.
+    pub gpu: Option<String>,
+    /// Video memory the GPU renderer holds for all screens (glyph atlas).
+    pub gpu_memory: u64,
+    /// The software adapter, when a shader runs on the CPU.
+    pub software: Option<String>,
 }
 
 /// A screen's selected presentation path, not its renderer preference.
@@ -179,7 +220,14 @@ pub trait Host {
     fn woken(&mut self);
     /// How the backend should handle the mouse. Read after every call.
     fn mouse_mode(&self) -> MouseMode;
-    fn renderer_mode(&self) -> RendererMode;
+    /// The renderer setting for this screen.
+    fn renderer_mode(&self, id: ScreenId) -> RendererMode;
+    /// The screen shows a shader wallpaper: with `auto` it starts on the
+    /// GPU, and on the CPU it runs on the software adapter.
+    fn shows_shader(&self, id: ScreenId) -> bool;
+    /// The shader can't run on this screen (no software adapter, or the GPU
+    /// rejected it); show `message` instead.
+    fn shader_failed(&mut self, id: ScreenId, message: &str);
     /// A presentation path was selected, or cleared while it is being replaced.
     fn renderer_changed(&mut self, id: ScreenId, renderer: Option<ActiveRenderer>);
     /// Request a fresh frame, e.g. after changing the presentation path.
@@ -197,9 +245,10 @@ pub trait Host {
     fn next_frame(&mut self, id: ScreenId, now: Instant) -> Option<Instant>;
     /// Prepares the frame to present on this screen.
     fn frame(&mut self, id: ScreenId, now: Instant) -> Option<Frame<'_>>;
-    /// The frame is now shown; `presented` is false if its pixels were already
-    /// on the surface and the backend skipped submitting a duplicate.
-    fn shown(&mut self, id: ScreenId, now: Instant, presented: bool);
+    /// The devices in use changed.
+    fn adapters(&mut self, adapters: Adapters);
+    /// The frame is now shown, and what it cost.
+    fn shown(&mut self, id: ScreenId, now: Instant, drawn: Drawn);
 }
 
 /// Runs the wallpaper with the backend for the current desktop until an

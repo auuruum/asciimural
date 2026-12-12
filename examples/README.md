@@ -19,6 +19,21 @@ Render one to a picture:
 asciimural render examples/fire.asc --out fire.png --size 1920x1080 --time 1.5 --fit fit
 ```
 
+## Shader wallpapers
+
+[Plasma](shaders/plasma.asc) introduces positions, mouse and parameters.
+[Rain](shaders/rain.asc), [Stars](shaders/stars.asc) and [Tunnel](shaders/tunnel.asc)
+use custom ramps, parallax and periodic noise. [Life](shaders/life.asc)
+and [Ripples](shaders/ripples.asc) retain state between frames.
+[Fire](shaders/fire.asc) and [Planet](shaders/planet.asc) are live ports
+of the scripts below, also built in as `fire-shader` and `planet`.
+
+```sh
+asciimural check examples/shaders/life.asc --out /tmp/life-check
+```
+
+See [authoring](../docs/authoring.md) and the [shader API](../docs/shader-api.md).
+
 ## Script wallpapers
 
 | Wallpaper | Source | Interaction |

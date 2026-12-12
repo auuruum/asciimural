@@ -6,8 +6,8 @@ needs, add it here in the same pull request.
 
 ## Mission
 
-asciimural draws live ASCII-art wallpapers (static, frame animations, or Rust
-scripts compiled to WASM) on every monitor, reacting to the mouse. One binary,
+asciimural draws live ASCII-art wallpapers (static, frame animations, WGSL
+shaders or Rust scripts compiled to WASM) on every monitor, reacting to the mouse. One binary,
 `asciimural`, is three things: the background daemon that owns the wallpaper,
 a polished egui app that manages it, and a CLI. Performance comes first.
 
@@ -32,6 +32,7 @@ a polished egui app that manages it, and a CLI. Performance comes first.
 | `core` | grid, cells, `.asc` format, layout, effects (pure: no I/O, no clocks) |
 | `render-cpu` | CPU renderer (fontdue) |
 | `render-gpu` | GPU renderer (wgpu) |
+| `shader` | WGSL prelude, naga validation, compute kernels and readback |
 | `script` | wasmtime host and sandbox |
 | `sdk` | what script authors depend on; must build for `wasm32-unknown-unknown` |
 | `ipc` | daemon ↔ app/CLI messages (versioned JSON lines) |
@@ -129,7 +130,10 @@ Run the first three before every push. The toolchain is pinned in
 - Architecture: `ARCHITECTURE.md`. Wallpaper format: `docs/asc-format.md`.
   Shader wallpapers: `docs/shader-api.md` (ADR 0024; authoring tools for
   agents: ADR 0025). A format or shader API change updates the skill,
-  the gallery and the exam in the same pull request.
+  the gallery and the exam in the same pull request. Refresh embedded copies
+  with `ASCIIMURAL_UPDATE_SKILL=1 cargo test -p asciimural-cli skill`.
+  Shader picture tests use Mesa lavapipe on Linux; require it with
+  `ASCIIMURAL_REQUIRE_GPU_TEST=1 cargo test -p asciimural --test script_goldens`.
 - Design: `docs/design.md` and `docs/design/mockups/`.
 - Performance: `docs/performance.md` (numbers and how to measure:
   `asciimural-bench`, `crates/bench/live.sh`). Re-measure when you touch a

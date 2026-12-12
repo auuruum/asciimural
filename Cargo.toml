@@ -15,6 +15,7 @@ asciimural-core = { path = "crates/core" }
 asciimural-render-cpu = { path = "crates/render-cpu" }
 asciimural-render-gpu = { path = "crates/render-gpu" }
 asciimural-script = { path = "crates/script" }
+asciimural-shader = { path = "crates/shader" }
 asciimural-sdk = { path = "crates/sdk" }
 asciimural-ipc = { path = "crates/ipc" }
 asciimural-platform = { path = "crates/platform" }
@@ -26,6 +27,8 @@ base64 = "0.23"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "wgpu", "wayland", "x11"] }
 egui = "0.38"
 egui_kittest = { version = "0.38", features = ["eframe", "wgpu", "snapshot"] }
+libc = "0.2"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 ksni = { version = "0.3.8", default-features = false, features = ["tokio", "blocking"] }
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4.6", features = ["derive"] }
@@ -41,6 +44,7 @@ wayland-client = "0.31"
 raw-window-handle = "0.6"
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "gles", "metal", "dx12"] }
 pollster = "1"
+naga = { version = "30", features = ["wgsl-in"] }
 xkbcommon = "0.8"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 fontdue = "0.9.5"

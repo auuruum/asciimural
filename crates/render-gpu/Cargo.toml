@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 asciimural-core.workspace = true
 asciimural-render-cpu.workspace = true
+asciimural-shader.workspace = true
 bytemuck.workspace = true
 pollster.workspace = true
 wgpu.workspace = true

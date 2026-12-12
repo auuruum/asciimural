@@ -49,12 +49,30 @@ pub(super) fn write(wp: &Wallpaper) -> Result<String, Problem> {
     if let Content::Script(s) = &wp.content {
         let _ = writeln!(out, "abi = {}", s.abi);
     }
+    if let Content::Shader(s) = &wp.content {
+        let _ = writeln!(out, "abi = {}", s.abi);
+        if !s.ramps.is_empty() {
+            let _ = writeln!(out, "ramps = {}", params::ramps_to_toml(&s.ramps));
+        }
+        if s.memory {
+            out.push_str("memory = true\n");
+        }
+    }
 
     let palette = Palette::build(wp)?;
     if !palette.entries.is_empty() {
         out.push_str("\n[palette]\n");
         for (key, color) in &palette.entries {
             let _ = writeln!(out, "{} = \"{color}\"", toml_key(*key));
+        }
+    }
+    if let Content::Shader(s) = &wp.content
+        && !s.params.is_empty()
+    {
+        out.push_str("\n[params]\n");
+        for p in &s.params {
+            out.push_str(&p.to_toml_line());
+            out.push('\n');
         }
     }
     out.push_str("---\n");
@@ -79,6 +97,12 @@ pub(super) fn write(wp: &Wallpaper) -> Result<String, Problem> {
                 for line in src.text.lines() {
                     push_line(&mut out, line);
                 }
+            }
+        }
+        Content::Shader(s) => {
+            out.push_str("@wgsl\n");
+            for line in s.source.lines() {
+                push_line(&mut out, line);
             }
         }
     }
@@ -116,11 +140,59 @@ fn validate(wp: &Wallpaper) -> Result<(), Problem> {
         }
         Content::Frames(_) => {}
         Content::Script(s) => {
+            if s.abi != SCRIPT_ABI {
+                return Err(Problem::general(format!(
+                    "script abi {} is not supported (this build runs abi {SCRIPT_ABI})",
+                    s.abi
+                )));
+            }
             if !s.wasm.starts_with(b"\0asm") {
                 return Err(Problem::general("the script is not a WebAssembly module"));
             }
             if s.wasm.len() > MAX_WASM_BYTES {
                 return Err(Problem::general("the WebAssembly module is too large"));
+            }
+        }
+        Content::Shader(s) => {
+            if s.abi != SHADER_ABI {
+                return Err(Problem::general(format!(
+                    "shader abi {} is not supported (this build runs abi {SHADER_ABI})",
+                    s.abi
+                )));
+            }
+            if s.source.trim().is_empty() || s.source.len() > MAX_WGSL_BYTES {
+                return Err(Problem::general(format!(
+                    "the WGSL source must be 1 byte to {} KiB",
+                    MAX_WGSL_BYTES / 1024
+                )));
+            }
+            if s.ramps.len() > MAX_RAMPS || s.params.len() > MAX_PARAMS {
+                return Err(Problem::general("too many ramps or params"));
+            }
+            for (i, r) in s.ramps.iter().enumerate() {
+                if s.ramps[..i].iter().any(|q| q.name == r.name) {
+                    return Err(Problem::general(format!("ramp `{}` appears twice", r.name)));
+                }
+                check_name(&r.name).map_err(|e| Problem::general(format!("ramp {e}")))?;
+                let n = r.chars.chars().count();
+                if !(1..=MAX_RAMP_CHARS).contains(&n) {
+                    return Err(Problem::general(format!(
+                        "ramp `{}` must have 1 to {MAX_RAMP_CHARS} characters",
+                        r.name
+                    )));
+                }
+                for c in r.chars.chars() {
+                    check_cell_char(c).map_err(Problem::general)?;
+                }
+            }
+            for (i, p) in s.params.iter().enumerate() {
+                p.validate().map_err(Problem::general)?;
+                if s.params[..i].iter().any(|q| q.name == p.name) {
+                    return Err(Problem::general(format!(
+                        "param `{}` appears twice",
+                        p.name
+                    )));
+                }
             }
         }
     }
@@ -282,7 +354,7 @@ fn push_line(out: &mut String, line: &str) {
     out.push('\n');
 }
 
-fn toml_string(s: &str) -> String {
+pub(super) fn toml_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {

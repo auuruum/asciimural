@@ -7,8 +7,8 @@ wallpaper per screen and change every setting live. A command line does the
 same from the terminal.
 
 **Status: early development.** The live wallpaper works on wlr-layer-shell
-compositors (Hyprland, sway, niri, KDE Plasma, COSMIC) for still, animated and
-script wallpapers, with GPU rendering and a CPU fallback. The app and the CLI control a running daemon. The plan is in
+compositors (Hyprland, sway, niri, KDE Plasma, COSMIC) for still, animated,
+script and shader wallpapers, with GPU rendering and a CPU fallback. The app and the CLI control a running daemon. The plan is in
 [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Platforms
@@ -51,7 +51,8 @@ in `~/.config/asciimural/config.toml` (created on first run). Saved changes
 apply at once. Every setting is in [`docs/config.md`](docs/config.md), and
 starting at login is in [`docs/autostart.md`](docs/autostart.md). Stop any
 other wallpaper tool first (hyprpaper, Noctalia's wallpaper and so on).
-By default (`renderer = "auto"`), each screen starts on the CPU and switches
+By default (`renderer = "auto"`), shaders start on the GPU. Other wallpapers
+start on the CPU and switch
 to the GPU if rendering that screen exceeds 2% of one CPU core. If the GPU
 fails, the daemon stays on the CPU. Set `renderer = "cpu"` before the first
 section of the config to disable GPU rendering, or `renderer = "gpu"` to
@@ -79,13 +80,15 @@ asciimural next
 asciimural pause
 asciimural resume
 asciimural status
+asciimural resources --watch
+asciimural set planet                     # live shader
 ```
 
 Selections persist in `config.toml`. Pause lasts until resume or daemon
 restart. Status reports the wallpaper actually shown on each screen, its
 active renderer and measured fps (idle static wallpapers reach 0 fps). See
 [settings and the wallpaper library](docs/config.md) and the [local IPC
-protocol](docs/ipc.md). If upgrading from a pre-IPC build, stop the old daemon
+protocol](docs/ipc.md). If upgrading from IPC v1 or earlier, stop the old daemon
 before starting the new one.
 
 You can also render a frame of a wallpaper to a picture:
@@ -94,6 +97,21 @@ You can also render a frame of a wallpaper to a picture:
 asciimural render examples/fire.asc --out fire.png --size 1920x1080 --time 1.5
 asciimural render examples/donut.asc --out donut.png --effects glow,ripple --cursor 960,540 --ripple-age 0.3
 ```
+
+## Writing a shader wallpaper
+
+Write one WGSL function per cell. No Rust toolchain or running daemon is
+needed to check the file once asciimural is installed.
+
+```sh
+asciimural new waves
+cd waves
+asciimural check waves.asc --watch
+```
+
+Edit the file, then look at the five PNGs in `waves-check/`. To use it
+on the desktop, run `asciimural set waves.asc`. See the [authoring guide](docs/authoring.md),
+[shader API](docs/shader-api.md) and [eight examples](examples/shaders/).
 
 ## Writing a script wallpaper
 

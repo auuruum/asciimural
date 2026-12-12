@@ -1,21 +1,35 @@
 //! What each screen shows: its wallpaper, prepared with the screen's
 //! settings, the mouse tracker, and when to draw next.
 
+use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use asciimural_core::asc::Input;
+use asciimural_core::asc::{Input, ParamValue};
 use asciimural_core::config::{ColorChoice, ScreenConfig};
 use asciimural_core::effects;
 use asciimural_core::input::Tracker;
 use asciimural_core::layout::CellMetrics;
-use asciimural_core::{Cell, Grid, Placement, Rgb, Wallpaper};
-use asciimural_platform::{Button, Frame, KeyboardEvent, PointerEvent, Screen};
+use asciimural_core::{Cell, Effects, Grid, Placement, Rgb, Wallpaper};
+use asciimural_platform::{Button, Frame, KeyboardEvent, Picture, PointerEvent, Screen};
+use asciimural_shader as shader;
 
 use asciimural_script::{Event, Instance, Limits, Program, ScriptError};
 
-#[derive(Debug)]
+/// The slowest a shader runs after the budget guard slowed it down.
+pub const MIN_SHADER_FPS: f64 = 10.0;
+
+/// What a wallpaper needs besides its file: a compiled script or shader.
+#[derive(Clone, Copy)]
+pub enum Compiled<'a> {
+    None,
+    Script(&'a Program),
+    /// The shader and the user's param values, in header order.
+    Shader(&'a Arc<shader::Program>, &'a [ParamValue]),
+}
+
 enum Art {
     Frames(Vec<Grid>),
     Script {
@@ -25,18 +39,51 @@ enum Art {
         started: Option<Instant>,
         next_frame: Option<Instant>,
     },
+    Shader(Box<ShaderArt>),
+}
+
+struct ShaderArt {
+    /// This run's identity: a rebuilt view is a new scene for the runner.
+    scene: u64,
+    program: Arc<shader::Program>,
+    params: Vec<ParamValue>,
+    seed: u32,
+    started: Option<Instant>,
+    next_frame: Option<Instant>,
+    /// Presses as (x, y) in pixels, time, button; newest first.
+    clicks: Vec<((f32, f32), f64, u32)>,
+    size: shader::GridSize,
+    finish: shader::Finish,
+}
+
+/// A new shader scene identity, unique in this process.
+fn next_scene() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl std::fmt::Debug for Art {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Art::Frames(_) => "Frames",
+            Art::Script { .. } => "Script",
+            Art::Shader(_) => "Shader",
+        })
+    }
 }
 
 /// A wallpaper with one screen's color settings applied.
 #[derive(Debug)]
 pub struct Prepared {
     pub name: String,
+    /// The wallpaper's kind; `None` for the error wallpaper.
+    pub kind: Option<asciimural_core::Kind>,
     art: Art,
     /// Playback speed (unused for a single frame).
     pub fps: f64,
     pub background: Rgb,
     wall_bg: Rgb,
-    error: bool,
+    error: Option<String>,
     /// Color of the dust the glow draws in empty cells.
     pub dust: Rgb,
 }
@@ -45,7 +92,7 @@ impl Prepared {
     pub fn new(
         wallpaper: &Wallpaper,
         settings: &ScreenConfig,
-        program: Option<&Program>,
+        compiled: Compiled<'_>,
     ) -> Result<Prepared, ScriptError> {
         let meta = &wallpaper.meta;
         let (wall_bg, wall_fg) = (meta.bg(), meta.fg());
@@ -57,8 +104,8 @@ impl Prepared {
             ColorChoice::Wallpaper => wall_fg,
             ColorChoice::Fixed(c) => c,
         };
-        let art = if let Some(program) = program {
-            let seed = RandomState::new().build_hasher().finish();
+        let seed = RandomState::new().build_hasher().finish();
+        let art = if let Compiled::Script(program) = compiled {
             Art::Script {
                 instance: Box::new(Instance::start(program, seed, Limits::default())?),
                 mouse: meta.input.contains(&Input::Mouse),
@@ -66,6 +113,30 @@ impl Prepared {
                 started: None,
                 next_frame: None,
             }
+        } else if let Compiled::Shader(program, params) = compiled {
+            Art::Shader(Box::new(ShaderArt {
+                scene: next_scene(),
+                program: program.clone(),
+                params: params.to_vec(),
+                seed: seed as u32,
+                started: None,
+                next_frame: None,
+                clicks: Vec::new(),
+                size: shader::GridSize {
+                    cols: 1,
+                    rows: 1,
+                    aspect: 1.0,
+                },
+                finish: shader::Finish {
+                    fg: match settings.color {
+                        ColorChoice::Fixed(c) => Some(c),
+                        ColorChoice::Wallpaper => None,
+                    },
+                    bg: (background != wall_bg).then_some((wall_bg, background)),
+                    dust,
+                    ..shader::Finish::none()
+                },
+            }))
         } else {
             Art::Frames(
                 wallpaper
@@ -86,11 +157,12 @@ impl Prepared {
             .max(0.01);
         Ok(Prepared {
             name: meta.name.clone(),
+            kind: Some(wallpaper.kind()),
             art,
             fps,
             background,
             wall_bg,
-            error: false,
+            error: None,
             dust,
         })
     }
@@ -118,11 +190,12 @@ impl Prepared {
         );
         Prepared {
             name: "error".into(),
+            kind: None,
             art: Art::Frames(vec![grid]),
             fps: 1.0,
             background: bg,
             wall_bg: bg,
-            error: true,
+            error: Some(message.to_owned()),
             dust: dim,
         }
     }
@@ -130,12 +203,27 @@ impl Prepared {
     pub fn frames(&self) -> &[Grid] {
         match &self.art {
             Art::Frames(frames) => frames,
-            Art::Script { .. } => &[],
+            Art::Script { .. } | Art::Shader(_) => &[],
+        }
+    }
+
+    /// Pin the procedural pattern for an offscreen snapshot, like `render`.
+    pub fn set_shader_seed(&mut self, seed: u32) {
+        if let Art::Shader(shader) = &mut self.art {
+            shader.seed = seed;
+        }
+    }
+
+    /// The shader program, for a shader wallpaper.
+    pub fn shader(&self) -> Option<&Arc<shader::Program>> {
+        match &self.art {
+            Art::Shader(s) => Some(&s.program),
+            _ => None,
         }
     }
 
     pub fn is_error(&self) -> bool {
-        self.error
+        self.error.is_some()
     }
 
     /// The frame shown at `t` seconds.
@@ -199,6 +287,10 @@ pub struct View {
     last_frame: usize,
     /// Scratch grid for effects.
     scratch: Grid,
+    /// A shader runs this many times slower than its fps (budget guard).
+    slowdown: f64,
+    /// Shown with the status: a failed reload, a slowed-down shader.
+    warning: Option<String>,
 }
 
 impl View {
@@ -221,6 +313,8 @@ impl View {
             last_draw: None,
             last_frame: 0,
             scratch: Grid::new(0, 0, Cell::blank(Rgb::new(0, 0, 0), Rgb::new(0, 0, 0))),
+            slowdown: 1.0,
+            warning: None,
         };
         v.relayout();
         v
@@ -231,7 +325,7 @@ impl View {
         self.placement = match &mut self.wallpaper.art {
             Art::Frames(frames) => {
                 let frame = &frames[0];
-                let fit = if self.wallpaper.error {
+                let fit = if self.wallpaper.error.is_some() {
                     asciimural_core::Fit::Fit
                 } else {
                     self.settings.fit
@@ -256,11 +350,32 @@ impl View {
                 }
                 p
             }
+            Art::Shader(s) => {
+                s.next_frame = None;
+                let p = Placement::covering(
+                    f32::from(self.settings.character_size),
+                    w,
+                    h,
+                    self.metrics,
+                );
+                s.size = shader::GridSize {
+                    cols: p.cols as u32,
+                    rows: p.rows as u32,
+                    aspect: p.cell_aspect(),
+                };
+                p
+            }
         };
         self.dirty = true;
     }
 
     fn fail_script(&mut self, error: ScriptError) {
+        self.fail(&error.to_string());
+    }
+
+    /// Replaces the wallpaper with an error wallpaper that says why.
+    pub fn fail(&mut self, error: &str) {
+        self.warning = None;
         let message = format!("{}: {error}", self.settings.wallpaper);
         log::error!("{}: {message}", self.screen.name);
         self.wallpaper = Prepared::error(&message);
@@ -281,8 +396,66 @@ impl View {
         self.tracker = previous.tracker.clone();
     }
 
+    /// Sets the warning shown with the wallpaper's status.
+    pub fn set_warning(&mut self, warning: Option<String>) {
+        if self.warning != warning {
+            self.warning = warning;
+            self.wallpaper_changed = true;
+        }
+    }
+
+    /// What `status` reports about this screen's wallpaper.
+    pub fn status(&self) -> asciimural_ipc::WallpaperStatus {
+        asciimural_ipc::WallpaperStatus {
+            selection: self.settings.wallpaper.clone(),
+            name: self.wallpaper.name.clone(),
+            error: self.wallpaper.is_error(),
+            kind: self.wallpaper.kind.map(|k| k.as_str().to_owned()),
+            warning: self
+                .warning
+                .clone()
+                .or_else(|| self.wallpaper.error.clone()),
+        }
+    }
+
     pub fn take_wallpaper_changed(&mut self) -> bool {
         std::mem::take(&mut self.wallpaper_changed)
+    }
+
+    /// The number of cells a shader computes per frame, for a shader.
+    pub fn shader_cells(&self) -> Option<u64> {
+        match &self.wallpaper.art {
+            Art::Shader(s) => Some(s.size.cells()),
+            _ => None,
+        }
+    }
+
+    /// The fps a shader is drawn at now, after any slowdown.
+    pub fn shader_fps(&self) -> f64 {
+        self.wallpaper.fps / self.slowdown
+    }
+
+    /// The wallpaper's own fps (the user's `fps` setting, else its header).
+    pub fn fps(&self) -> f64 {
+        self.wallpaper.fps
+    }
+
+    /// The fps a shader really runs at under the frame rate cap `limit`.
+    pub fn effective_shader_fps(&self, limit: u32) -> f64 {
+        self.shader_fps().min(f64::from(limit.max(1)))
+    }
+
+    /// Halves the rate a shader really runs at under the cap `limit`, down
+    /// to [`MIN_SHADER_FPS`]. `false` when it already runs that slowly (a
+    /// cap below the minimum is never raised).
+    pub fn slow_down(&mut self, limit: u32) -> bool {
+        let fps = self.effective_shader_fps(limit);
+        if fps <= MIN_SHADER_FPS {
+            return false;
+        }
+        let next = (fps / 2.0).max(MIN_SHADER_FPS);
+        self.slowdown = self.wallpaper.fps / next;
+        true
     }
 
     pub fn declares_keyboard(&self) -> bool {
@@ -327,6 +500,15 @@ impl View {
                     self.tracker.moved(x, y, t);
                     self.tracker.clicked(t);
                 }
+                if pressed && let Art::Shader(s) = &mut self.wallpaper.art {
+                    let code = match button {
+                        Button::Left => 0,
+                        Button::Right => 1,
+                        Button::Middle => 2,
+                    };
+                    s.clicks.insert(0, ((x, y), t, code));
+                    s.clicks.truncate(4);
+                }
                 let (col, row) = self.placement.cell_at(x, y);
                 if pressed {
                     Event::MouseDown { button, col, row }
@@ -364,6 +546,8 @@ impl View {
         let w = &self.wallpaper;
         if let Art::Script { next_frame, .. } = &w.art {
             want(next_frame.unwrap_or(now));
+        } else if let Art::Shader(s) = &w.art {
+            want(s.next_frame.unwrap_or(now));
         } else if w.frames().len() > 1 {
             if w.frame_index(t) != self.last_frame {
                 want(now);
@@ -371,14 +555,19 @@ impl View {
                 want(at(w.next_frame_time(t)));
             }
         }
-        if !w.error
+        if !w.is_error()
             && self.settings.effects != asciimural_core::Effects::NONE
             && let Some(change) = self.tracker.next_change(t)
         {
             want(at(change));
         }
         let due = due?;
-        let earliest = self.last_draw? + Duration::from_secs_f64(1.0 / f64::from(limit.max(1)));
+        // Mouse effects must not bypass a slowdown imposed by the guard.
+        let mut cap = f64::from(limit.max(1));
+        if self.slowdown > 1.0 {
+            cap = cap.min(self.shader_fps());
+        }
+        let earliest = self.last_draw? + Duration::from_secs_f64(1.0 / cap);
         Some(due.max(earliest))
     }
 
@@ -404,9 +593,13 @@ impl View {
             }
         }
 
+        if let Art::Shader(_) = &self.wallpaper.art {
+            return self.shader_frame(now, t);
+        }
         let index = self.wallpaper.frame_index(t);
         let grid = match &self.wallpaper.art {
             Art::Frames(frames) => &frames[index],
+            Art::Shader(_) => unreachable!("handled above"),
             Art::Script { instance, .. } => {
                 let grid = instance.grid();
                 if self.settings.color == ColorChoice::Wallpaper
@@ -432,7 +625,7 @@ impl View {
         };
         let p = self.placement;
         let input = self.tracker.state(t, |x, y| p.cell_at(x, y));
-        let fx = if self.wallpaper.error {
+        let fx = if self.wallpaper.is_error() {
             asciimural_core::Effects::NONE
         } else {
             self.settings.effects
@@ -455,9 +648,101 @@ impl View {
         self.last_frame = index;
         self.dirty = false;
         Frame {
-            grid,
+            picture: Picture::Grid(grid),
             placement: p,
             background: self.wallpaper.background,
+        }
+    }
+
+    /// A shader frame: the shader runs every time a frame is drawn, at
+    /// its fps, or faster while the mouse effects animate.
+    fn shader_frame(&mut self, now: Instant, t: f64) -> Frame<'_> {
+        let p = self.placement;
+        let input = self.tracker.state(t, |x, y| p.cell_at(x, y));
+        let fps = self.shader_fps();
+        let fx = if self.wallpaper.is_error() {
+            Effects::NONE
+        } else {
+            self.settings.effects
+        };
+        let Art::Shader(s) = &mut self.wallpaper.art else {
+            unreachable!("called for shaders")
+        };
+        let started = *s.started.get_or_insert(now);
+        if s.next_frame.is_none_or(|due| now >= due) {
+            s.next_frame = Some(now + Duration::from_secs_f64(1.0 / fps));
+        }
+        let mut mouse = shader::Mouse::default();
+        if s.program.mouse {
+            if let Some(ptr) = input.pointer {
+                mouse.col = ptr.col;
+                mouse.row = ptr.row;
+                mouse.presence = ptr.presence;
+            }
+            for (slot, &((x, y), t0, button)) in mouse.clicks.iter_mut().zip(&s.clicks) {
+                let (col, row) = p.cell_at(x, y);
+                *slot = shader::Click {
+                    col,
+                    row,
+                    age: (t - t0).max(0.0) as f32,
+                    button,
+                };
+            }
+        }
+        s.finish.effects = fx;
+        s.finish.input = input;
+        s.finish.time = t;
+        self.last_draw = Some(now);
+        self.dirty = false;
+        Frame {
+            picture: Picture::Shader(shader::ShaderFrame {
+                program: &s.program,
+                size: s.size,
+                input: shader::Input {
+                    scene: s.scene,
+                    time: now.saturating_duration_since(started).as_secs_f64(),
+                    seed: s.seed,
+                    mouse,
+                    params: &s.params,
+                },
+                finish: &s.finish,
+            }),
+            placement: p,
+            background: self.wallpaper.background,
+        }
+    }
+}
+
+/// Runs shader frames on a device of its own and reads them back, for
+/// whoever draws with the CPU renderer outside the backend: app previews,
+/// tests and benchmarks.
+pub struct Offscreen {
+    gpu: Option<Result<shader::Gpu, String>>,
+    choice: shader::AdapterChoice,
+}
+
+impl Offscreen {
+    pub fn new(choice: shader::AdapterChoice) -> Offscreen {
+        Offscreen { gpu: None, choice }
+    }
+
+    /// The cells `frame` shows, after any shader ran.
+    pub fn grid<'a>(
+        &mut self,
+        frame: &'a Frame<'_>,
+        runner: &mut shader::Runner,
+    ) -> Result<Cow<'a, Grid>, String> {
+        match &frame.picture {
+            Picture::Grid(g) => Ok(Cow::Borrowed(*g)),
+            Picture::Shader(s) => {
+                let choice = self.choice;
+                let gpu = self
+                    .gpu
+                    .get_or_insert_with(|| shader::Gpu::open(choice).map_err(|e| e.to_string()))
+                    .as_mut()
+                    .map_err(|e| e.clone())?;
+                gpu.draw(runner, s).map(Cow::Owned)
+            }
         }
     }
 }
@@ -482,7 +767,7 @@ mod tests {
 
     fn view(name: &str, settings: ScreenConfig) -> View {
         let w = builtin::get(name).unwrap();
-        let p = Prepared::new(&w, &settings, None).unwrap();
+        let p = Prepared::new(&w, &settings, Compiled::None).unwrap();
         View::new(screen(), settings, p, Font::bundled().cell_metrics())
     }
 
@@ -497,12 +782,10 @@ mod tests {
         assert_eq!(v.next_frame(start, start, 0.0, 60, false), Some(start));
         let frame = v.frame(start, 0.0);
         let mut canvas = Canvas::new(320, 200, PixelFormat::Bgra);
-        Renderer::new(Font::bundled()).draw(
-            frame.grid,
-            &frame.placement,
-            frame.background,
-            &mut canvas,
-        );
+        let Picture::Grid(grid) = frame.picture else {
+            panic!("a grid")
+        };
+        Renderer::new(Font::bundled()).draw(grid, &frame.placement, frame.background, &mut canvas);
         assert!(
             canvas
                 .pixels()
@@ -549,7 +832,7 @@ mod tests {
             ..ScreenConfig::default()
         };
         let w = builtin::get("moon").unwrap();
-        let p = Prepared::new(&w, &settings, None).unwrap();
+        let p = Prepared::new(&w, &settings, Compiled::None).unwrap();
         assert_eq!(p.background, Rgb::new(4, 5, 6));
         assert!(
             p.frames()[0]
@@ -557,6 +840,43 @@ mod tests {
                 .iter()
                 .all(|c| c.fg == Rgb::new(1, 2, 3))
         );
+    }
+
+    #[test]
+    fn slowdowns_halve_the_rate_the_cap_allows() {
+        let settings = ScreenConfig {
+            fps: Some(120.0),
+            ..ScreenConfig::default()
+        };
+        let w = builtin::get("fire-shader").unwrap();
+        let program = Arc::new(shader::Program::compile(&w).unwrap());
+        let params = asciimural_core::asc::resolve_values(&program.params, None).0;
+        let p = Prepared::new(&w, &settings, Compiled::Shader(&program, &params)).unwrap();
+        let mut v = View::new(screen(), settings, p, Font::bundled().cell_metrics());
+        // Capped at 30, the shader runs at 30: halving starts there.
+        assert!(v.slow_down(30));
+        assert_eq!(v.effective_shader_fps(30), 15.0);
+        assert!(v.slow_down(30));
+        assert_eq!(v.effective_shader_fps(30), MIN_SHADER_FPS);
+        assert!(!v.slow_down(30));
+        // A cap under the minimum is never raised to reach it.
+        let mut capped = view_with(&w, &program, &params, 8.0);
+        assert!(!capped.slow_down(8));
+        assert_eq!(capped.effective_shader_fps(8), 8.0);
+    }
+
+    fn view_with(
+        w: &Wallpaper,
+        program: &Arc<shader::Program>,
+        params: &[ParamValue],
+        fps: f32,
+    ) -> View {
+        let settings = ScreenConfig {
+            fps: Some(fps),
+            ..ScreenConfig::default()
+        };
+        let p = Prepared::new(w, &settings, Compiled::Shader(program, params)).unwrap();
+        View::new(screen(), settings, p, Font::bundled().cell_metrics())
     }
 
     #[test]

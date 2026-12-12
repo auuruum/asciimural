@@ -1,7 +1,10 @@
 //! Customize: a large live preview that follows every control, and the
 //! controls for one screen's look. "Apply to <screen>" saves them.
 
-use asciimural_core::asc::Input;
+use asciimural_core::asc::{Input, Param, ParamValue};
+use asciimural_core::config::RendererMode;
+
+mod parameters;
 use asciimural_core::config::{CHARACTER_SIZES, ColorChoice, ScreenConfig};
 use asciimural_core::{Fit, Kind, Placement, Rgb};
 use egui::{Align, Layout, Rect, Sense, Ui, pos2, vec2};
@@ -38,6 +41,9 @@ pub struct State {
     pub from: Tab,
     pub look: ScreenConfig,
     pub keyboard: bool,
+    params: Vec<ParamValue>,
+    schema: Vec<Param>,
+    expanded: Option<usize>,
 }
 
 impl State {
@@ -49,6 +55,14 @@ impl State {
         };
         State {
             spec: spec.to_owned(),
+            params: app
+                .entry(spec)
+                .map_or_else(Vec::new, |e| e.params_as(config, spec)),
+            schema: app
+                .entry(spec)
+                .and_then(|e| e.shader.as_ref())
+                .map_or_else(Vec::new, |s| s.params.clone()),
+            expanded: None,
             look: ScreenConfig {
                 wallpaper: spec.to_owned(),
                 ..base
@@ -69,6 +83,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         app.tab = state.from;
         return;
     };
+    let schema = entry
+        .shader
+        .as_ref()
+        .map_or(&[][..], |s| s.params.as_slice());
+    if state.schema != schema {
+        state.params = entry.params_as(&app.remote.config, &state.spec);
+        state.schema = schema.to_vec();
+        state.expanded = None;
+    }
     let width = ui.available_width();
     ui.add_space(22.0);
     let back = breadcrumb(ui, &state, &entry.name, width);
@@ -125,12 +148,23 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ..app.remote.config.default_screen.clone()
         };
         state.keyboard = false;
+        state.params = entry
+            .shader
+            .iter()
+            .flat_map(|s| s.params.iter().map(Param::default_value))
+            .collect();
     }
     if apply && let Some(name) = state.screen.clone() {
         app.remote.send(Command::Edit(Edit::Customize {
             screen: name,
             look: state.look.clone(),
             keyboard: state.keyboard,
+            params: entry
+                .shader
+                .iter()
+                .flat_map(|s| s.params.iter().cloned())
+                .zip(state.params.iter().cloned())
+                .collect(),
         }));
     }
     if back {
@@ -211,6 +245,7 @@ fn preview(
             entry,
             look: &state.look,
             scale: Scale::Screen(sw, sh),
+            params: &state.params,
         },
         radius,
     );
@@ -266,7 +301,7 @@ fn controls(
 ) -> (bool, bool) {
     let accent = app.accent;
     let kind = entry.wallpaper.kind();
-    let script = kind == Kind::Script;
+    let script = matches!(kind, Kind::Script | Kind::Shader);
 
     widgets::label(
         ui,
@@ -289,6 +324,17 @@ fn controls(
     );
     ui.add_space(22.0);
 
+    if let Some(shader) = &entry.shader
+        && !shader.params.is_empty()
+    {
+        parameters::show(
+            ui,
+            &shader.params,
+            &mut state.params,
+            &mut state.expanded,
+            accent,
+        );
+    }
     widgets::overline(ui, "Text", 11.0, theme::TEXT_3);
     ui.add_space(14.0);
     let (lo, hi) = (*CHARACTER_SIZES.start(), *CHARACTER_SIZES.end());
@@ -317,13 +363,37 @@ fn controls(
         state.look.fps = Some(v);
     }
     let note = match kind {
-        Kind::Script => None,
-        Kind::Frames => Some("Character size applies to scripts; art is scaled to the screen."),
+        Kind::Script | Kind::Shader => None,
+        Kind::Frames => {
+            Some("Character size applies to scripts and shaders; art is scaled to the screen.")
+        }
         Kind::Static => Some("A still picture: art is scaled to the screen."),
     };
     if let Some(note) = note {
         ui.add_space(8.0);
         widgets::paragraph(ui, note, theme::inter(12.0, Weight::Regular), theme::TEXT_3);
+    }
+    ui.add_space(22.0);
+
+    widgets::overline(ui, "Renderer", 11.0, theme::TEXT_3);
+    ui.add_space(10.0);
+    let inherited = app.remote.config.default_screen.renderer;
+    let modes = [
+        inherited,
+        Some(RendererMode::Auto),
+        Some(RendererMode::Gpu),
+        Some(RendererMode::Cpu),
+    ];
+    if let Some(i) = widgets::segmented(
+        ui,
+        "Renderer",
+        &["Inherit", "Auto", "GPU", "CPU"],
+        modes.iter().position(|&mode| mode == state.look.renderer),
+        SEGMENTS_CUSTOMIZE,
+        Some(ui.available_width()),
+        true,
+    ) {
+        state.look.renderer = modes[i];
     }
     ui.add_space(22.0);
 

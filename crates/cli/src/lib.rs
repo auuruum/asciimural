@@ -1,17 +1,20 @@
 //! The command line. With no subcommand, `asciimural` opens the app.
 
 mod build;
+mod check;
+mod frames;
+mod new;
 mod remote;
+mod resources;
+mod skill;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use asciimural_core::asc::{Content, Input};
-use asciimural_core::config::{CHARACTER_SIZES, DEFAULT_CHARACTER_SIZE};
-use asciimural_core::{Effects, Fit, Placement, Wallpaper};
-use asciimural_render_cpu::{Canvas, Font, Renderer, Still, render_grid_still, render_still};
-use asciimural_script::{Engine, Event, Instance, Limits};
+use asciimural_core::config::DEFAULT_CHARACTER_SIZE;
+use asciimural_core::{Effects, Fit, Wallpaper};
+use asciimural_render_cpu::Still;
 use clap::{Parser, Subcommand};
 
 /// Live ASCII wallpapers for every desktop.
@@ -39,6 +42,9 @@ pub enum Command {
         /// Only this screen, for example DP-1.
         #[arg(long, value_name = "NAME")]
         screen: Option<String>,
+        /// Skip the cost check of shader and script files.
+        #[arg(long)]
+        force: bool,
     },
     /// Switch to the next wallpaper in the library.
     Next,
@@ -50,6 +56,47 @@ pub enum Command {
     List,
     /// Show each screen, its wallpaper, the renderer and the fps.
     Status,
+    /// Show what asciimural costs: CPU, memory and video memory, per screen.
+    Resources {
+        /// Update every second, like `top`, until Ctrl+C.
+        #[arg(long)]
+        watch: bool,
+        /// Print JSON for scripts and agents.
+        #[arg(long, conflicts_with = "watch")]
+        json: bool,
+    },
+    /// Check a wallpaper: validate it, render frames to look at, measure
+    /// its cost against the budget. Exit code 1: invalid; 2: over budget.
+    Check {
+        /// The .asc file.
+        file: PathBuf,
+        /// Folder for the PNG frames (default: NAME-check next to the file).
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// Print JSON for agents (stable format, see docs/authoring.md).
+        #[arg(long)]
+        json: bool,
+        /// Check again every time the file is saved, until Ctrl+C.
+        #[arg(long)]
+        watch: bool,
+        /// Where the frames' shader runs: software, gpu or any.
+        #[arg(long, value_name = "ADAPTER", default_value = "any")]
+        adapter: Adapter,
+        /// Font size in pixels of the frames (6–24).
+        #[arg(long, default_value_t = DEFAULT_CHARACTER_SIZE, value_parser = clap::value_parser!(u8).range(6..=24))]
+        character_size: u8,
+    },
+    /// Start a new shader wallpaper in a folder, ready for you or a coding
+    /// agent.
+    New {
+        /// The folder and wallpaper name.
+        name: String,
+    },
+    /// The coding-agent skill for writing wallpapers.
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
     /// Compile a script wallpaper and pack it into an .asc file.
     Build {
         /// A trusted .rs file, script crate folder, or Cargo.toml.
@@ -74,7 +121,7 @@ pub enum Command {
         /// Time in seconds since the wallpaper started.
         #[arg(long, value_name = "SECONDS", default_value_t = 0.0)]
         time: f64,
-        /// Font size in pixels for an .asc script (6–24).
+        /// Font size in pixels for an .asc script or shader (6–24).
         #[arg(long, default_value_t = DEFAULT_CHARACTER_SIZE, value_parser = clap::value_parser!(u8).range(6..=24))]
         character_size: u8,
         /// How static or frames art is scaled: fill or fit.
@@ -89,7 +136,58 @@ pub enum Command {
         /// Pretend the user clicked at the cursor this many seconds ago.
         #[arg(long, value_name = "SECONDS")]
         ripple_age: Option<f32>,
+        /// Where a shader runs: software (the CPU, reproducible), gpu, or
+        /// any.
+        #[arg(long, value_name = "ADAPTER", default_value = "software")]
+        adapter: Adapter,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillAction {
+    /// Install it for Claude Code (~/.claude/skills) and other agents
+    /// (~/.agents/skills).
+    Install {
+        /// Print SKILL.md instead of installing.
+        #[arg(long)]
+        print: bool,
+        /// Install into this folder instead.
+        #[arg(long, value_name = "PATH", conflicts_with = "print")]
+        dir: Option<PathBuf>,
+    },
+}
+
+/// The `--adapter` of `render` and `check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Adapter {
+    Software,
+    Gpu,
+    Any,
+}
+
+impl FromStr for Adapter {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "software" | "cpu" => Ok(Adapter::Software),
+            "gpu" => Ok(Adapter::Gpu),
+            "any" => Ok(Adapter::Any),
+            _ => Err(format!(
+                "`{s}` is not an adapter; expected software, gpu or any"
+            )),
+        }
+    }
+}
+
+impl From<Adapter> for asciimural_shader::AdapterChoice {
+    fn from(a: Adapter) -> Self {
+        match a {
+            Adapter::Software => asciimural_shader::AdapterChoice::Software,
+            Adapter::Gpu => asciimural_shader::AdapterChoice::Hardware,
+            Adapter::Any => asciimural_shader::AdapterChoice::Any,
+        }
+    }
 }
 
 /// A pixel position written as `X,Y`.
@@ -161,6 +259,7 @@ pub fn main() -> ExitCode {
             effects,
             cursor,
             ripple_age,
+            adapter,
         }) => render(
             &file,
             &out,
@@ -174,8 +273,42 @@ pub fn main() -> ExitCode {
                 ripple_age,
             },
             character_size,
+            &mut frames::Shaders::new(adapter.into()),
         ),
-        Some(Command::Set { wallpaper, screen }) => remote::run(remote::set(wallpaper, screen)),
+        Some(Command::Set {
+            wallpaper,
+            screen,
+            force,
+        }) => remote::run(remote::set(wallpaper, screen, force)),
+        Some(Command::Resources { watch, json }) => resources::run(watch, json),
+        Some(Command::Check {
+            file,
+            out,
+            json,
+            watch,
+            adapter,
+            character_size,
+        }) => {
+            let opts = check::Options {
+                out,
+                json,
+                adapter,
+                character_size,
+            };
+            return match check::run(&file, &opts, watch) {
+                Ok(check::Outcome::Ok) => ExitCode::SUCCESS,
+                Ok(check::Outcome::Invalid) => ExitCode::from(1),
+                Ok(check::Outcome::OverBudget) => ExitCode::from(2),
+                Err(err) => {
+                    eprintln!("asciimural: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Some(Command::New { name }) => new::run(&name),
+        Some(Command::Skill {
+            action: SkillAction::Install { print, dir },
+        }) => skill::install(print, dir.as_deref()),
         Some(Command::Next) => remote::run(Ok(asciimural_ipc::Request::Next)),
         Some(Command::Pause) => remote::run(Ok(asciimural_ipc::Request::Pause)),
         Some(Command::Resume) => remote::run(Ok(asciimural_ipc::Request::Resume)),
@@ -204,61 +337,21 @@ fn load(path: &Path) -> Result<Wallpaper, BoxError> {
     Ok(parsed.wallpaper)
 }
 
-fn render(file: &Path, out: &Path, still: &Still, character_size: u8) -> Result<(), BoxError> {
+fn render(
+    file: &Path,
+    out: &Path,
+    still: &Still,
+    character_size: u8,
+    shaders: &mut frames::Shaders,
+) -> Result<(), BoxError> {
     let wallpaper = load(file)?;
-    let canvas = render_frame(&wallpaper, still, character_size)
+    let canvas = frames::render(&wallpaper, still, character_size, shaders)
         .map_err(|e| format!("{}: {e}", file.display()))?;
     let f = std::fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
     canvas
         .write_png(std::io::BufWriter::new(f))
         .map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(())
-}
-
-fn render_frame(
-    wallpaper: &Wallpaper,
-    still: &Still,
-    character_size: u8,
-) -> Result<Canvas, BoxError> {
-    if !still.time.is_finite() || still.time < 0.0 {
-        return Err("time must be finite and at least zero".into());
-    }
-    if still
-        .ripple_age
-        .is_some_and(|age| !age.is_finite() || age < 0.0)
-    {
-        return Err("ripple age must be finite and at least zero".into());
-    }
-    let mut renderer = Renderer::new(Font::bundled());
-    let Content::Script(script) = &wallpaper.content else {
-        return Ok(render_still(&mut renderer, wallpaper, still)?);
-    };
-    if still.width == 0 || still.height == 0 || !CHARACTER_SIZES.contains(&character_size) {
-        return Err("invalid size for a script render".into());
-    }
-    let p = Placement::covering(
-        f32::from(character_size),
-        still.width,
-        still.height,
-        renderer.cell_metrics(),
-    );
-    let program = Engine::new()?.compile(&script.wasm)?;
-    let mut instance = Instance::start(&program, 0, Limits::default())?;
-    instance.resize(p.cols, p.rows, p.cell_aspect())?;
-    if let Some((x, y)) = still.cursor
-        && wallpaper.meta.input.contains(&Input::Mouse)
-    {
-        let (col, row) = p.cell_at(x, y);
-        instance.event(Event::MouseMove { col, row })?;
-    }
-    let grid = instance.frame(still.time)?;
-    Ok(render_grid_still(
-        &mut renderer,
-        grid,
-        p,
-        &wallpaper.meta,
-        still,
-    ))
 }
 
 #[cfg(test)]
@@ -325,11 +418,13 @@ mod tests {
             cursor: Some((40.0, 30.0)),
             ..Still::new(80, 60)
         };
+        let mut shaders = frames::Shaders::new(asciimural_shader::AdapterChoice::Any);
         render(
             &root.join("examples/moon.asc"),
             &out,
             &still,
             DEFAULT_CHARACTER_SIZE,
+            &mut shaders,
         )
         .unwrap();
         let bytes = std::fs::read(&out).unwrap();
@@ -341,6 +436,7 @@ mod tests {
             &out,
             &still,
             DEFAULT_CHARACTER_SIZE,
+            &mut shaders,
         )
         .unwrap_err();
         assert!(
