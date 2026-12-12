@@ -298,6 +298,17 @@ impl Remote {
                     return;
                 }
             },
+            // A second click (e.g. Use on all screens) can arrive before
+            // SettingsChanged. Mirror the daemon's patch until it replies.
+            Command::Request(Request::Set {
+                wallpaper, screen, ..
+            }) => {
+                if let Ok(text) =
+                    asciimural_daemon::set_wallpaper(&self.settings, wallpaper, screen.as_deref())
+                {
+                    self.set_settings(text, self.disk_error.clone());
+                }
+            }
             Command::Request(Request::Pause) => self.status.paused = true,
             Command::Request(Request::Resume) => self.status.paused = false,
             _ => {}
@@ -449,12 +460,12 @@ fn worker(
             match subscription {
                 Ok((status, mut events)) => {
                     listed_locally = false;
+                    fetch_settings(&endpoint, notify).await;
                     notify.send(Update::Link(Link::Up));
                     notify.send(Update::Status(status.clone()));
                     for w in status.screens.into_iter().filter_map(|s| s.wallpaper) {
                         active(&endpoint, &loader, w).await;
                     }
-                    fetch_settings(&endpoint, notify).await;
                     list(&endpoint, notify, &loader).await;
                     loop {
                         tokio::select! {

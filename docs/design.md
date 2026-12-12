@@ -167,7 +167,9 @@ fonts.
 - **Screen diagram** (Screens):
   - a `well` panel showing the real monitor arrangement from the compositor or
     OS, scaled to fit, with gaps of about 10px between screens
-  - each screen shows its live wallpaper
+  - each screen previews its assigned wallpaper. The diagram, tile labels,
+    selection and actions follow the assignment immediately, even when a
+    fullscreen window or Pause keeps the desktop on its previous frame.
   - each screen has a 1px `border` edge, so a dark wallpaper doesn't vanish
     into the well
   - the selected screen gets an accent outline (offset 4)
@@ -198,7 +200,9 @@ fonts.
      `[screens.default]`
 2. **Screens**:
    - the screen diagram, then a sentence "<SCREEN> is showing <Wallpaper>"
-     (title size) with "Use on all screens" (ghost) and "Customize" (primary)
+     (title size) with "Use on all screens" (ghost) and "Customize" (primary).
+     Say "will show" until the assigned wallpaper has drawn its first frame.
+     Don't carry the previous wallpaper's title or warnings over to the new one.
    - under each screen label show a short error-colored warning when heavy,
      broken or running the last good revision. Show the selected screen's
      full reason below the diagram, wrapping long diagnostics.

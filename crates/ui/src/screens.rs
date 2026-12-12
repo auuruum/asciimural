@@ -1,7 +1,7 @@
 //! Screens: the monitor arrangement, "<SCREEN> is showing <Wallpaper>",
 //! and a strip of wallpapers to put on the selected screen.
 
-use asciimural_ipc::{Request, ScreenStatus};
+use asciimural_ipc::{Request, ScreenStatus, WallpaperStatus};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Align2, Rect, Sense, Ui, WidgetInfo, pos2, vec2};
 
@@ -27,7 +27,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     ui.add_space(24.0);
     diagram(app, ui, width);
     if let Some(s) = app.screen.as_deref().and_then(|n| app.screen_named(n))
-        && let Some(message) = warning(s)
+        && let Some(message) = warning(s, &app.showing(s))
     {
         ui.add_space(12.0);
         ui.horizontal_top(|ui| {
@@ -73,11 +73,17 @@ fn arrangement(screens: &[ScreenStatus]) -> Vec<Rect> {
         .collect()
 }
 
-fn warning(screen: &ScreenStatus) -> Option<&str> {
+fn displayed<'a>(screen: &'a ScreenStatus, spec: &str) -> Option<&'a WallpaperStatus> {
     screen
         .wallpaper
         .as_ref()
-        .and_then(|w| w.warning.as_deref())
+        .filter(|w| same_spec(&w.selection, spec))
+}
+
+fn warning<'a>(screen: &'a ScreenStatus, spec: &str) -> Option<&'a str> {
+    displayed(screen, spec)?
+        .warning
+        .as_deref()
         .or_else(|| screen.heavy.as_ref().map(|h| h.detail.as_str()))
 }
 
@@ -184,7 +190,7 @@ fn diagram(app: &mut App, ui: &mut Ui, width: f32) {
         if response.clicked() {
             picked = Some(s.name.clone());
         }
-        if warning(s).is_some() {
+        if warning(s, &spec).is_some() {
             let word = if s.heavy.is_some() {
                 "HEAVY"
             } else {
@@ -237,10 +243,11 @@ fn sentence(app: &mut App, ui: &mut Ui, width: f32) {
     };
     let spec = app.showing(&screen);
     let entry = app.entry(&spec).cloned();
+    let shown = displayed(&screen, &spec);
     let wallpaper_name = entry
         .as_ref()
         .map(|e| e.name.clone())
-        .or_else(|| screen.wallpaper.as_ref().map(|w| w.name.clone()))
+        .or_else(|| shown.map(|w| w.name.clone()))
         .unwrap_or_else(|| spec.clone());
 
     let buttons_w = 200.0 + 10.0 + 130.0;
@@ -264,7 +271,11 @@ fn sentence(app: &mut App, ui: &mut Ui, width: f32) {
     };
     job.append(&screen.name, 0.0, fmt(big.clone(), theme::TEXT, spacing));
     job.append(
-        "is showing",
+        if shown.is_some() {
+            "is showing"
+        } else {
+            "will show"
+        },
         10.0,
         fmt(theme::inter(20.0, Weight::Medium), theme::TEXT_3, 0.0),
     );

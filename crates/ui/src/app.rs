@@ -103,16 +103,13 @@ impl App {
         self.remote.status.screens.iter().find(|s| s.name == name)
     }
 
-    /// The `wallpaper` setting shown on `screen`, as the daemon reports it
-    /// (or as configured, before the first frame).
+    /// Follow the assignment, not the last presented frame. While this app
+    /// is fullscreen, the desktop behind it may never get another frame.
     pub fn showing(&self, screen: &ScreenStatus) -> String {
-        match &screen.wallpaper {
-            Some(w) => w.selection.clone(),
-            None => self.remote.config.screen(&screen.name).wallpaper,
-        }
+        self.remote.config.screen(&screen.name).wallpaper
     }
 
-    /// Names of the screens showing `spec`.
+    /// Names of the screens assigned `spec`.
     pub fn screens_showing(&self, spec: &str) -> Vec<String> {
         self.remote
             .status
