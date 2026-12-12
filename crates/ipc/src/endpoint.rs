@@ -18,6 +18,7 @@ mod os;
 mod os;
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const APP_QUIT: &str = "app.quit";
 type LocalStream = interprocess::local_socket::tokio::Stream;
 
 pub struct Stream(LocalStream);
@@ -92,10 +93,37 @@ impl Endpoint {
     pub fn try_lock_app(&self) -> io::Result<Option<AppLock>> {
         let file = os::open_lock_file(&self.directory, "app.lock")?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(AppLock { _file: file })),
+            Ok(()) => {
+                // A second launch must not clear Quit for the running window.
+                // Anything but a file isn't a marker, so leave it alone.
+                let marker = self.directory.join(APP_QUIT);
+                if marker.is_file() {
+                    match std::fs::remove_file(&marker) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(Some(AppLock { _file: file }))
+            }
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(e)) => Err(e),
         }
+    }
+
+    /// Leave the tray's terminal event for an app between subscriptions.
+    /// The next window clears it when it takes the app lock.
+    pub fn signal_app_quit(&self) -> io::Result<()> {
+        os::open_lock_file(&self.directory, APP_QUIT).map(drop)
+    }
+
+    /// Check after each subscription attempt, even if a new daemon answered.
+    pub fn app_quit_requested(&self) -> bool {
+        #[cfg(unix)]
+        if os::private_directory(&self.directory).is_err() {
+            return false;
+        }
+        self.directory.join(APP_QUIT).is_file()
     }
 
     /// Binds the endpoint and holds exclusive ownership until the listener drops.

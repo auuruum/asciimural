@@ -255,6 +255,9 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
         event_loop
             .dispatch(timeout, &mut state)
             .map_err(|e| failed("lost the Wayland compositor", &e))?;
+        if state.host.should_quit() {
+            return Ok(());
+        }
     }
 }
 

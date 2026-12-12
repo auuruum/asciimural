@@ -2,7 +2,7 @@
 //! compositor, and a presentation only writes one atomic counter.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -109,6 +109,7 @@ impl State {
 pub(crate) struct Live {
     state: Mutex<State>,
     events: broadcast::Sender<Event>,
+    quitting: AtomicBool,
 }
 
 impl Live {
@@ -116,7 +117,18 @@ impl Live {
         Self {
             state: Mutex::new(State::default()),
             events: broadcast::channel(64).0,
+            quitting: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn quit(&self) {
+        self.quitting.store(true, Relaxed);
+        self.emit(Event::Quit);
+    }
+
+    pub fn quitting(&self) -> bool {
+        self.quitting.load(Relaxed)
     }
 
     pub fn status(&self) -> Status {
