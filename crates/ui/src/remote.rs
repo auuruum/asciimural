@@ -865,6 +865,7 @@ mod tests {
     }
 
     /// Handles the rest of a burst of events, like the worker would.
+    #[cfg(unix)]
     async fn settle(rx: &mut tokio_mpsc::Receiver<()>, watch: &mut LibraryWatch) {
         tokio::time::sleep(Duration::from_millis(200)).await;
         while rx.try_recv().is_ok() {
