@@ -252,6 +252,9 @@ impl Param {
                 let Some(Value::Array(items)) = take("options") else {
                     return Err(bad());
                 };
+                if items.len() > MAX_OPTIONS {
+                    return Err(bad());
+                }
                 let mut options: Vec<String> = Vec::new();
                 for item in items {
                     match item {
@@ -339,9 +342,12 @@ impl Param {
                 max,
                 step,
             } => {
-                min < max
+                min.is_finite()
+                    && max.is_finite()
+                    && default.is_finite()
+                    && min < max
                     && (min..=max).contains(&default)
-                    && step.is_none_or(|s| s > 0.0 && s <= max - min)
+                    && step.is_none_or(|s| s.is_finite() && s > 0.0 && s <= max - min)
             }
             ParamKind::Color { .. } | ParamKind::Toggle { .. } => true,
             ParamKind::Choice { default, options } => {
@@ -350,6 +356,10 @@ impl Param {
                     && options
                         .iter()
                         .all(|o| (1..=MAX_LABEL).contains(&o.chars().count()))
+                    && options
+                        .iter()
+                        .enumerate()
+                        .all(|(i, o)| !options[..i].contains(o))
             }
         };
         if ok {
@@ -450,6 +460,8 @@ fn quoted(options: &[String]) -> String {
         .join(", ")
 }
 
+/// A basic TOML string on one physical line: a raw newline would let a
+/// `---` inside a label end the header early.
 fn toml_str(s: &str) -> String {
-    Value::String(s.to_owned()).to_string()
+    super::write::toml_string(s)
 }

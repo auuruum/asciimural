@@ -140,6 +140,12 @@ fn validate(wp: &Wallpaper) -> Result<(), Problem> {
         }
         Content::Frames(_) => {}
         Content::Script(s) => {
+            if s.abi != SCRIPT_ABI {
+                return Err(Problem::general(format!(
+                    "script abi {} is not supported (this build runs abi {SCRIPT_ABI})",
+                    s.abi
+                )));
+            }
             if !s.wasm.starts_with(b"\0asm") {
                 return Err(Problem::general("the script is not a WebAssembly module"));
             }
@@ -148,6 +154,12 @@ fn validate(wp: &Wallpaper) -> Result<(), Problem> {
             }
         }
         Content::Shader(s) => {
+            if s.abi != SHADER_ABI {
+                return Err(Problem::general(format!(
+                    "shader abi {} is not supported (this build runs abi {SHADER_ABI})",
+                    s.abi
+                )));
+            }
             if s.source.trim().is_empty() || s.source.len() > MAX_WGSL_BYTES {
                 return Err(Problem::general(format!(
                     "the WGSL source must be 1 byte to {} KiB",
@@ -157,7 +169,10 @@ fn validate(wp: &Wallpaper) -> Result<(), Problem> {
             if s.ramps.len() > MAX_RAMPS || s.params.len() > MAX_PARAMS {
                 return Err(Problem::general("too many ramps or params"));
             }
-            for r in &s.ramps {
+            for (i, r) in s.ramps.iter().enumerate() {
+                if s.ramps[..i].iter().any(|q| q.name == r.name) {
+                    return Err(Problem::general(format!("ramp `{}` appears twice", r.name)));
+                }
                 check_name(&r.name).map_err(|e| Problem::general(format!("ramp {e}")))?;
                 let n = r.chars.chars().count();
                 if !(1..=MAX_RAMP_CHARS).contains(&n) {
@@ -339,7 +354,7 @@ fn push_line(out: &mut String, line: &str) {
     out.push('\n');
 }
 
-fn toml_string(s: &str) -> String {
+pub(super) fn toml_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {

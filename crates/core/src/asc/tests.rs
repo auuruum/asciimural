@@ -390,7 +390,7 @@ fn shader_defaults_and_warnings() {
     assert_eq!(w, ["line 5: `size` is ignored for shader wallpapers"]);
 
     let p = Wallpaper::parse(
-        "asciimural 1\nkind = \"static\"\nname = \"x\"\nmemory = true\nramps = { a = \"ab\" }\n---\nx\n",
+        "asciimural 1\nkind = \"static\"\nname = \"x\"\nmemory = 1\nramps = { a = \"ab\" }\n---\nx\n",
     )
     .unwrap();
     let w: Vec<String> = p.warnings.iter().map(|w| w.to_string()).collect();
@@ -493,6 +493,62 @@ fn shader_errors() {
     }
     let big = format!("{head}abi = 1\n---\n@wgsl\n{}", "// x\n".repeat(60_000));
     assert!(err(&big).contains("larger than 256 KiB"));
+}
+
+#[test]
+fn shader_writer_refuses_what_the_reader_rejects() {
+    let base = parse(SHADER);
+    let edit = |f: &dyn Fn(&mut Shader)| {
+        let mut wp = base.clone();
+        let Content::Shader(s) = &mut wp.content else {
+            unreachable!()
+        };
+        f(s);
+        wp.to_asc()
+    };
+    let number = |s: &mut Shader, min: f32, max: f32, default: f32, step: Option<f32>| {
+        s.params[0].kind = ParamKind::Number {
+            default,
+            min,
+            max,
+            step,
+        };
+    };
+    let bad: [(&str, &dyn Fn(&mut Shader)); 6] = [
+        ("abi 0", &|s| s.abi = 0),
+        ("infinite max", &|s| {
+            number(s, 0.0, f32::INFINITY, 0.0, None)
+        }),
+        ("nan step", &|s| number(s, 0.0, 1.0, 0.0, Some(f32::NAN))),
+        ("repeated options", &|s| {
+            s.params[3].kind = ParamKind::Choice {
+                default: 0,
+                options: vec!["a".into(), "a".into()],
+            }
+        }),
+        ("repeated ramps", &|s| s.ramps[1].name = "rain".into()),
+        ("wide range step", &|s| {
+            number(s, -3e38, 3e38, 0.0, Some(f32::INFINITY))
+        }),
+    ];
+    for (what, f) in bad {
+        assert!(edit(f).is_err(), "{what} was written");
+    }
+
+    let text = edit(&|s| {
+        s.params[0].label = "a\n---\nb".into();
+        s.params[3].kind = ParamKind::Choice {
+            default: 0,
+            options: vec!["x\n---".into(), "y".into()],
+        };
+    })
+    .unwrap();
+    let back = parse(&text);
+    let s = back.shader().unwrap();
+    assert_eq!(s.params[0].label, "a\n---\nb");
+    assert!(
+        matches!(&s.params[3].kind, ParamKind::Choice { options, .. } if options[0] == "x\n---")
+    );
 }
 
 #[test]

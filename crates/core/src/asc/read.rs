@@ -296,10 +296,10 @@ impl Header {
             }
         }
         if let Some((l, v)) = take("memory") {
-            let Value::Boolean(b) = v else {
-                return Err(Problem::at(l, "`memory` must be true or false"));
-            };
             if kind == Kind::Shader {
+                let Value::Boolean(b) = v else {
+                    return Err(Problem::at(l, "`memory` must be true or false"));
+                };
                 shader.memory = b;
             } else {
                 shader_only(l, "memory", warnings);
