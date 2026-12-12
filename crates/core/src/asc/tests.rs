@@ -54,6 +54,12 @@ fn spec_examples_parse() {
             // The spec's script example is abbreviated ("...").
             continue;
         }
+        if b.contains("kind = \"shader\"") {
+            // Planned (ADR 0024). When the reader supports shaders, parse
+            // this example like the others.
+            assert!(err(b).contains("unknown kind \"shader\""));
+            continue;
+        }
         parse(b);
     }
 }
