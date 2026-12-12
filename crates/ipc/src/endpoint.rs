@@ -95,10 +95,14 @@ impl Endpoint {
         match file.try_lock() {
             Ok(()) => {
                 // A second launch must not clear Quit for the running window.
-                match std::fs::remove_file(self.directory.join(APP_QUIT)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
+                // Anything but a file isn't a marker, so leave it alone.
+                let marker = self.directory.join(APP_QUIT);
+                if marker.is_file() {
+                    match std::fs::remove_file(&marker) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
                 }
                 Ok(Some(AppLock { _file: file }))
             }

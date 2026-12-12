@@ -54,7 +54,7 @@ impl Server {
                 match endpoint.bind().await {
                     Ok(listener) => {
                         let _ = ready.send(Ok(()));
-                        serve(listener, endpoint, live, work, closed).await;
+                        serve(listener, live, work, closed).await;
                     }
                     Err(e) => {
                         let _ = ready.send(Err(e));
@@ -83,7 +83,6 @@ impl Drop for Server {
 
 async fn serve(
     listener: Listener,
-    endpoint: Endpoint,
     live: Arc<Live>,
     work: mpsc::Sender<Work>,
     mut closed: oneshot::Receiver<()>,
@@ -121,9 +120,6 @@ async fn serve(
         }
     }
     if live.quitting() {
-        if let Err(e) = endpoint.signal_app_quit() {
-            log::warn!("can't notify a disconnected app of Quit: {e}");
-        }
         // An accepted session may not have read Subscribe yet. Give all
         // sessions one shared deadline, including any blocked writers.
         let _ = timeout(WRITE_TIMEOUT, async {
@@ -339,7 +335,7 @@ mod tests {
         let (work, _inbox) = mpsc::channel();
         let (stop, closed) = oneshot::channel();
         let mut client = Client::connect(&endpoint).await.unwrap();
-        let server = serve(listener, endpoint, live.clone(), work, closed);
+        let server = serve(listener, live.clone(), work, closed);
         tokio::pin!(server);
         // A reply proves the session was accepted, but it has no receiver yet.
         tokio::select! {
@@ -367,13 +363,7 @@ mod tests {
         let live = Arc::new(Live::new());
         let (work, _inbox) = mpsc::channel();
         let (stop, closed) = oneshot::channel();
-        let server = tokio::spawn(serve(
-            listener,
-            endpoint.clone(),
-            live.clone(),
-            work,
-            closed,
-        ));
+        let server = tokio::spawn(serve(listener, live.clone(), work, closed));
         for quit in [false, true] {
             let client = Client::connect(&endpoint).await.unwrap();
             let (_, mut events) = client.subscribe().await.unwrap();
@@ -394,26 +384,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disconnected_window_remembers_quit_but_not_an_ordinary_stop() {
+    async fn shutdown_never_writes_the_quit_marker() {
+        // The tray writes it when Quit is chosen. A late write here could
+        // close a window opened after the quitting one exited.
         let dir = tempfile::tempdir().unwrap();
         let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
-        let app = endpoint.try_lock_app().unwrap().unwrap();
         let (work, _inbox) = mpsc::channel();
         let live = Arc::new(Live::new());
         drop(Server::start(endpoint.clone(), live.clone(), work.clone()).unwrap());
-        assert!(!endpoint.app_quit_requested());
-
         let server = Server::start(endpoint.clone(), live.clone(), work).unwrap();
         live.quit();
         drop(server);
         assert!(Client::connect(&endpoint).await.is_err());
-        assert!(endpoint.try_lock_app().unwrap().is_none());
-        assert!(endpoint.app_quit_requested());
-        let _restart = endpoint.bind().await.unwrap();
-        assert!(endpoint.app_quit_requested());
-
-        drop(app);
-        let _next_window = endpoint.try_lock_app().unwrap().unwrap();
         assert!(!endpoint.app_quit_requested());
     }
 }

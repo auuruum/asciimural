@@ -63,7 +63,7 @@ impl Tray {
 mod sni {
     use std::sync::Arc;
 
-    use asciimural_ipc::{Event, Request};
+    use asciimural_ipc::{Endpoint, Event, Request};
     use asciimural_platform::Waker;
     use asciimural_render_cpu::Font;
     use ksni::blocking::TrayMethods;
@@ -116,14 +116,21 @@ mod sni {
     pub struct Icon {
         live: Arc<Live>,
         waker: Waker,
+        endpoint: Endpoint,
     }
 
     pub fn start(
         live: Arc<Live>,
         waker: Waker,
-    ) -> Result<ksni::blocking::Handle<Icon>, ksni::Error> {
+    ) -> Result<ksni::blocking::Handle<Icon>, Box<dyn std::error::Error>> {
+        let endpoint = Endpoint::current()?;
         let (_, mut events) = live.subscribe();
-        let handle = Icon { live, waker }.spawn()?;
+        let handle = Icon {
+            live,
+            waker,
+            endpoint,
+        }
+        .spawn()?;
         // Relabel Pause/Resume when playback changes.
         let watcher = handle.clone();
         let _ = std::thread::Builder::new()
@@ -200,6 +207,11 @@ mod sni {
                 StandardItem {
                     label: "Quit asciimural".into(),
                     activate: Box::new(|icon: &mut Icon| {
+                        // Mark Quit before any window can see it and exit, so
+                        // a window opened later never inherits the marker.
+                        if let Err(e) = icon.endpoint.signal_app_quit() {
+                            log::warn!("tray: can't record Quit for the app: {e}");
+                        }
                         icon.live.quit();
                         icon.waker.wake();
                     }),
@@ -227,9 +239,11 @@ mod sni {
         assert!(status.paused);
 
         let (wake, woken) = mpsc::channel();
+        let window = endpoint.try_lock_app().unwrap().unwrap();
         let mut icon = Icon {
             live,
             waker: Waker::new(move || wake.send(()).unwrap()),
+            endpoint: endpoint.clone(),
         };
         let Some(ksni::MenuItem::Standard(quit)) = icon.menu().pop() else {
             panic!("expected Quit at the bottom of the tray menu");
@@ -238,10 +252,18 @@ mod sni {
         (quit.activate)(&mut icon);
         woken.try_recv().unwrap();
         assert!(icon.live.quitting());
-        drop(server);
+        // The marker exists before the window can see Quit.
+        assert!(endpoint.app_quit_requested());
         assert_eq!(app.next_event().await.unwrap(), Event::Quit);
+        drop(server);
         assert!(app.next_event().await.is_err());
+        // A disconnected window still sees it after a restart,
         let _restart = endpoint.bind().await.unwrap();
+        assert!(endpoint.app_quit_requested());
+        // and the shutdown writes nothing for the window that replaces it.
+        drop(window);
+        let _next_window = endpoint.try_lock_app().unwrap().unwrap();
+        assert!(!endpoint.app_quit_requested());
     }
 
     /// An `@` in JetBrains Mono, light grey on transparent, `size` pixels
