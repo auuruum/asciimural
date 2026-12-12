@@ -127,6 +127,9 @@ Run the first three before every push. The toolchain is pinned in
 - Decisions: `docs/adr/` (one ADR per decision; add one when a decision
   changes).
 - Architecture: `ARCHITECTURE.md`. Wallpaper format: `docs/asc-format.md`.
+  Shader wallpapers: `docs/shader-api.md` (ADR 0024; authoring tools for
+  agents: ADR 0025). A format or shader API change updates the skill,
+  the gallery and the exam in the same pull request.
 - Design: `docs/design.md` and `docs/design/mockups/`.
 - Performance: `docs/performance.md` (numbers and how to measure:
   `asciimural-bench`, `crates/bench/live.sh`). Re-measure when you touch a

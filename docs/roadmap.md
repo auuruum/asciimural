@@ -62,6 +62,25 @@ owner tests it and merges it; only then does the next one start.
 **First working version**: runs on Hyprland, KDE and COSMIC. Update the README
 quick start and this roadmap.
 
+## Shader wallpapers and AI-first authoring
+
+Decided in [ADR 0024](adr/0024-shader-wallpapers.md) and
+[ADR 0025](adr/0025-ai-first-authoring.md). One pull request each, in order:
+
+- [x] `docs/shader-wallpapers`: the ADRs, [shader API](shader-api.md) and
+      format spec
+- [ ] `feat/shader`: `kind = "shader"`: loader and validation, GPU and
+      software-adapter paths, per-screen `renderer`, `[params]` in config
+      and the app, memory, mouse effects on the GPU, heavy-screen warnings,
+      the runtime budget guard, picture tests on lavapipe in CI
+- [ ] `feat/shader-examples`: Fire and Planet as shaders; replace the
+      built-ins only if they match the picture tests and cost less
+- [ ] `feat/authoring`: `asciimural new`, `check`, `skill install`, the skill
+      in `skills/asciimural-wallpaper/` and the gallery in `examples/shaders/`
+- [ ] `docs/authoring-eval`: the agent exam and its first results
+- [ ] Separate: `MemoryHints::MemoryUsage` for the GPU renderer (255 → 75 MiB
+      video memory in the Planet experiment)
+
 ## After the first version
 
 Same workflow, one prompt each:

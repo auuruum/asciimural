@@ -1,4 +1,4 @@
-//! The `.asc` writer. It produces the canonical form from section 9 of the
+//! The `.asc` writer. It produces the canonical form from section 10 of the
 //! spec, and only files the reader accepts.
 
 use std::collections::HashMap;
