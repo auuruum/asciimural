@@ -45,6 +45,17 @@ async fn app_and_daemon_have_separate_lifetimes() {
     assert!(endpoint.try_lock_app().unwrap().is_some());
 }
 
+#[test]
+fn a_directory_named_like_the_quit_marker_does_not_block_the_app() {
+    let scratch = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::in_directory(scratch.path().join("ipc")).unwrap();
+    // Creates the private runtime directory.
+    drop(endpoint.try_lock_app().unwrap().unwrap());
+    std::fs::create_dir(scratch.path().join("ipc/app.quit")).unwrap();
+    assert!(!endpoint.app_quit_requested());
+    assert!(endpoint.try_lock_app().unwrap().is_some());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_only_reclaims_a_stale_socket_in_a_private_directory() {

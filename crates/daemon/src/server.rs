@@ -119,6 +119,14 @@ async fn serve(
             }
         }
     }
+    if live.quitting() {
+        // An accepted session may not have read Subscribe yet. Give all
+        // sessions one shared deadline, including any blocked writers.
+        let _ = timeout(WRITE_TIMEOUT, async {
+            while clients.join_next().await.is_some() {}
+        })
+        .await;
+    }
     clients.shutdown().await;
 }
 
@@ -264,6 +272,11 @@ async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(lines: &mut Lines<S>, id: 
     {
         return;
     }
+    // A subscription opened during shutdown may have missed the broadcast.
+    if live.quitting() {
+        send(lines, None, Message::Event { event: Event::Quit }).await;
+        return;
+    }
     let sample = Duration::from_secs(1);
     let mut tick = interval(sample);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -279,6 +292,11 @@ async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(lines: &mut Lines<S>, id: 
             }
             event = events.recv() => {
                 match event {
+                    // Quit supersedes queued updates and a lagged receiver's Busy reply.
+                    _ if live.quitting() => {
+                        send(lines, None, Message::Event { event: Event::Quit }).await;
+                        return;
+                    }
                     Ok(event) => {
                         if !send(lines, None, Message::Event { event }).await { return; }
                     }
@@ -300,5 +318,84 @@ async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(lines: &mut Lines<S>, id: 
                 fps = next;
             }
         }
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+    use asciimural_ipc::{Client, ClientError};
+
+    #[tokio::test]
+    async fn quit_drains_an_accepted_session_before_it_subscribes() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+        let listener = endpoint.bind().await.unwrap();
+        let live = Arc::new(Live::new());
+        let (work, _inbox) = mpsc::channel();
+        let (stop, closed) = oneshot::channel();
+        let mut client = Client::connect(&endpoint).await.unwrap();
+        let server = serve(listener, live.clone(), work, closed);
+        tokio::pin!(server);
+        // A reply proves the session was accepted, but it has no receiver yet.
+        tokio::select! {
+            _ = &mut server => panic!("server stopped before Quit"),
+            reply = client.request(Request::Status) => { reply.unwrap(); }
+        }
+
+        live.quit();
+        drop(stop);
+        // Poll shutdown before the client writes Subscribe.
+        let ((), result) = tokio::join!(biased; server, client.subscribe());
+        let (_, mut events) = result.unwrap();
+        assert_eq!(events.next_event().await.unwrap(), Event::Quit);
+        assert!(matches!(
+            events.next_event().await,
+            Err(ClientError::Disconnected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn quit_takes_priority_over_a_lagged_subscription() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+        let listener = endpoint.bind().await.unwrap();
+        let live = Arc::new(Live::new());
+        let (work, _inbox) = mpsc::channel();
+        let (stop, closed) = oneshot::channel();
+        let server = tokio::spawn(serve(listener, live.clone(), work, closed));
+        for quit in [false, true] {
+            let client = Client::connect(&endpoint).await.unwrap();
+            let (_, mut events) = client.subscribe().await.unwrap();
+            // Overflow the broadcast queue without yielding to the session.
+            for _ in 0..128 {
+                live.settings(false, None);
+            }
+            if quit {
+                live.quit();
+                assert_eq!(events.next_event().await.unwrap(), Event::Quit);
+            } else {
+                assert!(matches!(events.next_event().await,
+                    Err(ClientError::Rejected(e)) if e.code == ErrorCode::Busy));
+            }
+        }
+        drop(stop);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_never_writes_the_quit_marker() {
+        // The tray writes it when Quit is chosen. A late write here could
+        // close a window opened after the quitting one exited.
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+        let (work, _inbox) = mpsc::channel();
+        let live = Arc::new(Live::new());
+        drop(Server::start(endpoint.clone(), live.clone(), work.clone()).unwrap());
+        let server = Server::start(endpoint.clone(), live.clone(), work).unwrap();
+        live.quit();
+        drop(server);
+        assert!(Client::connect(&endpoint).await.is_err());
+        assert!(!endpoint.app_quit_requested());
     }
 }

@@ -202,8 +202,7 @@ impl KeyboardConfig {
 /// `[system]`: how asciimural fits into the desktop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemConfig {
-    /// Show a tray icon with pause, next and open, where the desktop has a
-    /// tray.
+    /// Show a tray icon with playback, open and quit actions where supported.
     pub tray: bool,
 }
 

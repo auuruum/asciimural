@@ -72,7 +72,7 @@ pub(crate) enum Msg {
     },
 }
 
-/// Runs the daemon until the desktop goes away or an error stops it.
+/// Runs the daemon until Quit, desktop shutdown or an error.
 pub fn run(opts: Options) -> Result<(), BoxError> {
     init_logging();
     let path = match opts.config {
@@ -415,7 +415,7 @@ impl Host for Daemon {
             self.metrics,
             self.tx.clone(),
             waker.clone(),
-            tray::Tray::new(self.live.clone()),
+            tray::Tray::new(self.live.clone(), waker.clone()),
         )
         .watch_files(self.work.clone());
         self.control = Some(
@@ -488,6 +488,10 @@ impl Host for Daemon {
                 }
             }
         }
+    }
+
+    fn should_quit(&self) -> bool {
+        self.live.quitting()
     }
 
     fn mouse_mode(&self) -> MouseMode {

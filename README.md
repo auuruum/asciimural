@@ -82,8 +82,9 @@ the new copy gets a suffix such as `test-2.asc`.
 the file directly without adding it to the library.
 
 The app can start the daemon for you and turn on starting at login. The daemon also
-shows a tray icon (pause, next wallpaper, open the app) where your desktop
-has a tray.
+shows a tray icon where your desktop has a tray. Closing the app leaves the
+wallpaper running. Choose **Quit asciimural** in the tray to close the app
+and stop the daemon without changing your login settings.
 
 Or, from a terminal, control the running daemon:
 

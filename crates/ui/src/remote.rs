@@ -153,7 +153,10 @@ impl Remote {
             .name("daemon-link".into())
             .spawn(move || {
                 let notify = Notify { tx, ctx };
-                if let Err(e) = worker(&notify, cmd_rx) {
+                let result = Endpoint::current()
+                    .map_err(|e| format!("no IPC endpoint: {e}"))
+                    .and_then(|endpoint| worker(endpoint, &notify, cmd_rx));
+                if let Err(e) = result {
                     notify.send(Update::Link(Link::Down(e)));
                 }
             });
@@ -279,7 +282,7 @@ impl Remote {
                 }
             }
             Event::PlaybackChanged { paused } => self.status.paused = paused,
-            Event::SettingsChanged { .. } => {}
+            Event::SettingsChanged { .. } | Event::Quit => {}
         }
     }
 
@@ -411,6 +414,7 @@ fn watch_library(dir: &Path, changed: tokio_mpsc::Sender<()>) -> notify::Result<
 }
 
 fn worker(
+    endpoint: Endpoint,
     notify: &Notify,
     mut commands: tokio_mpsc::UnboundedReceiver<Command>,
 ) -> Result<(), String> {
@@ -418,7 +422,6 @@ fn worker(
         .enable_all()
         .build()
         .map_err(|e| format!("can't start: {e}"))?;
-    let endpoint = Endpoint::current().map_err(|e| format!("no IPC endpoint: {e}"))?;
     let loader = Loader::start(notify.clone())?;
     let (changed, mut changes) = tokio_mpsc::channel(1);
     let mut watch = asciimural_daemon::library_dir()
@@ -438,6 +441,11 @@ fn worker(
                 Client::connect(&endpoint).await?.subscribe().await
             }
             .await;
+            // The previous daemon may have quit while we were reconnecting.
+            if endpoint.app_quit_requested() {
+                notify.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
             match subscription {
                 Ok((status, mut events)) => {
                     listed_locally = false;
@@ -455,6 +463,10 @@ fn worker(
                                 list(&endpoint, notify, &loader).await;
                             }
                             event = events.next_event() => match event {
+                                Ok(Event::Quit) => {
+                                    notify.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    return;
+                                }
                                 Ok(event) => {
                                     if matches!(event, Event::SettingsChanged { .. }) {
                                         fetch_settings(&endpoint, notify).await;
@@ -762,6 +774,31 @@ pub fn import(paths: &[PathBuf], dir: &Path) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_quit_closes_the_window_even_when_reconnect_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+        let _app = endpoint.try_lock_app().unwrap().unwrap();
+        endpoint.signal_app_quit().unwrap();
+
+        let ctx = egui::Context::default();
+        let (tx, _updates) = mpsc::channel();
+        let notify = Notify {
+            tx,
+            ctx: ctx.clone(),
+        };
+        let (commands, rx) = tokio_mpsc::unbounded_channel();
+        drop(commands);
+        worker(endpoint, &notify, rx).unwrap();
+        let output = ctx.run_ui(Default::default(), |_| {});
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close)
+        );
+        output.drop_without_applying_deltas();
+    }
 
     #[test]
     fn active_preview_shows_the_version_the_daemon_shows() {
