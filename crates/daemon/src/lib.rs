@@ -5,6 +5,7 @@
 pub mod budget;
 mod control;
 mod cost;
+mod import;
 mod live;
 mod notice;
 pub mod scene;
@@ -15,6 +16,7 @@ mod usage;
 pub use usage::ProcessMeter;
 mod watch;
 
+pub use import::{Import, import};
 pub use settings::{Source, library, load_source, load_wallpaper, resolve, revision};
 
 use std::collections::HashMap;

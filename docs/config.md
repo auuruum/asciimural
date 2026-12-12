@@ -165,10 +165,15 @@ drawing. Saving the config starts a new instance.
 `asciimural list` asks the daemon for the built-ins listed above
 followed by valid `.asc` files directly inside the OS data directory's
 `asciimural/wallpapers` folder (on Linux, `~/.local/share/asciimural/wallpapers`
-by default). Create the folder and copy files there to add them to the
-library. Files are listed by path order, with their wallpaper titles and
+by default). If the daemon isn't running, `list` reads the same folder
+directly. Files are listed by path order, with their wallpaper titles and
 paths. Invalid and non-UTF-8 files are skipped with a log warning. The
 library scan is limited to 512 `.asc` files.
+
+`asciimural import FILE.asc` and dropping a file onto the app both validate
+and copy it into this folder without changing settings. Identical files are
+reused; name conflicts get a numbered suffix (`-2`, `-3`, …). The CLI prints
+the resulting path. Neither import method needs a daemon.
 
 `asciimural set NAME` accepts a built-in name, a unique library title, or a
 path to an `.asc` file anywhere. Use the path to disambiguate a title; built-in

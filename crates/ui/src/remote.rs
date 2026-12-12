@@ -3,6 +3,7 @@
 //! library wallpapers; the UI thread only reads the results.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -345,6 +346,73 @@ impl Notify {
     }
 }
 
+/// Watches the library folder for imports from other processes.
+struct LibraryWatch {
+    watcher: notify::RecommendedWatcher,
+    dir: PathBuf,
+    /// The folder (or the symlink naming it) was replaced since the last
+    /// [`LibraryWatch::rewatch`].
+    replaced: Arc<AtomicBool>,
+}
+
+impl LibraryWatch {
+    /// Re-registers the folder after it was replaced, so a symlink that now
+    /// names another folder is followed. Call before relisting.
+    fn rewatch(&mut self) {
+        use notify::{RecursiveMode, Watcher};
+        if self.replaced.swap(false, Ordering::AcqRel)
+            && let Err(e) = self.watcher.watch(&self.dir, RecursiveMode::NonRecursive)
+        {
+            log::debug!("can't watch library yet: {e}");
+        }
+    }
+}
+
+/// Watch before the first list, including on a fresh install. A single
+/// pending notification covers the whole burst of events from a rename.
+fn watch_library(dir: &Path, changed: tokio_mpsc::Sender<()>) -> notify::Result<LibraryWatch> {
+    use notify::{EventKind, RecursiveMode, Watcher};
+
+    std::fs::create_dir_all(dir)?;
+    let library = dir.to_owned();
+    let replaced = Arc::new(AtomicBool::new(false));
+    let flag = replaced.clone();
+    let mut watcher = notify::RecommendedWatcher::new(
+        move |event: notify::Result<notify::Event>| match event {
+            Ok(event) if !matches!(event.kind, EventKind::Access(_)) => {
+                let mut relevant = false;
+                for p in &event.paths {
+                    if p == &library {
+                        flag.store(true, Ordering::Release);
+                        relevant = true;
+                    } else if p.parent() == Some(library.as_path())
+                        && p.extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("asc"))
+                    {
+                        relevant = true;
+                    }
+                }
+                if relevant {
+                    let _ = changed.try_send(());
+                }
+            }
+            Err(e) => log::warn!("can't watch library: {e}"),
+            _ => {}
+        },
+        notify::Config::default().with_follow_symlinks(false),
+    )?;
+    // The app data directory reports wallpapers/ being replaced, without
+    // following unrelated symlinks in it.
+    watcher.watch(dir.parent().unwrap_or(dir), RecursiveMode::Recursive)?;
+    // The folder itself is watched through a symlink, if it is one.
+    watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    Ok(LibraryWatch {
+        watcher,
+        dir: dir.to_owned(),
+        replaced,
+    })
+}
+
 fn worker(
     endpoint: Endpoint,
     notify: &Notify,
@@ -355,6 +423,16 @@ fn worker(
         .build()
         .map_err(|e| format!("can't start: {e}"))?;
     let loader = Loader::start(notify.clone())?;
+    let (changed, mut changes) = tokio_mpsc::channel(1);
+    let mut watch = asciimural_daemon::library_dir()
+        .and_then(|dir| Ok(watch_library(&dir, changed)?))
+        .map_err(|e| log::warn!("can't watch library: {e}"))
+        .ok();
+    let mut rewatch = move || {
+        if let Some(w) = &mut watch {
+            w.rewatch();
+        }
+    };
     let mut meter = asciimural_daemon::ProcessMeter::default();
     runtime.block_on(async {
         let mut listed_locally = false;
@@ -380,6 +458,10 @@ fn worker(
                     list(&endpoint, notify, &loader).await;
                     loop {
                         tokio::select! {
+                            Some(()) = changes.recv() => {
+                                rewatch();
+                                list(&endpoint, notify, &loader).await;
+                            }
                             event = events.next_event() => match event {
                                 Ok(Event::Quit) => {
                                     notify.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -422,6 +504,10 @@ fn worker(
                     }
                     tokio::select! {
                         () = tokio::time::sleep(RETRY) => {}
+                        Some(()) = changes.recv() => {
+                            rewatch();
+                            list_locally(notify, &loader);
+                        }
                         command = commands.recv() => match command {
                             Some(Command::Start) => {
                                 if let Err(e) = crate::autostart::start_daemon() {
@@ -676,39 +762,11 @@ fn load(
 /// Copies `.asc` files into the library folder `dir`. Returns how many
 /// were added, or why one wasn't. Files already there are left alone.
 pub fn import(paths: &[PathBuf], dir: &Path) -> Result<usize, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut added = 0;
     for path in paths {
-        let is_asc = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("asc"));
-        if !is_asc {
-            return Err(format!(
-                "{} isn't an .asc wallpaper",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ));
+        if asciimural_daemon::import(path, dir)?.added {
+            added += 1;
         }
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let parsed = Wallpaper::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        let canonical = |p: &Path| std::fs::canonicalize(p).ok();
-        if path.parent().and_then(canonical) == canonical(dir) {
-            continue;
-        }
-        asciimural_daemon::budget::validate(&parsed.wallpaper)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let stem = path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let mut target = dir.join(format!("{stem}.asc"));
-        let mut n = 2;
-        while target.exists() {
-            target = dir.join(format!("{stem}-{n}.asc"));
-            n += 1;
-        }
-        std::fs::write(&target, text).map_err(|e| format!("{}: {e}", target.display()))?;
-        added += 1;
     }
     Ok(added)
 }
@@ -797,6 +855,86 @@ mod tests {
         ));
     }
 
+    /// Waits for a change and handles it like the worker does.
+    async fn next_change(rx: &mut tokio_mpsc::Receiver<()>, watch: &mut LibraryWatch) {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        watch.rewatch();
+    }
+
+    /// Handles the rest of a burst of events, like the worker would.
+    #[cfg(unix)]
+    async fn settle(rx: &mut tokio_mpsc::Receiver<()>, watch: &mut LibraryWatch) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while rx.try_recv().is_ok() {
+            watch.rewatch();
+        }
+    }
+
+    #[tokio::test]
+    async fn recreated_library_still_reports_imports() {
+        let root = tempfile::tempdir().unwrap();
+        let library = root.path().join("wallpapers");
+        let (tx, mut rx) = tokio_mpsc::channel(1);
+        let mut watch = watch_library(&library, tx).unwrap();
+        std::fs::remove_dir(&library).unwrap();
+        next_change(&mut rx, &mut watch).await;
+        std::fs::create_dir(&library).unwrap();
+        next_change(&mut rx, &mut watch).await;
+        std::fs::write(library.join("new.asc"), builtin::ALL[0].1).unwrap();
+        next_change(&mut rx, &mut watch).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_library_reports_imports_and_retargeting() {
+        let root = tempfile::tempdir().unwrap();
+        let (first, second) = (root.path().join("a"), root.path().join("b"));
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let library = data.join("wallpapers");
+        std::os::unix::fs::symlink(&first, &library).unwrap();
+        let (tx, mut rx) = tokio_mpsc::channel(1);
+        let mut watch = watch_library(&library, tx).unwrap();
+        std::fs::write(first.join("one.asc"), builtin::ALL[0].1).unwrap();
+        next_change(&mut rx, &mut watch).await;
+        // Point the symlink somewhere else; the new folder is watched.
+        settle(&mut rx, &mut watch).await;
+        let staged = data.join("staged");
+        std::os::unix::fs::symlink(&second, &staged).unwrap();
+        std::fs::rename(&staged, &library).unwrap();
+        next_change(&mut rx, &mut watch).await;
+        // Only the new file may wake us now.
+        settle(&mut rx, &mut watch).await;
+        std::fs::write(second.join("two.asc"), builtin::ALL[0].1).unwrap();
+        next_change(&mut rx, &mut watch).await;
+    }
+
+    #[tokio::test]
+    async fn external_import_wakes_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("wallpapers");
+        let (tx, mut rx) = tokio_mpsc::channel(1);
+        let _watch = watch_library(&library, tx).unwrap();
+        let path = dir.path().join("outside.asc");
+        std::fs::write(&path, builtin::ALL[0].1).unwrap();
+        let imported = asciimural_daemon::import(&path, &library).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let entries = asciimural_daemon::library(&library).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|e| Path::new(&e.wallpaper) == imported.path)
+        );
+    }
+
     #[test]
     fn import_copies_valid_wallpapers_without_overwriting() {
         let from = tempfile::tempdir().unwrap();
@@ -804,6 +942,8 @@ mod tests {
         let moon = from.path().join("moon.asc");
         std::fs::write(&moon, builtin::ALL[1].1).unwrap();
         assert_eq!(import(std::slice::from_ref(&moon), library.path()), Ok(1));
+        assert_eq!(import(std::slice::from_ref(&moon), library.path()), Ok(0));
+        std::fs::write(&moon, builtin::ALL[0].1).unwrap();
         assert_eq!(import(&[moon], library.path()), Ok(1));
         assert!(library.path().join("moon-2.asc").exists());
         // Dropping a file that is already in the library adds nothing.

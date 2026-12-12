@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use asciimural_ipc::{Client, Endpoint, Renderer, Request, Response};
+use asciimural_ipc::{Client, ClientError, Endpoint, Renderer, Request, Response};
 
 use crate::BoxError;
 
@@ -45,8 +45,24 @@ pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let listing = matches!(request, Request::List);
     let response =
-        runtime.block_on(async { Client::connect(&endpoint).await?.request(request).await })?;
+        runtime.block_on(async { Client::connect(&endpoint).await?.request(request).await });
+    let response = match response {
+        Err(ClientError::Connect(e))
+            if listing
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+        {
+            let dir = asciimural_daemon::library_dir()?;
+            Response::Library {
+                wallpapers: asciimural_daemon::library(&dir)?,
+            }
+        }
+        other => other?,
+    };
     match response {
         // The CLI never asks for a wallpaper's source.
         Response::Ok | Response::Source { .. } => (),
