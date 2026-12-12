@@ -1,6 +1,8 @@
 use asciimural_core::asc::ParamValue;
 use asciimural_core::{Rgb, Wallpaper};
 
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
 use super::*;
 
 fn wallpaper(header: &str, source: &str) -> Wallpaper {
@@ -132,16 +134,23 @@ fn install_hints_name_the_package() {
     assert!(adapter::linux_hint("ID=gentoo\n").contains("lavapipe"));
 }
 
-/// A device for the tests that run shaders, or `None` to skip them.
-fn device() -> Option<Gpu> {
-    match Gpu::open(AdapterChoice::Any) {
-        Ok(gpu) => Some(gpu),
+/// The device shared by the tests that run shaders, or `None` to skip them.
+///
+/// One device for the whole binary, used by one test at a time: opening
+/// several devices at once from parallel test threads crashes Mesa's
+/// software drivers (lavapipe, llvmpipe) on CI.
+fn device() -> Option<MutexGuard<'static, Gpu>> {
+    static GPU: OnceLock<Option<Mutex<Gpu>>> = OnceLock::new();
+    let gpu = GPU.get_or_init(|| match Gpu::open(AdapterChoice::Any) {
+        Ok(gpu) => Some(Mutex::new(gpu)),
         Err(e) if std::env::var_os("ASCIIMURAL_REQUIRE_GPU_TEST").is_none() => {
             eprintln!("skipping: {e}");
             None
         }
         Err(e) => panic!("shader tests need an adapter: {e}"),
-    }
+    });
+    // A failed test poisons the lock; the device itself is still fine.
+    Some(gpu.as_ref()?.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 const SIZE: GridSize = GridSize {
