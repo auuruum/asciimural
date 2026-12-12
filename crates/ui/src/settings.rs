@@ -10,6 +10,8 @@ use crate::remote::{Command, Link};
 use crate::theme::{self, Weight};
 use crate::widgets::{self, ButtonKind, SEGMENTS_SETTINGS};
 
+mod resources;
+
 const MAX_W: f32 = 780.0;
 const FPS_CAPS: [u32; 4] = [30, 60, 120, 144];
 
@@ -27,6 +29,7 @@ struct Row {
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
+    app.remote.refresh_resources(ui.ctx());
     let full = ui.available_width();
     let w = (full - 48.0).min(MAX_W - 48.0);
     let x = (full - w) / 2.0;
@@ -83,9 +86,9 @@ fn column(app: &mut App, ui: &mut Ui) {
         RendererMode::Cpu => 2,
     };
     let renderer_hint = [
-        "Starts on the CPU and moves busy screens to the GPU",
+        "GPU first for shaders; moves other busy screens to the GPU",
         "Vulkan, Metal or DirectX. Errors if unavailable",
-        "Never opens the GPU. Works everywhere",
+        "Shaders need a software adapter (unavailable on macOS)",
     ][renderer];
     let mouse = match c.mouse {
         MouseMode::Desktop => 0,
@@ -185,6 +188,9 @@ fn column(app: &mut App, ui: &mut Ui) {
         widgets::overline(ui, title, 11.0, theme::TEXT_3);
         ui.add_space(8.0);
         let picked = card(ui, &rows, app.accent);
+        if title == "Rendering" {
+            resources::show(ui, &app.remote);
+        }
         if let Some((label, value)) = picked {
             change(app, label, value);
         }

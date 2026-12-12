@@ -26,6 +26,26 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let width = ui.available_width();
     ui.add_space(24.0);
     diagram(app, ui, width);
+    if let Some(s) = app.screen.as_deref().and_then(|n| app.screen_named(n))
+        && let Some(message) = warning(s)
+    {
+        ui.add_space(12.0);
+        ui.horizontal_top(|ui| {
+            ui.add_space(PAD);
+            ui.allocate_ui_with_layout(
+                vec2(width - 2.0 * PAD, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    widgets::paragraph(
+                        ui,
+                        &format!("{}: {message}", s.name),
+                        theme::inter(13.0, Weight::Regular),
+                        theme::ERROR,
+                    );
+                },
+            );
+        });
+    }
     ui.add_space(28.0);
     sentence(app, ui, width);
     ui.add_space(18.0);
@@ -51,6 +71,14 @@ fn arrangement(screens: &[ScreenStatus]) -> Vec<Rect> {
             }
         })
         .collect()
+}
+
+fn warning(screen: &ScreenStatus) -> Option<&str> {
+    screen
+        .wallpaper
+        .as_ref()
+        .and_then(|w| w.warning.as_deref())
+        .or_else(|| screen.heavy.as_ref().map(|h| h.detail.as_str()))
 }
 
 fn diagram(app: &mut App, ui: &mut Ui, width: f32) {
@@ -155,6 +183,20 @@ fn diagram(app: &mut App, ui: &mut Ui, width: f32) {
         widgets::focus_ring(ui, &response, r.expand(4.0), 8);
         if response.clicked() {
             picked = Some(s.name.clone());
+        }
+        if warning(s).is_some() {
+            let word = if s.heavy.is_some() {
+                "HEAVY"
+            } else {
+                "WARNING"
+            };
+            let g = widgets::galley(ui, word, theme::mono(11.0), theme::ERROR, 0.0);
+            widgets::paint(
+                ui.painter(),
+                pos2(r.right(), r.bottom() + 12.0),
+                Align2::RIGHT_TOP,
+                g,
+            );
         }
         let color = if selected { theme::TEXT } else { theme::TEXT_3 };
         let label = widgets::galley(

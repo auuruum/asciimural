@@ -167,7 +167,14 @@ async fn library_selection_next_and_live_settings_preserve_hand_edits() {
             .iter()
             .map(|w| w.name.as_str())
             .collect::<Vec<_>>(),
-        ["fire", "moon", "donut", "Nébuleuse"]
+        [
+            "fire",
+            "moon",
+            "donut",
+            "fire-shader",
+            "planet",
+            "Nébuleuse"
+        ]
     );
     let set = |wallpaper: &str, screen: &str| Request::Set {
         wallpaper: wallpaper.into(),
@@ -271,6 +278,45 @@ async fn library_selection_next_and_live_settings_preserve_hand_edits() {
 }
 
 #[tokio::test]
+async fn saving_an_active_file_keeps_the_last_good_version_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.asc");
+    let source = include_str!("../../../examples/shaders/plasma.asc");
+    fs::write(&path, source).unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        format!(
+            "[system]\ntray = false\n[screens.default]\nwallpaper = '{}'\n",
+            path.display()
+        ),
+    )
+    .unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| host.screen(&screen(1)));
+    desktop.draw(1, 1).await;
+    let (initial, mut sub) = desktop.connect().await.subscribe().await.unwrap();
+    let w = initial.screens[0].wallpaper.as_ref().unwrap();
+    assert_eq!(w.kind.as_deref(), Some("shader"));
+    let current = || {
+        desktop.call(|host| {
+            host.view_mut(1)
+                .unwrap()
+                .wallpaper
+                .shader()
+                .unwrap()
+                .clone()
+        })
+    };
+    let old = current();
+    fs::write(&path, source.replace("fn cell", "fn invalid")).unwrap();
+    event(&mut sub, |e| matches!(e, Event::WallpaperChanged {wallpaper, ..} if wallpaper.warning.is_some() && !wallpaper.error)).await;
+    assert!(Arc::ptr_eq(&old, &current()));
+    fs::write(&path, source).unwrap();
+    event(&mut sub, |e| matches!(e, Event::WallpaperChanged {wallpaper, ..} if wallpaper.warning.is_none() && !wallpaper.error)).await;
+    assert!(!Arc::ptr_eq(&old, &current()));
+}
+
+#[tokio::test]
 async fn inline_screen_settings_can_be_patched_without_reformatting_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -358,6 +404,14 @@ async fn status_observes_presentations_and_subscribers_can_reconnect() {
     .await;
     let mut client = desktop.connect().await;
     let current = status(&mut client).await;
+    let Response::Resources { resources } = client.request(Request::Resources).await.unwrap()
+    else {
+        panic!("missing resources");
+    };
+    assert_eq!(resources.daemon.pid, std::process::id());
+    assert_eq!(resources.screens.len(), 2);
+    assert_eq!(resources.screens[0].wallpaper, current.screens[0].wallpaper);
+    assert_eq!(resources.screens[1].renderer, Some(Renderer::Gpu));
     assert_eq!(
         current.screens[0].wallpaper.as_ref().unwrap().selection,
         "fire"

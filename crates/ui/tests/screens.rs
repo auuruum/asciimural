@@ -60,7 +60,44 @@ fn app() -> App {
     let library = builtin::names()
         .map(|n| Entry::new(n.into(), true, builtin::get(n).unwrap()))
         .collect();
-    let remote = Remote::fixed(status, Config::STARTER, library);
+    let mut remote = Remote::fixed(status, Config::STARTER, library);
+    let daemon = asciimural_ipc::ProcessUsage {
+        pid: 42,
+        cpu_percent: 1.2,
+        memory_bytes: 168 << 20,
+        video_driver_bytes: Some(76 << 20),
+    };
+    remote.app_usage = Some(asciimural_ipc::ProcessUsage {
+        pid: 43,
+        cpu_percent: 2.0,
+        memory_bytes: 128 << 20,
+        video_driver_bytes: Some(32 << 20),
+    });
+    remote.resources = Some(asciimural_ipc::Resources {
+        daemon,
+        gpu: Some("NVIDIA GeForce RTX 4060 (Vulkan)".into()),
+        software: None,
+        video_bytes: 75 << 20,
+        screens: remote
+            .status
+            .screens
+            .iter()
+            .map(|s| asciimural_ipc::ScreenUsage {
+                id: s.id,
+                name: s.name.clone(),
+                wallpaper: s.wallpaper.clone(),
+                renderer: Some(asciimural_ipc::Renderer::Gpu),
+                software: false,
+                fps_target: 12.0,
+                fps: 12.0,
+                cpu_percent: 0.4,
+                frame_cpu_ms: 0.12,
+                frame_gpu_ms: Some(0.01),
+                video_bytes: 25 << 20,
+                heavy: None,
+            })
+            .collect(),
+    });
     let mut app = App::new(remote, Clock::Frozen(Instant::now()));
     // The same on every machine.
     app.autostart = false;
@@ -113,6 +150,10 @@ fn screens() {
     let mut a = app();
     a.tab = Tab::Screens;
     a.screen = Some("DP-1".into());
+    a.remote.status.screens[1].heavy = Some(asciimural_ipc::Heavy {
+        reason: asciimural_ipc::HeavyReason::Busy,
+        detail: "Drawing takes 7.5% of one core".into(),
+    });
     let mut h = harness(a);
     snapshot(&mut h, "screens");
 }
@@ -124,6 +165,54 @@ fn customize() {
     h.run();
     h.get_by_role_and_label(Role::Button, "Customize").click();
     snapshot(&mut h, "customize");
+}
+
+#[test]
+fn shader_parameters() {
+    let _gpu = gpu();
+    let mut a = app();
+    a.selected = Some("planet".into());
+    let mut h = harness(a);
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Customize").click();
+    snapshot(&mut h, "shader");
+}
+
+#[test]
+fn apply_and_reset_shader_parameters() {
+    let _gpu = gpu();
+    let mut a = app();
+    a.selected = Some("planet".into());
+    let mut h = harness_sized(a, 1500.0);
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Customize").click();
+    h.run();
+    h.get_by_label("Palette: dusk").click();
+    h.get_by_label("Renderer: CPU").click();
+    h.run();
+    assert!(h.state().remote.config.params_for("planet").is_none());
+    h.get_by_label("Apply to HDMI-A-1").click();
+    h.run();
+    let c = &h.state().remote.config;
+    assert_eq!(
+        c.params_for("planet").unwrap()["palette"].as_str(),
+        Some("dusk")
+    );
+    assert_eq!(
+        c.renderer_for("HDMI-A-1"),
+        asciimural_core::config::RendererMode::Cpu
+    );
+    h.get_by_label("Reset to defaults").click();
+    h.run();
+    h.get_by_label("Apply to HDMI-A-1").click();
+    h.run();
+    assert!(
+        h.state()
+            .remote
+            .config
+            .params_for("planet")
+            .is_none_or(|t| !t.contains_key("palette"))
+    );
 }
 
 #[test]
@@ -193,7 +282,7 @@ fn customize_applies_to_its_screen() {
     let mut a = app();
     a.tab = Tab::Screens;
     a.screen = Some("DP-2".into());
-    let mut h = harness_sized(a, 1100.0);
+    let mut h = harness_sized(a, 1300.0);
     h.run();
     h.get_by_role_and_label(Role::Button, "Customize").click();
     h.run();

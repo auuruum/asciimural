@@ -227,7 +227,7 @@ fn title_row(app: &mut App, ui: &mut Ui, width: f32) {
         let x = inner.left() + tw + 18.0 + cw + 18.0;
         let clip = Rect::from_min_max(
             pos2(x, inner.top()),
-            pos2(inner.right() - 300.0, inner.bottom()),
+            pos2(inner.right() - 360.0, inner.bottom()),
         );
         p.with_clip_rect(clip)
             .galley(pos2(x, baseline - g.size().y * 0.8), g, color);
@@ -241,6 +241,7 @@ fn title_row(app: &mut App, ui: &mut Ui, width: f32) {
             |ui| {
                 let mut picked = None;
                 for (i, (label, filter)) in [
+                    ("Shader", Filter::Shader),
                     ("Script", Filter::Script),
                     ("Frames", Filter::Frames),
                     ("Static", Filter::Static),

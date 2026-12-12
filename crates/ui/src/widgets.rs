@@ -427,8 +427,35 @@ pub fn slider(
     accent: Color32,
     enabled: bool,
 ) -> Option<f32> {
+    stepped_slider(
+        ui,
+        label_text,
+        value,
+        range,
+        (unit, Some(1.0)),
+        accent,
+        enabled,
+    )
+}
+
+/// Fractional steps are anchored at the lower end of the declared range.
+/// With no step, pointer input is continuous and arrows move by 1%.
+pub fn stepped_slider(
+    ui: &mut Ui,
+    label_text: &str,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    (unit, step): (&str, Option<f32>),
+    accent: Color32,
+    enabled: bool,
+) -> Option<f32> {
     let width = ui.available_width();
-    let value_text = format!("{} {unit}", value.round());
+    let value_text = if unit.is_empty() {
+        let s = format!("{value:.6}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        format!("{} {unit}", value.round())
+    };
     let title_color = if enabled {
         theme::TEXT
     } else {
@@ -462,23 +489,34 @@ pub fn slider(
     );
     ui.add_space(6.0);
 
-    let (rect, response) = clickable(ui, vec2(width, 20.0), enabled);
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 20.0), sense);
     let (lo, hi) = (*range.start(), *range.end());
     let mut new = value;
+    let delta = step.unwrap_or((hi - lo) / 100.0);
     if enabled {
         if let Some(pos) = response.interact_pointer_pos()
             && (response.dragged() || response.clicked())
         {
             let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            new = (lo + t * (hi - lo)).round();
+            let offset = t * (hi - lo);
+            new = if t >= 1.0 {
+                hi
+            } else {
+                (lo + step.map_or(offset, |s| (offset / s).round() * s)).clamp(lo, hi)
+            };
         }
         if response.has_focus() {
             ui.input(|i| {
                 if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowDown) {
-                    new = (new - 1.0).max(lo);
+                    new = (new - delta).max(lo);
                 }
                 if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowUp) {
-                    new = (new + 1.0).min(hi);
+                    new = (new + delta).min(hi);
                 }
             });
             // Keep arrow keys on the slider rather than moving focus.

@@ -8,6 +8,15 @@ pub const ALL: &[(&str, &str)] = &[
     ("fire", include_str!("../../../examples/fire.asc")),
     ("moon", include_str!("../../../examples/moon.asc")),
     ("donut", include_str!("../../../examples/donut.asc")),
+    // The original frame animation is distinct from the live fire.
+    (
+        "fire-shader",
+        include_str!("../../../examples/shaders/fire.asc"),
+    ),
+    (
+        "planet",
+        include_str!("../../../examples/shaders/planet.asc"),
+    ),
 ];
 
 /// The names, for messages and listings.

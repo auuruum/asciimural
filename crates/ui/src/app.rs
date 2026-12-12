@@ -27,6 +27,7 @@ pub enum Filter {
     Static,
     Frames,
     Script,
+    Shader,
 }
 
 pub struct App {
@@ -49,6 +50,7 @@ pub struct App {
     pub config_path: String,
     /// Result of the last file drop.
     pub import_note: Option<Result<String, String>>,
+    importing: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
     /// The accent this frame.
     pub accent: Color32,
 }
@@ -70,6 +72,7 @@ impl App {
                 .map(|p| home_relative(&p))
                 .unwrap_or_default(),
             import_note: None,
+            importing: None,
             accent: theme::FALLBACK_ACCENT,
         }
     }
@@ -77,9 +80,15 @@ impl App {
     /// The library entry a `wallpaper` setting selects.
     pub fn entry(&self, spec: &str) -> Option<&Entry> {
         self.remote
-            .library
+            .active
             .iter()
-            .find(|e| same_spec(&e.spec, spec))
+            .find(|e| e.spec == spec)
+            .or_else(|| {
+                self.remote
+                    .library
+                    .iter()
+                    .find(|e| same_spec(&e.spec, spec))
+            })
     }
 
     /// The first screen, which counts as the primary one.
@@ -130,6 +139,7 @@ impl App {
                 Filter::All => true,
                 Filter::Static => e.wallpaper.kind() == Kind::Static,
                 Filter::Frames => e.wallpaper.kind() == Kind::Frames,
+                Filter::Shader => e.wallpaper.kind() == Kind::Shader,
                 Filter::Script => e.wallpaper.kind() == Kind::Script,
             })
             .collect()
@@ -232,6 +242,20 @@ impl App {
     }
 
     fn drops(&mut self, ui: &Ui) {
+        if let Some(rx) = &self.importing {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => Err("Wallpaper check stopped".into()),
+            };
+            self.importing = None;
+            self.remote.send(Command::Relist);
+            self.import_note = Some(result.map(|n| match n {
+                0 => "Those wallpapers are already in the library".into(),
+                1 => "Added 1 wallpaper to the library".into(),
+                n => format!("Added {n} wallpapers to the library"),
+            }));
+        }
         let dropped: Vec<_> = ui.input(|i| {
             i.raw
                 .dropped_files
@@ -243,20 +267,27 @@ impl App {
         if dropped.is_empty() {
             return;
         }
-        let result = asciimural_daemon::library_dir()
-            .map_err(|e| e.to_string())
-            .and_then(|dir| crate::remote::import(&dropped, &dir))
-            .map(|n| match n {
-                0 => "Those wallpapers are already in the library".to_owned(),
-                1 => "Added 1 wallpaper to the library".to_owned(),
-                n => format!("Added {n} wallpapers to the library"),
+        self.tab = Tab::Library;
+        self.customize = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ui.ctx().clone();
+        let worker = std::thread::Builder::new()
+            .name("import".into())
+            .spawn(move || {
+                let result = asciimural_daemon::library_dir()
+                    .map_err(|e| e.to_string())
+                    .and_then(|dir| crate::remote::import(&dropped, &dir));
+                let _ = tx.send(result);
+                ctx.request_repaint();
             });
-        if result.is_ok() {
-            self.remote.send(Command::Relist);
-            self.tab = Tab::Library;
-            self.customize = None;
-        }
-        self.import_note = Some(result);
+        self.import_note = Some(
+            worker
+                .map(|_| {
+                    self.importing = Some(rx);
+                    "Checking wallpapers…".into()
+                })
+                .map_err(|e| e.to_string()),
+        );
     }
 
     /// Draws the whole app into `ui`.

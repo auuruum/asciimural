@@ -2,6 +2,7 @@
 //! keys, keeping comments and settings it doesn't know about; the daemon
 //! validates the result before writing it.
 
+use asciimural_core::asc::{Param, ParamValue};
 use asciimural_core::config::{ColorChoice, MouseMode, RendererMode, ScreenConfig};
 use asciimural_core::{Config, Fit};
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
@@ -22,6 +23,7 @@ pub enum Edit {
         screen: String,
         look: ScreenConfig,
         keyboard: bool,
+        params: Vec<(Param, ParamValue)>,
     },
 }
 
@@ -55,8 +57,27 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String, String> {
             screen,
             look,
             keyboard,
+            params,
         } => {
             customize(root, &config, screen, look);
+            for (p, value) in params {
+                if value == &p.default_value() {
+                    if let Some(t) = root
+                        .get_mut("params")
+                        .and_then(Item::as_table_like_mut)
+                        .and_then(|t| t.get_mut(&look.wallpaper))
+                        .and_then(Item::as_table_like_mut)
+                    {
+                        t.remove(&p.name);
+                    }
+                } else {
+                    let v = p
+                        .value_to_toml(value)
+                        .ok_or_else(|| format!("invalid parameter {}", p.name))?;
+                    let v = v.to_string().parse::<Value>().map_err(|e| e.to_string())?;
+                    set(table(table(root, "params"), &look.wallpaper), &p.name, v);
+                }
+            }
             allow_keys(root, &config, &look.wallpaper, *keyboard);
         }
     }
@@ -69,6 +90,14 @@ fn customize(root: &mut Table, config: &Config, screen: &str, look: &ScreenConfi
     let base = &config.default_screen;
     let screens = table(root, "screens");
     let target = table(screens, screen);
+    match look.renderer {
+        Some(mode) if look.renderer != base.renderer => {
+            set(target, "renderer", mode.to_string().into())
+        }
+        _ => {
+            target.remove("renderer");
+        }
+    }
     let color = |c: &ColorChoice| Value::from(c.to_string());
     let fit = |f: &Fit| Value::from(f.to_string());
     let entries: [(&str, bool, Value); 7] = [
@@ -204,6 +233,7 @@ mod tests {
         let edit = Edit::Customize {
             screen: "DP-1".into(),
             look: look.clone(),
+            params: Vec::new(),
             keyboard: false,
         };
         let text = apply(Config::STARTER, &edit).unwrap();
@@ -218,6 +248,7 @@ mod tests {
         let edit = Edit::Customize {
             screen: "DP-1".into(),
             look: ScreenConfig::default(),
+            params: Vec::new(),
             keyboard: false,
         };
         let c = parsed(&apply(&text, &edit).unwrap());
@@ -237,6 +268,7 @@ mod tests {
                     screen: "DP-1".into(),
                     look: look.clone(),
                     keyboard: on,
+                    params: Vec::new(),
                 },
             )
             .unwrap()
