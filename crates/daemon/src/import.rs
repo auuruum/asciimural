@@ -24,6 +24,25 @@ pub fn import(path: &Path, dir: &Path) -> Result<Import, String> {
     let (wallpaper, text) = read_wallpaper(path)?;
     crate::budget::validate(&wallpaper).map_err(|e| format!("{}: {e}", path.display()))?;
 
+    let err = |e: io::Error| {
+        format!(
+            "can't import {} into {}: {e}",
+            path.display(),
+            dir.display()
+        )
+    };
+    fs::create_dir_all(dir).map_err(err)?;
+    // Serialize the scan through publication across CLI and app processes.
+    // Keep the lock file: unlinking it would let new writers lock a different inode.
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(".import.lock"))
+        .map_err(err)?;
+    lock.lock().map_err(err)?;
+
     let paths = library_paths(dir).map_err(|e| e.to_string())?;
     // Check all names, including numbered copies even if an earlier one was deleted.
     let identical = |p: &Path| {
@@ -50,14 +69,6 @@ pub fn import(path: &Path, dir: &Path) -> Result<Import, String> {
     if target.to_str().is_none() {
         return Err(format!("{}: library path is not UTF-8", dir.display()));
     }
-    let err = |e: io::Error| {
-        format!(
-            "can't import {} into {}: {e}",
-            path.display(),
-            dir.display()
-        )
-    };
-    fs::create_dir_all(dir).map_err(err)?;
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
     file.write_all(text.as_bytes()).map_err(err)?;
     file.as_file().sync_all().map_err(err)?;

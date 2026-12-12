@@ -20,6 +20,13 @@ fn run(root: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn imported_files(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().file_name() != ".import.lock")
+        .count()
+}
+
 fn success(output: Output) -> String {
     assert!(
         output.status.success(),
@@ -56,6 +63,32 @@ fn import_and_list_work_offline_without_changing_settings() {
 }
 
 #[test]
+fn concurrent_imports_compete_for_the_last_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let library = root.join(LIBRARY);
+    fs::create_dir_all(&library).unwrap();
+    for i in 0..511 {
+        fs::write(library.join(format!("{i}.asc")), "").unwrap();
+    }
+    fs::write(root.join("moon.asc"), MOON).unwrap();
+    fs::write(root.join("noon.asc"), MOON.replace("Moon", "Noon")).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let import = |name| {
+        start.wait();
+        run(root, &["import", name])
+    };
+    let mut results = std::thread::scope(|s| {
+        let first = s.spawn(|| import("moon.asc"));
+        [import("noon.asc"), first.join().unwrap()]
+    });
+    results.sort_by_key(|out| out.status.success());
+    assert!(String::from_utf8_lossy(&results[0].stderr).contains("library is full"));
+    assert!(results[1].status.success());
+    success(run(root, &["list"]));
+}
+
+#[test]
 fn invalid_import_leaves_no_files() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -85,7 +118,7 @@ fn failed_publish_cleans_up_the_temporary_file() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains(&name));
     assert_eq!(fs::read_to_string(library.join(&name)).unwrap(), MOON);
-    assert_eq!(fs::read_dir(library).unwrap().count(), 1);
+    assert_eq!(imported_files(&library), 1);
 }
 
 #[test]
@@ -96,7 +129,7 @@ fn repeated_import_reuses_the_existing_copy() {
     let first = success(run(root, &["import", "test.asc"]));
     assert_eq!(success(run(root, &["import", "test.asc"])), first);
     assert_eq!(success(run(root, &["import", &first])), first);
-    assert_eq!(fs::read_dir(root.join(LIBRARY)).unwrap().count(), 1);
+    assert_eq!(imported_files(&root.join(LIBRARY)), 1);
 }
 
 #[test]
@@ -112,5 +145,5 @@ fn name_conflict_keeps_both_files_and_reuses_the_numbered_copy() {
     assert_eq!(fs::read_to_string(library.join("test.asc")).unwrap(), MOON);
     assert_eq!(fs::read_to_string(&printed).unwrap(), DONUT);
     assert_eq!(success(run(root, &["import", "test.asc"])), printed);
-    assert_eq!(fs::read_dir(library).unwrap().count(), 2);
+    assert_eq!(imported_files(&library), 2);
 }

@@ -351,21 +351,27 @@ fn watch_library(
     use notify::{EventKind, RecursiveMode, Watcher};
 
     std::fs::create_dir_all(dir)?;
-    let mut watcher =
-        notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+    // Watch the app data directory so replacing wallpapers/ doesn't end the watch.
+    let library = dir.to_owned();
+    let mut watcher = notify::RecommendedWatcher::new(
+        move |event: notify::Result<notify::Event>| match event {
             Ok(event)
                 if !matches!(event.kind, EventKind::Access(_))
                     && event.paths.iter().any(|p| {
-                        p.extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("asc"))
+                        p == &library
+                            || (p.parent() == Some(library.as_path())
+                                && p.extension()
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("asc")))
                     }) =>
             {
                 let _ = changed.try_send(());
             }
             Err(e) => log::warn!("can't watch library: {e}"),
             _ => {}
-        })?;
-    watcher.watch(dir, RecursiveMode::NonRecursive)?;
+        },
+        notify::Config::default().with_follow_symlinks(false),
+    )?;
+    watcher.watch(dir.parent().unwrap_or(dir), RecursiveMode::Recursive)?;
     Ok(watcher)
 }
 
@@ -763,6 +769,29 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(5)),
             Ok(Update::Library(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn recreated_library_still_reports_imports() {
+        let root = tempfile::tempdir().unwrap();
+        let library = root.path().join("wallpapers");
+        let (tx, mut rx) = tokio_mpsc::channel(1);
+        let _watcher = watch_library(&library, tx).unwrap();
+        std::fs::remove_dir(&library).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::create_dir(&library).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(library.join("new.asc"), builtin::ALL[0].1).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
