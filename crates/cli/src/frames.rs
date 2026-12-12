@@ -129,12 +129,15 @@ pub fn shader_grid(
         .cursor
         .unwrap_or((still.width as f32 / 2.0, still.height as f32 / 2.0));
     let gpu = shaders.gpu()?;
-    let mut runner = shader::Runner::new();
     let fps = f64::from(wallpaper.fps().unwrap_or(30.0));
-    let steps = if program.memory {
-        (still.time * fps).floor() as u64
+    let frames_by_then = (still.time * fps).floor();
+    // A shader with memory runs every frame up to `time`; one without
+    // runs once, with the frame count playback has by then.
+    let (steps, mut runner) = if program.memory {
+        (frames_by_then as u64, shader::Runner::new())
     } else {
-        0
+        let frame = frames_by_then.clamp(0.0, f64::from(u32::MAX)) as u32;
+        (0, shader::Runner::starting_at(frame))
     };
     if steps > 60 * 240 {
         return Err(

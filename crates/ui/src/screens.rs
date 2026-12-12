@@ -310,6 +310,7 @@ fn sentence(app: &mut App, ui: &mut Ui, width: f32) {
         app.remote.send(Command::Request(Request::Set {
             wallpaper: spec.clone(),
             screen: None,
+            checked: None,
         }));
     }
     if customize {
@@ -378,6 +379,7 @@ fn strip(app: &mut App, ui: &mut Ui, width: f32) {
             app.remote.send(Command::Request(Request::Set {
                 wallpaper: entry.spec.clone(),
                 screen: Some(screen.name.clone()),
+                checked: None,
             }));
         }
         let name_color = if response.hovered() {

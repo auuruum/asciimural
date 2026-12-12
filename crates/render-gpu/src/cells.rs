@@ -4,7 +4,7 @@
 //! Nothing goes back to the CPU.
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asciimural_core::effects::RIPPLE_LIFETIME;
 use asciimural_core::{Placement, Rgb};
@@ -12,6 +12,12 @@ use asciimural_shader::{Kernels, Runner, ShaderFrame};
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 
 use super::{Atlas, CellQuad, Glyph, MAX_COORD, Renderer, Slot};
+
+/// How often a device without timestamps waits for a shader frame to time
+/// it: as often as the budget guard checks.
+const WALL_TIMING_EVERY: Duration = Duration::from_secs(1);
+/// Longest wait for a timed frame; a slower one goes unmeasured.
+const WALL_TIMING_WAIT: Duration = Duration::from_secs(2);
 
 /// Most ripples the GPU effects draw at once: as many as the tracker keeps.
 const MAX_RINGS: usize = asciimural_core::input::MAX_RIPPLES;
@@ -111,6 +117,8 @@ pub struct ShaderLayer {
     buffers: Option<Buffers>,
     timer: Option<Timer>,
     gpu_time: Option<Duration>,
+    /// When a frame was last timed by waiting for it (no timestamps).
+    wall_timed: Option<Instant>,
 }
 
 impl ShaderLayer {
@@ -138,6 +146,7 @@ impl ShaderLayer {
     fn forget_timing(&mut self) {
         self.timer = None;
         self.gpu_time = None;
+        self.wall_timed = None;
     }
 
     /// Bytes of video memory this layer holds.
@@ -313,7 +322,27 @@ impl Renderer {
             encoder.copy_buffer_to_buffer(&t.resolve, 0, &t.download, 0, Some(16));
         }
         self.check()?;
-        self.queue.submit([encoder.finish()]);
+        let commands = encoder.finish();
+        // Without timestamps, the guard still needs a GPU time: about once
+        // a second, finish earlier frames, then time this one from submit
+        // to done. It includes the glyph pass, so it errs on the slow side.
+        let wall = self.wall_timing
+            && layer
+                .wall_timed
+                .is_none_or(|at| at.elapsed() >= WALL_TIMING_EVERY);
+        let wait = |index| wgpu::PollType::Wait {
+            submission_index: index,
+            timeout: Some(WALL_TIMING_WAIT),
+        };
+        let drained = wall && self.device.poll(wait(None)).is_ok();
+        let started = Instant::now();
+        let index = self.queue.submit([commands]);
+        if wall {
+            if drained && self.device.poll(wait(Some(index))).is_ok() {
+                layer.gpu_time = Some(started.elapsed());
+            }
+            layer.wall_timed = Some(Instant::now());
+        }
         if let Some(t) = layer.timer.as_mut().filter(|t| t.pending.is_none()) {
             let (send, receive) = mpsc::channel();
             t.download.map_async(wgpu::MapMode::Read, .., move |r| {

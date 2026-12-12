@@ -316,7 +316,9 @@ impl Report {
         };
         json!({
             "check": JSON_VERSION,
-            "file": self.file,
+            // Paths that aren't UTF-8 are written lossily: serializing a
+            // `PathBuf` would fail, and `json!` panics on that.
+            "file": self.file.to_string_lossy(),
             "name": self.name,
             "kind": self.kind,
             "fps": self.fps,
@@ -325,7 +327,7 @@ impl Report {
             "warnings": self.warnings,
             "errors": self.errors,
             "frames": self.frames.iter().map(|f| json!({
-                "path": f.path,
+                "path": f.path.to_string_lossy(),
                 "time": f.time,
                 "cursor": f.cursor.map(|(x, y)| json!([x, y])),
                 "click_age": f.click,
@@ -343,5 +345,18 @@ impl Report {
                 "notes": c.notes,
             })),
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn paths_that_are_not_utf8_still_make_json() {
+        let file = std::path::Path::new(OsStr::from_bytes(b"bad\xff.asc"));
+        let json = super::Report::new(file).json();
+        assert_eq!(json["file"], "bad\u{fffd}.asc");
     }
 }

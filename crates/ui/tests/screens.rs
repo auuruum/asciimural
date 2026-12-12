@@ -255,7 +255,7 @@ fn tiles_select_and_set_wallpapers() {
     let sent = &h.state().remote.sent;
     assert!(matches!(
         sent.last(),
-        Some(Command::Request(Request::Set { wallpaper, screen: None })) if wallpaper == "donut"
+        Some(Command::Request(Request::Set { wallpaper, screen: None, .. })) if wallpaper == "donut"
     ));
 }
 

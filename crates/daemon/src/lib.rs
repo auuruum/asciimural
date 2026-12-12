@@ -15,7 +15,7 @@ mod usage;
 pub use usage::ProcessMeter;
 mod watch;
 
-pub use settings::{library, load_wallpaper, resolve};
+pub use settings::{Source, library, load_source, load_wallpaper, resolve, revision};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -58,6 +58,8 @@ pub(crate) enum Msg {
         done: Option<Pending>,
     },
     SettingsError(String),
+    /// New views after a wallpaper file changed; the settings didn't.
+    Views(Vec<View>),
     Pause(bool, Pending),
     Battery(bool),
     /// An edited wallpaper file couldn't be loaded; screens showing it
@@ -119,6 +121,8 @@ struct Output {
     rate: Arc<Rate>,
     drawn: u32,
     meter: Meter,
+    /// Nothing is scheduled to draw (paused or nothing moves).
+    idle: bool,
     heavy: Option<Heavy>,
     renderer: Option<ActiveRenderer>,
 }
@@ -162,8 +166,6 @@ struct Daemon {
     watcher: Option<notify::RecommendedWatcher>,
     power_watch: Option<Sender<()>>,
     notices: Notices,
-    /// When process CPU time was last sampled.
-    cpu_sample: Option<Instant>,
 }
 
 impl Daemon {
@@ -197,7 +199,6 @@ impl Daemon {
             watcher: None,
             power_watch: None,
             notices: Notices::default(),
-            cpu_sample: None,
         }
     }
 
@@ -243,7 +244,8 @@ impl Daemon {
 
     /// A screen finished a measurement window: report its cost, look for
     /// a heavy screen and keep shaders in budget.
-    fn measured(&mut self, id: ScreenId, window: cost::Window, now: Instant) {
+    fn measured(&mut self, id: ScreenId, window: cost::Window) {
+        let limit = self.config.fps_limit(self.on_battery);
         let Some(output) = self.outputs.get_mut(&id) else {
             return;
         };
@@ -252,30 +254,44 @@ impl Daemon {
             && let Some(cells) = view.shader_cells()
             && !view.wallpaper.is_error()
         {
-            let at_minimum = view.shader_fps() <= scene::MIN_SHADER_FPS;
+            let at_minimum = view.effective_shader_fps(limit) <= scene::MIN_SHADER_FPS;
             match output.meter.guard(&window, cells, at_minimum) {
                 Verdict::Fine => {}
                 Verdict::SlowDown(why) => {
-                    view.slow_down();
+                    view.slow_down(limit);
                     let message = format!(
                         "{} is too slow here: {why}; lowered to {:.0} fps",
                         view.wallpaper.name,
-                        view.shader_fps()
+                        view.effective_shader_fps(limit)
                     );
                     log::warn!("{}: {message}", output.screen.name);
                     view.set_warning(Some(message));
+                    // Status shows it now, even if drawing pauses next.
+                    if view.take_wallpaper_changed() {
+                        self.live.wallpaper(id, view.status());
+                    }
                 }
                 Verdict::Stop(why) => {
                     let message = format!("this shader is too slow for this screen: {why}");
                     let selection = view.settings.wallpaper.clone();
                     let name = view.wallpaper.name.clone();
                     view.fail(&message);
+                    if view.take_wallpaper_changed() {
+                        self.live.wallpaper(id, view.status());
+                    }
+                    // The stopped shader's cost is gone; the error
+                    // wallpaper's first draw reports its own.
+                    output.meter.reset();
+                    output.heavy = None;
+                    self.live.heavy(id, None);
+                    self.live.usage(id, live::Usage::default());
                     self.notices.once(
                         &selection,
                         "stopped",
                         format!("asciimural stopped {name}"),
                         format!("{message}. Pick another wallpaper or lower its settings."),
                     );
+                    return;
                 }
             }
         }
@@ -298,20 +314,10 @@ impl Daemon {
             output.heavy = heavy.clone();
             self.live.heavy(id, heavy);
         }
-        let limit = self.config.fps_limit(self.on_battery);
         self.live.usage(
             id,
             output.usage(limit, window.software, window.video_memory),
         );
-        // The process as a whole, once per window of any screen.
-        if self
-            .cpu_sample
-            .is_none_or(|at| now.saturating_duration_since(at) >= cost::WINDOW)
-            && let Some(cpu) = process::cpu_time()
-        {
-            self.cpu_sample = Some(now);
-            self.live.process_cpu(now, cpu);
-        }
     }
 }
 
@@ -333,6 +339,27 @@ impl Daemon {
             );
             v.drawn = 0;
         }
+    }
+}
+
+/// Samples the process's CPU time once per [`cost::WINDOW`], drawing or
+/// not, so `resources` always averages the last ten seconds. Stops with
+/// the daemon.
+fn sample_process_cpu(live: std::sync::Weak<Live>) {
+    let spawned = thread::Builder::new()
+        .name("cpu-sample".into())
+        .spawn(move || {
+            while let Some(live) = live.upgrade() {
+                let Some(cpu) = process::cpu_time() else {
+                    return;
+                };
+                live.process_cpu(Instant::now(), cpu);
+                drop(live);
+                thread::sleep(cost::WINDOW);
+            }
+        });
+    if let Err(e) = spawned {
+        log::warn!("can't sample CPU use: {e}");
     }
 }
 
@@ -400,6 +427,7 @@ impl Host for Daemon {
                 })?,
         );
         self.power_watch = Some(watch::power(self.on_battery, self.tx.clone(), waker));
+        sample_process_cpu(Arc::downgrade(&self.live));
         if self.on_battery {
             log::info!("on battery");
         }
@@ -425,6 +453,11 @@ impl Host for Daemon {
                         done.success();
                     }
                 }
+                Msg::Views(views) => {
+                    for view in views {
+                        self.install(view);
+                    }
+                }
                 Msg::SettingsError(error) => self
                     .live
                     .settings(self.config.playback.pause_behind_fullscreen, Some(error)),
@@ -439,8 +472,12 @@ impl Host for Daemon {
                 }
                 Msg::ReloadWarning { wallpaper, warning } => {
                     for output in self.outputs.values_mut() {
+                        // A screen already showing an error (its renderer
+                        // failed) has no working version to keep: its error
+                        // stays the message.
                         if let Some(view) = output.view.as_mut()
                             && view.settings.wallpaper == wallpaper
+                            && !view.wallpaper.is_error()
                         {
                             view.set_warning(warning.clone());
                             self.live.reloaded(output.screen.id, view.status());
@@ -525,12 +562,18 @@ impl Host for Daemon {
             rate,
             drawn: 0,
             meter: Meter::default(),
+            idle: false,
             heavy: None,
             renderer: None,
         });
         output.screen.clone_from(screen);
         if let Some(v) = output.view.as_mut() {
+            let cells = v.shader_cells();
             v.set_screen(screen.clone());
+            // The guard's budget depends on the grid: measure it afresh.
+            if v.shader_cells() != cells {
+                output.meter.interrupt();
+            }
         }
         let _ = self.work.send(Work::Screen(screen.clone()));
     }
@@ -580,13 +623,21 @@ impl Host for Daemon {
     fn next_frame(&mut self, id: ScreenId, now: Instant) -> Option<Instant> {
         let t = self.seconds(now);
         let limit = self.config.fps_limit(self.on_battery);
-        let output = self.outputs.get(&id)?;
+        let output = self.outputs.get_mut(&id)?;
         let paused =
             self.paused || (self.config.playback.pause_behind_fullscreen && output.covered);
-        output
+        let next = output
             .view
             .as_ref()?
-            .next_frame(self.start, now, t, limit, paused)
+            .next_frame(self.start, now, t, limit, paused);
+        if next.is_none() && !output.idle {
+            // Nothing draws until something changes: a later window must
+            // not span the gap, and the CPU it took is in the past.
+            output.idle = true;
+            output.meter.interrupt();
+            self.live.idle(id);
+        }
+        next
     }
 
     fn frame(&mut self, id: ScreenId, now: Instant) -> Option<Frame<'_>> {
@@ -602,6 +653,7 @@ impl Host for Daemon {
             {
                 self.live.wallpaper(id, view.status());
             }
+            output.idle = false;
             if drawn.presented {
                 output.rate.presented(now);
                 output.drawn += 1;
@@ -616,7 +668,7 @@ impl Host for Daemon {
             window = output.meter.record(&drawn, now);
         }
         if let Some(w) = window {
-            self.measured(id, w, now);
+            self.measured(id, w);
         }
         if drawn.presented {
             self.report(now);

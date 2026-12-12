@@ -1,9 +1,10 @@
 //! Background threads that wake the daemon: the config file changing, and
 //! the computer switching between battery and mains power.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -60,53 +61,99 @@ pub fn config(path: &Path, tx: Sender<Work>) -> notify::Result<RecommendedWatche
 /// How long after the last write to a wallpaper file it reloads.
 const WALLPAPER_SETTLE: Duration = Duration::from_millis(200);
 
+/// What the wallpaper watcher thread matches events against.
+#[derive(Default)]
+struct Watched {
+    /// A path that events name (a configured file, or the target of a
+    /// symlinked one) → the configured files it reloads.
+    files: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    /// Existing ancestors of folders that couldn't be watched yet: any
+    /// change in them retries the watch.
+    ancestors: BTreeSet<PathBuf>,
+}
+
+/// Something the watcher thread waits to settle.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Settling {
+    File(PathBuf),
+    Retry,
+}
+
 /// Watches the `.asc` files on screen, so saving one shows the change.
 pub struct Wallpapers {
     watcher: RecommendedWatcher,
-    dirs: BTreeSet<PathBuf>,
-    files: std::sync::Arc<std::sync::Mutex<BTreeSet<PathBuf>>>,
+    /// Folders registered with the watcher.
+    watching: BTreeSet<PathBuf>,
+    /// Folders wanted but not watched yet (missing, or the watch failed).
+    missing: BTreeSet<PathBuf>,
+    shared: Arc<Mutex<Watched>>,
 }
 
 impl Wallpapers {
     /// Sends [`Work::WallpaperFile`] for each file that changed, once its
-    /// writes settle.
+    /// own writes settle, and [`Work::RetryWatch`] when a folder that
+    /// couldn't be watched may have appeared.
     pub fn start(tx: Sender<Work>) -> notify::Result<Wallpapers> {
-        let files = std::sync::Arc::new(std::sync::Mutex::new(BTreeSet::<PathBuf>::new()));
+        let shared = Arc::new(Mutex::new(Watched::default()));
         let (events_tx, events) = mpsc::channel::<notify::Result<notify::Event>>();
         let watcher = notify::recommended_watcher(events_tx)?;
-        let watched = files.clone();
+        let watched = shared.clone();
         thread::Builder::new()
             .name("wallpaper-watch".into())
             .spawn(move || {
-                let changed = |e: notify::Result<notify::Event>| -> Vec<PathBuf> {
+                let changed = |e: notify::Result<notify::Event>| -> Vec<Settling> {
                     let Ok(e) = e else { return Vec::new() };
                     if matches!(e.kind, EventKind::Access(_)) {
                         return Vec::new();
                     }
-                    let files = watched.lock().unwrap();
-                    e.paths.into_iter().filter(|p| files.contains(p)).collect()
-                };
-                while let Ok(event) = events.recv() {
-                    let mut pending: BTreeSet<PathBuf> = changed(event).into_iter().collect();
-                    if pending.is_empty() {
-                        continue;
-                    }
-                    let mut deadline = Instant::now() + WALLPAPER_SETTLE;
-                    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                        match events.recv_timeout(remaining) {
-                            Ok(event) => {
-                                let more = changed(event);
-                                if !more.is_empty() {
-                                    pending.extend(more);
-                                    deadline = Instant::now() + WALLPAPER_SETTLE;
-                                }
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    let w = watched.lock().unwrap();
+                    let mut out = Vec::new();
+                    for p in e.paths {
+                        if let Some(files) = w.files.get(&p) {
+                            out.extend(files.iter().cloned().map(Settling::File));
+                        }
+                        if p.parent().is_some_and(|d| w.ancestors.contains(d)) {
+                            out.push(Settling::Retry);
                         }
                     }
-                    for path in pending {
-                        if tx.send(Work::WallpaperFile(path)).is_err() {
+                    out
+                };
+                // Each file settles on its own: a file saved over and over
+                // doesn't hold back another one.
+                let mut pending: BTreeMap<Settling, Instant> = BTreeMap::new();
+                loop {
+                    let next = pending.values().min().copied();
+                    let event = match next {
+                        None => events
+                            .recv()
+                            .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                        Some(due) => {
+                            events.recv_timeout(due.saturating_duration_since(Instant::now()))
+                        }
+                    };
+                    match event {
+                        Ok(event) => {
+                            let now = Instant::now();
+                            for what in changed(event) {
+                                pending.insert(what, now + WALLPAPER_SETTLE);
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    let now = Instant::now();
+                    let due: Vec<Settling> = pending
+                        .iter()
+                        .filter(|&(_, &at)| at <= now)
+                        .map(|(what, _)| what.clone())
+                        .collect();
+                    for what in due {
+                        pending.remove(&what);
+                        let work = match what {
+                            Settling::File(path) => Work::WallpaperFile(path),
+                            Settling::Retry => Work::RetryWatch,
+                        };
+                        if tx.send(work).is_err() {
                             return;
                         }
                     }
@@ -115,28 +162,84 @@ impl Wallpapers {
             .map_err(|e| notify::Error::generic(&e.to_string()))?;
         Ok(Wallpapers {
             watcher,
-            dirs: BTreeSet::new(),
-            files,
+            watching: BTreeSet::new(),
+            missing: BTreeSet::new(),
+            shared,
         })
     }
 
-    /// Watches exactly these files (their folders, since editors replace
-    /// files when they save).
-    pub fn set(&mut self, files: BTreeSet<PathBuf>) {
-        let dirs: BTreeSet<PathBuf> = files
-            .iter()
-            .filter_map(|f| f.parent().map(Path::to_path_buf))
-            .collect();
-        for gone in self.dirs.difference(&dirs) {
-            let _ = self.watcher.unwatch(gone);
-        }
-        for new in dirs.difference(&self.dirs) {
-            if let Err(e) = self.watcher.watch(new, RecursiveMode::NonRecursive) {
-                log::warn!("can't watch {} for changes: {e}", new.display());
+    /// Watches exactly these files: their folders, since editors replace
+    /// files when they save, and for a symlink the folder of its target as
+    /// well. Folders that can't be watched yet are retried when their
+    /// nearest existing ancestor changes. Returns the files whose folder
+    /// became watched only now, after an earlier failure: they may have
+    /// changed unseen.
+    pub fn set(&mut self, files: BTreeSet<PathBuf>) -> Vec<PathBuf> {
+        let mut names: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+        for file in &files {
+            names.entry(file.clone()).or_default().insert(file.clone());
+            if let Ok(target) = std::fs::canonicalize(file)
+                && &target != file
+            {
+                names.entry(target).or_default().insert(file.clone());
             }
         }
-        self.dirs = dirs;
-        *self.files.lock().unwrap() = files;
+        let dirs: BTreeSet<PathBuf> = names
+            .keys()
+            .filter_map(|f| f.parent().map(Path::to_path_buf))
+            .collect();
+        let mut missing = BTreeSet::new();
+        let mut ancestors = BTreeSet::new();
+        let mut recovered = Vec::new();
+        let mut wanted = BTreeSet::new();
+        for dir in &dirs {
+            if self.watching.contains(dir) || self.watch(dir) {
+                wanted.insert(dir.clone());
+                if self.missing.contains(dir) {
+                    recovered.extend(
+                        names
+                            .iter()
+                            .filter(|(name, _)| name.parent() == Some(dir))
+                            .flat_map(|(_, configured)| configured.iter().cloned()),
+                    );
+                }
+                continue;
+            }
+            missing.insert(dir.clone());
+            if let Some(ancestor) = dir.ancestors().skip(1).find(|a| a.is_dir()) {
+                let ancestor = ancestor.to_path_buf();
+                if self.watching.contains(&ancestor) || self.watch(&ancestor) {
+                    wanted.insert(ancestor.clone());
+                    ancestors.insert(ancestor);
+                }
+            }
+        }
+        for gone in self.watching.difference(&wanted) {
+            let _ = self.watcher.unwatch(gone);
+        }
+        self.watching = wanted;
+        self.missing = missing;
+        let mut shared = self.shared.lock().unwrap();
+        shared.files = names;
+        shared.ancestors = ancestors;
+        recovered.sort();
+        recovered.dedup();
+        recovered
+    }
+
+    fn watch(&mut self, dir: &Path) -> bool {
+        match self.watcher.watch(dir, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                self.watching.insert(dir.to_path_buf());
+                true
+            }
+            Err(e) => {
+                if !self.missing.contains(dir) {
+                    log::warn!("can't watch {} for changes yet: {e}", dir.display());
+                }
+                false
+            }
+        }
     }
 }
 

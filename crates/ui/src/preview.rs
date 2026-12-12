@@ -196,7 +196,9 @@ impl Previews {
                 let grid = match self.shaders.grid(&frame, &mut p.runner) {
                     Ok(grid) => grid,
                     Err(e) => {
+                        // The error scene is drawn on the next pass.
                         p.view.fail(&e);
+                        ui.ctx().request_repaint();
                         return;
                     }
                 };

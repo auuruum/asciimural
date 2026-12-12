@@ -38,6 +38,8 @@ pub(crate) enum Work {
     Reload,
     /// A wallpaper file on screen was saved.
     WallpaperFile(PathBuf),
+    /// A folder that couldn't be watched may exist now.
+    RetryWatch,
     Ipc(Request, Pending),
     Stop,
 }
@@ -47,7 +49,14 @@ pub(crate) struct Control {
     library: PathBuf,
     screens: BTreeMap<ScreenId, Screen>,
     metrics: CellMetrics,
-    cache: HashMap<String, Result<Loaded, String>>,
+    cache: HashMap<String, Result<Arc<Loaded>, String>>,
+    /// The last version of each selected wallpaper that loaded. Clearing
+    /// the cache (settings changes) keeps it, so a rejected edit still on
+    /// disk never replaces a working wallpaper with an error.
+    good: HashMap<String, Arc<Loaded>>,
+    /// Selections shown from `good` because their file doesn't load, with
+    /// the warning to show.
+    held: HashMap<String, String>,
     engine: Option<Result<Engine, ScriptError>>,
     host: Sender<Msg>,
     waker: Waker,
@@ -72,6 +81,8 @@ impl Control {
             screens: BTreeMap::new(),
             metrics,
             cache: HashMap::new(),
+            good: HashMap::new(),
+            held: HashMap::new(),
             engine: None,
             host,
             waker,
@@ -119,6 +130,7 @@ impl Control {
                     }
                 }
                 Work::WallpaperFile(path) => self.file_changed(&path),
+                Work::RetryWatch => self.watch_wallpapers(),
                 Work::Ipc(request, pending) if !pending.reply.is_closed() => {
                     self.request(request, pending)
                 }
@@ -138,11 +150,15 @@ impl Control {
     fn prepare(&mut self, screen: Screen) -> View {
         let settings = self.settings.config.screen(&screen.name);
         let spec = &settings.wallpaper;
-        let loaded = self
-            .cache
-            .entry(spec.clone())
-            .or_insert_with(|| load(spec, &mut self.engine));
-        let prepared = match loaded {
+        let loaded = match self.cache.get(spec) {
+            Some(loaded) => loaded.clone(),
+            None => {
+                let loaded = self.load(spec).or_else(|e| self.hold(spec, &e).ok_or(e));
+                self.cache.insert(spec.clone(), loaded.clone());
+                loaded
+            }
+        };
+        let prepared = match &loaded {
             Ok(loaded) => {
                 let params = match &loaded.shader {
                     Some(program) => {
@@ -169,7 +185,34 @@ impl Control {
             log::error!("{e}");
             Prepared::error(&e)
         });
-        View::new(screen, settings, prepared, self.metrics)
+        let warning = self.held.get(spec).cloned();
+        let mut view = View::new(screen, settings, prepared, self.metrics);
+        if !view.wallpaper.is_error() {
+            view.set_warning(warning);
+        }
+        view
+    }
+
+    /// Loads `spec` from disk and remembers it as its last good version.
+    fn load(&mut self, spec: &str) -> Result<Arc<Loaded>, String> {
+        let loaded = Arc::new(load(spec, &mut self.engine)?);
+        self.good.insert(spec.to_owned(), loaded.clone());
+        self.held.remove(spec);
+        Ok(loaded)
+    }
+
+    /// `spec` failed to load with `error`: its last good version, if there
+    /// is one, with a warning that says so.
+    fn hold(&mut self, spec: &str, error: &str) -> Option<Arc<Loaded>> {
+        let good = self.good.get(spec)?.clone();
+        log::error!("{error}; still showing the last version that loaded");
+        self.held.insert(
+            spec.to_owned(),
+            format!(
+                "the saved file can't be shown ({error}); still showing the last version that loaded"
+            ),
+        );
+        Some(good)
     }
 
     fn apply(&mut self, target: Option<&str>, done: Option<Pending>) {
@@ -180,19 +223,9 @@ impl Control {
     }
 
     /// Prepares new views for the screens `pick` selects (by screen and
-    /// its `wallpaper` setting).
+    /// its `wallpaper` setting) and applies the current settings.
     fn apply_where(&mut self, pick: impl Fn(&Screen, &str) -> bool, done: Option<Pending>) {
-        let config = &self.settings.config;
-        let screens: Vec<_> = self
-            .screens
-            .values()
-            .filter(|screen| pick(screen, &config.screen(&screen.name).wallpaper))
-            .cloned()
-            .collect();
-        let views = screens
-            .into_iter()
-            .map(|screen| self.prepare(screen))
-            .collect();
+        let views = self.views_where(pick);
         self.tray.enable(self.settings.config.system.tray);
         self.send(Msg::Apply {
             config: self.settings.config.clone(),
@@ -202,19 +235,45 @@ impl Control {
         self.watch_wallpapers();
     }
 
-    /// Watches the files of the wallpapers on screen.
+    /// New views for the screens `pick` selects.
+    fn views_where(&mut self, pick: impl Fn(&Screen, &str) -> bool) -> Vec<View> {
+        let config = &self.settings.config;
+        let screens: Vec<_> = self
+            .screens
+            .values()
+            .filter(|screen| pick(screen, &config.screen(&screen.name).wallpaper))
+            .cloned()
+            .collect();
+        screens
+            .into_iter()
+            .map(|screen| self.prepare(screen))
+            .collect()
+    }
+
+    /// Watches the files of the wallpapers on screen, and forgets the last
+    /// good versions of wallpapers no longer selected.
     fn watch_wallpapers(&mut self) {
+        let config = &self.settings.config;
+        let selected: BTreeSet<String> = self
+            .screens
+            .values()
+            .map(|s| config.screen(&s.name).wallpaper)
+            .collect();
+        self.good.retain(|spec, _| selected.contains(spec));
+        self.held.retain(|spec, _| selected.contains(spec));
         let Some(files) = self.files.as_mut() else {
             return;
         };
-        let config = &self.settings.config;
-        let paths: BTreeSet<PathBuf> = self
-            .screens
-            .values()
-            .filter_map(|s| settings::wallpaper_path(&config.screen(&s.name).wallpaper).ok()?)
+        let paths: BTreeSet<PathBuf> = selected
+            .iter()
+            .filter_map(|spec| settings::wallpaper_path(spec).ok()?)
             .filter_map(|p| std::path::absolute(p).ok())
             .collect();
-        files.set(paths);
+        // Files in folders that just became watchable may have changed
+        // unseen.
+        for path in files.set(paths) {
+            self.file_changed(&path);
+        }
     }
 
     /// A wallpaper file on screen was saved: show the new version, or keep
@@ -234,30 +293,33 @@ impl Control {
                     == Some(path)
             })
             .collect();
+        // Only views change: the settings and their diagnostics stay.
         for spec in specs {
-            match load(&spec, &mut self.engine) {
+            match self.load(&spec) {
                 Ok(loaded) => {
                     log::info!("{spec}: changed on disk; reloading");
                     self.cache.insert(spec.clone(), Ok(loaded));
-                    self.apply_where(|_, w| w == spec, None);
+                    let views = self.views_where(|_, w| w == spec);
+                    self.send(Msg::Views(views));
                     self.send(Msg::ReloadWarning {
                         wallpaper: spec,
                         warning: None,
                     });
                 }
-                Err(e) if matches!(self.cache.get(&spec), Some(Ok(_))) => {
-                    log::error!("{e}; still showing the last version that loaded");
-                    self.send(Msg::ReloadWarning {
-                        wallpaper: spec,
-                        warning: Some(format!(
-                            "the saved file can't be shown ({e}); still showing the last version that loaded"
-                        )),
-                    });
-                }
-                Err(e) => {
-                    self.cache.insert(spec.clone(), Err(e));
-                    self.apply_where(|_, w| w == spec, None);
-                }
+                Err(e) => match self.hold(&spec, &e) {
+                    Some(good) => {
+                        self.cache.insert(spec.clone(), Ok(good));
+                        self.send(Msg::ReloadWarning {
+                            warning: self.held.get(&spec).cloned(),
+                            wallpaper: spec,
+                        });
+                    }
+                    None => {
+                        self.cache.insert(spec.clone(), Err(e));
+                        let views = self.views_where(|_, w| w == spec);
+                        self.send(Msg::Views(views));
+                    }
+                },
             }
         }
     }
@@ -275,7 +337,11 @@ impl Control {
                 self.send(Msg::Pause(matches!(request, Request::Pause), pending));
                 return;
             }
-            Request::Set { wallpaper, screen } => match self.select(wallpaper, screen.as_deref()) {
+            Request::Set {
+                wallpaper,
+                screen,
+                checked,
+            } => match self.select(wallpaper, screen.as_deref(), checked.as_deref()) {
                 Ok(only_target) => {
                     self.apply(screen.as_deref().filter(|_| only_target), Some(pending));
                     return;
@@ -297,6 +363,7 @@ impl Control {
                 }
                 Err(e) => Err(e),
             },
+            Request::Source { wallpaper } => self.source(&wallpaper),
             Request::Subscribe | Request::Status | Request::Resources => {
                 unreachable!("handled by IPC runtime")
             }
@@ -304,8 +371,44 @@ impl Control {
         let _ = pending.reply.send(response);
     }
 
+    /// The text of the version of `spec` on screen.
+    fn source(&self, spec: &str) -> Result<Response, Failure> {
+        let unavailable = |why: &str| {
+            Err(Failure::new(
+                ErrorCode::Unavailable,
+                format!("{spec}: {why}"),
+            ))
+        };
+        let Some(loaded) = self.good.get(spec) else {
+            return unavailable("not a wallpaper file on screen");
+        };
+        let Some(text) = &loaded.text else {
+            return unavailable("a built-in has no file");
+        };
+        // Leave room for the frame around it; escaping can grow the text.
+        let escaped: usize = text
+            .bytes()
+            .map(|b| match b {
+                b'"' | b'\\' => 2,
+                ..0x20 => 6,
+                _ => 1,
+            })
+            .sum();
+        if escaped > asciimural_ipc::MAX_LINE_BYTES - 1024 {
+            return unavailable("too large to send; read the file");
+        }
+        Ok(Response::Source {
+            text: text.to_string(),
+        })
+    }
+
     /// Return whether only the requested screen needs a new view.
-    fn select(&mut self, spec: String, screen: Option<&str>) -> Result<bool, Failure> {
+    fn select(
+        &mut self,
+        spec: String,
+        screen: Option<&str>,
+        checked: Option<&str>,
+    ) -> Result<bool, Failure> {
         if let Some(name) = screen
             && (name == "default" || !self.screens.values().any(|screen| screen.name == name))
         {
@@ -317,7 +420,7 @@ impl Control {
         let before = self.settings.editable()?;
         let only_target = before == self.settings.text && self.settings.disk_error.is_none();
         let spec = settings::resolve(spec, &self.library)?;
-        self.save_wallpaper(&before, spec, screen)?;
+        self.save_wallpaper(&before, spec, screen, checked)?;
         Ok(only_target)
     }
 
@@ -333,7 +436,7 @@ impl Control {
             .iter()
             .position(|w| w.wallpaper == current)
             .map_or(0, |i| (i + 1) % wallpapers.len());
-        self.save_wallpaper(&before, wallpapers[next].wallpaper.clone(), None)
+        self.save_wallpaper(&before, wallpapers[next].wallpaper.clone(), None, None)
     }
 
     fn save_wallpaper(
@@ -341,9 +444,21 @@ impl Control {
         before: &str,
         spec: String,
         screen: Option<&str>,
+        checked: Option<&str>,
     ) -> Result<(), Failure> {
         let loaded = load(&spec, &mut self.engine)
             .map_err(|e| Failure::new(ErrorCode::InvalidWallpaper, e))?;
+        if let Some(checked) = checked
+            && loaded.text.as_deref().map(settings::revision).as_deref() != Some(checked)
+        {
+            return Err(Failure::new(
+                ErrorCode::InvalidWallpaper,
+                format!("{spec} changed after it was checked; run the command again"),
+            ));
+        }
+        let loaded = Arc::new(loaded);
+        self.good.insert(spec.clone(), loaded.clone());
+        self.held.remove(&spec);
         self.settings
             .save(before, settings::set_wallpaper(before, &spec, screen)?)?;
         self.cache.clear();
@@ -354,12 +469,14 @@ impl Control {
 
 struct Loaded {
     wallpaper: Wallpaper,
+    /// The file text, for `source`; `None` for a built-in.
+    text: Option<Arc<str>>,
     program: Option<Program>,
     shader: Option<Arc<asciimural_shader::Program>>,
 }
 
 fn load(spec: &str, engine: &mut Option<Result<Engine, ScriptError>>) -> Result<Loaded, String> {
-    let wallpaper = settings::load_wallpaper(spec)?;
+    let settings::Source { wallpaper, text } = settings::load_source(spec)?;
     let program = match &wallpaper.content {
         Content::Script(s) => Some(
             engine
@@ -379,6 +496,7 @@ fn load(spec: &str, engine: &mut Option<Result<Engine, ScriptError>>) -> Result<
     };
     Ok(Loaded {
         wallpaper,
+        text,
         program,
         shader,
     })

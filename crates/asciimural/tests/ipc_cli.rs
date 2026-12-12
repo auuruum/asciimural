@@ -52,7 +52,12 @@ async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
             .unwrap();
         let RequestFrame { request, id, .. } = RequestFrame::decode(&line).unwrap();
         let response = match (args[0], request) {
-            ("set", Request::Set { wallpaper, screen }) => {
+            (
+                "set",
+                Request::Set {
+                    wallpaper, screen, ..
+                },
+            ) => {
                 assert_eq!(screen.as_deref(), Some("DP-1"));
                 // The CLI resolves relative paths against its own directory.
                 // The OS may return the physical path for a symlinked cwd.

@@ -55,7 +55,9 @@ impl State {
         };
         State {
             spec: spec.to_owned(),
-            params: app.entry(spec).map_or_else(Vec::new, |e| e.params(config)),
+            params: app
+                .entry(spec)
+                .map_or_else(Vec::new, |e| e.params_as(config, spec)),
             schema: app
                 .entry(spec)
                 .and_then(|e| e.shader.as_ref())
@@ -86,7 +88,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .as_ref()
         .map_or(&[][..], |s| s.params.as_slice());
     if state.schema != schema {
-        state.params = entry.params(&app.remote.config);
+        state.params = entry.params_as(&app.remote.config, &state.spec);
         state.schema = schema.to_vec();
         state.expanded = None;
     }

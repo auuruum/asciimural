@@ -49,7 +49,7 @@ terminal error and close it. Machine-readable codes are `protocol`,
 
 | `request` | Additional fields | Successful `response.kind` |
 |---|---|---|
-| `set` | `wallpaper`: built-in name, unique library title, or absolute/`~/` path; `screen`: connected name, omitted or `null` for all screens | `ok` |
+| `set` | `wallpaper`: built-in name, unique library title, or absolute/`~/` path; `screen`: connected name, omitted or `null` for all screens; `checked` (optional): the revision of the file the client checked; refused with `invalid_wallpaper` if the file changed since | `ok` |
 | `next` | — | `ok` |
 | `pause`, `resume` | — | `ok` |
 | `list` | — | `library`, with `wallpapers`: array of `{name, wallpaper, builtin}`; `wallpaper` is the unambiguous selection |
@@ -58,6 +58,10 @@ terminal error and close it. Machine-readable codes are `protocol`,
 | `get_settings` | — | `settings`, with `toml`: last good config text; `disk_error`: `null` or a diagnostic |
 | `set_settings` | `expected`: exact text from `get_settings`; `toml`: complete replacement document | `ok` |
 | `subscribe` | — | `status`, then pushed events on that connection |
+| `source` | `wallpaper`: a selection on screen | `source`, with `text`: the file text of the version the daemon shows (the last one that loaded); `unavailable` for built-ins, other selections and files too large to send |
+
+A revision is the 64-bit FNV-1a hash of the file's bytes as 16 lowercase
+hex digits (`asciimural_daemon::revision`).
 
 See [settings](config.md) for what persists. `set_settings` uses the config
 parser and refuses to overwrite a changed or invalid file. Fetch settings
@@ -103,10 +107,13 @@ The `response.resources` object contains:
   driver measurement.
 - `screens`: entries with `id`, `name`, `wallpaper`, `renderer`, `heavy` as
   in status, plus `software` (boolean), `fps_target`, `fps`, `cpu_percent`,
-  `frame_cpu_ms`, `frame_gpu_ms` (nullable shader timestamps) and
+  `frame_cpu_ms`, `frame_gpu_ms` (nullable; shader timestamps, or a timed
+  frame per second on a GPU without them) and
   `video_bytes` (per-screen estimate, not the shared atlas). Per-screen
   timings exclude the first draw after a wallpaper or renderer change, so
   adapter setup and pipeline compilation don't affect the runtime budget.
+  They cover only drawing since the screen last stopped (paused, or nothing
+  moving); a screen that isn't drawing reports no CPU.
 
 The CLI's separate `resources --json` format has `resources: 1`,
 `daemon_running`, `daemon` (the IPC resources object), `app` (array of

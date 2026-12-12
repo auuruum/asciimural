@@ -148,12 +148,14 @@ mod linux {
     /// ...). Each DRM client is counted once.
     pub fn drm_vram(pid: u32) -> Option<u64> {
         let dir = fs::read_dir(format!("/proc/{pid}/fdinfo")).ok()?;
-        let mut clients: HashMap<String, u64> = HashMap::new();
+        // A client id is only unique on its device (`drm-pdev`).
+        let mut clients: HashMap<(String, String), u64> = HashMap::new();
         for entry in dir.flatten() {
             let Ok(text) = fs::read_to_string(entry.path()) else {
                 continue;
             };
             let mut client = None;
+            let mut device = String::new();
             let mut bytes = None;
             for line in text.lines() {
                 let Some((key, value)) = line.split_once(':') else {
@@ -161,6 +163,9 @@ mod linux {
                 };
                 if key == "drm-client-id" {
                     client = Some(value.trim().to_owned());
+                }
+                if key == "drm-pdev" {
+                    value.trim().clone_into(&mut device);
                 }
                 let vram = key == "drm-memory-vram"
                     || key == "drm-total-vram"
@@ -171,7 +176,7 @@ mod linux {
                 }
             }
             if let (Some(c), Some(bytes)) = (client, bytes) {
-                let e = clients.entry(c).or_default();
+                let e = clients.entry((device, c)).or_default();
                 *e = (*e).max(bytes);
             }
         }

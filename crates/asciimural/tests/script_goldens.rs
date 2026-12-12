@@ -68,8 +68,12 @@ fn compare(name: &str, file: &Path, args: &[&str], out_name: &str) {
         return;
     }
     assert!(output.status.success(), "{stderr}");
-    if std::env::var_os("ASCIIMURAL_UPDATE_SCRIPT_GOLDENS").is_some() && out_name == name {
-        fs::copy(out, golden).unwrap();
+    // Refreshing copies the script pictures only. The shader comparisons
+    // would race the copies (tests run in parallel), so they are skipped.
+    if std::env::var_os("ASCIIMURAL_UPDATE_SCRIPT_GOLDENS").is_some() {
+        if out_name == name {
+            fs::copy(out, golden).unwrap();
+        }
         return;
     }
     let (size, actual) = decode(&out);

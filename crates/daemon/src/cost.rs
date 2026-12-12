@@ -128,6 +128,16 @@ impl Meter {
         *self = Meter::default();
     }
 
+    /// Drawing stopped (paused, idle) or its grid changed: the next draw
+    /// starts a new window, the guard's streak starts over, and averages
+    /// cover only the drawing that follows. A slowdown stays.
+    pub fn interrupt(&mut self) {
+        *self = Meter {
+            slowed: self.slowed,
+            ..Meter::default()
+        };
+    }
+
     /// The share of one core over the last [`HEAVY_WINDOW`].
     pub fn cpu_share(&self) -> f64 {
         let (cpu, span) = self
@@ -209,7 +219,11 @@ impl Meter {
             })
         } else {
             let budget = GPU_BUDGET.mul_f64(scale);
-            window.gpu_per_frame().filter(|&t| t > budget).map(|t| {
+            // A window without a GPU sample says nothing either way.
+            let Some(t) = window.gpu_per_frame() else {
+                return Verdict::Fine;
+            };
+            (t > budget).then(|| {
                 format!(
                     "it takes {:.2} ms of GPU time per frame (budget {:.2} ms for this screen)",
                     t.as_secs_f64() * 1000.0,
@@ -349,5 +363,34 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(m.guard(&soft, 30_000, false), Verdict::Fine);
         }
+    }
+
+    #[test]
+    fn pauses_and_unmeasured_windows_do_not_count() {
+        let mut m = Meter::default();
+        let w = Window {
+            span: WINDOW,
+            frames: 30,
+            gpu: Duration::from_millis(90),
+            gpu_frames: 30,
+            ..Window::default()
+        };
+        let unmeasured = Window {
+            gpu_frames: 0,
+            gpu: Duration::ZERO,
+            ..w
+        };
+        assert_eq!(m.guard(&w, 30_000, false), Verdict::Fine);
+        assert_eq!(m.guard(&w, 30_000, false), Verdict::Fine);
+        // No sample neither breaks nor extends the streak...
+        assert_eq!(m.guard(&unmeasured, 30_000, false), Verdict::Fine);
+        // ...but a pause starts it over.
+        m.interrupt();
+        assert_eq!(m.guard(&w, 30_000, false), Verdict::Fine);
+        assert_eq!(m.guard(&w, 30_000, false), Verdict::Fine);
+        assert!(matches!(m.guard(&w, 30_000, false), Verdict::SlowDown(_)));
+        m.interrupt();
+        assert!(m.slowed, "a slowdown outlasts a pause");
+        assert!(m.starting());
     }
 }

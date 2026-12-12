@@ -4,6 +4,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use asciimural_core::asc::MAX_FILE_BYTES;
@@ -183,12 +184,56 @@ fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> &'a mut dyn TableLike 
 
 /// Loads a `wallpaper` setting: a built-in name or an `.asc` path.
 pub fn load_wallpaper(spec: &str) -> Result<Wallpaper, String> {
-    match wallpaper_path(spec)? {
-        Some(path) => read_wallpaper(&path),
-        None => builtin::get(spec).ok_or_else(|| {
-            format!("no wallpaper called {spec:?}; use `asciimural list` or give an .asc file path")
-        }),
+    load_source(spec).map(|s| s.wallpaper)
+}
+
+/// A wallpaper as loaded, with the file text it came from.
+pub struct Source {
+    pub wallpaper: Wallpaper,
+    /// The file's text; `None` for a built-in.
+    pub text: Option<Arc<str>>,
+}
+
+impl Source {
+    /// The [`revision`] of the file text; `None` for a built-in.
+    pub fn revision(&self) -> Option<String> {
+        self.text.as_deref().map(revision)
     }
+}
+
+/// Like [`load_wallpaper`], keeping the file text.
+pub fn load_source(spec: &str) -> Result<Source, String> {
+    match wallpaper_path(spec)? {
+        Some(path) => {
+            let (wallpaper, text) = read_wallpaper(&path)?;
+            Ok(Source {
+                wallpaper,
+                text: Some(text.into()),
+            })
+        }
+        None => builtin::get(spec)
+            .map(|wallpaper| Source {
+                wallpaper,
+                text: None,
+            })
+            .ok_or_else(|| {
+                format!(
+                    "no wallpaper called {spec:?}; use `asciimural list` or give an .asc file path"
+                )
+            }),
+    }
+}
+
+/// Names one version of a wallpaper file's text (64-bit FNV-1a, in hex):
+/// stable across builds, so a client can tell the daemon which version it
+/// checked.
+pub fn revision(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in text.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// The file a `wallpaper` setting names, with `~/` expanded; `None` for a
@@ -213,13 +258,13 @@ pub(crate) fn looks_like_path(spec: &str) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("asc"))
 }
 
-fn read_wallpaper(path: &Path) -> Result<Wallpaper, String> {
+fn read_wallpaper(path: &Path) -> Result<(Wallpaper, String), String> {
     let text = read_disk(path, MAX_FILE_BYTES)?;
     let parsed = Wallpaper::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     for w in &parsed.warnings {
         log::warn!("{}: {w}", path.display());
     }
-    Ok(parsed.wallpaper)
+    Ok((parsed.wallpaper, text))
 }
 
 /// The built-ins followed by the valid `.asc` files in `dir`.
@@ -266,7 +311,7 @@ pub fn library(dir: &Path) -> Result<Vec<LibraryEntry>, Failure> {
             continue;
         };
         match read_wallpaper(&path) {
-            Ok(w) => wallpapers.push(LibraryEntry {
+            Ok((w, _)) => wallpapers.push(LibraryEntry {
                 name: w.meta.name,
                 wallpaper: spec.into(),
                 builtin: false,

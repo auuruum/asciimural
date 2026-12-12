@@ -165,9 +165,17 @@ fn report(resources: Result<&Resources, &String>, apps: &[ProcessUsage], color: 
     for a in apps {
         process_line(&mut s, "app", a);
     }
-    let _ = writeln!(s, "GPU     {}", r.gpu.as_deref().unwrap_or("not in use"));
+    let _ = writeln!(
+        s,
+        "GPU     {}",
+        r.gpu.as_deref().unwrap_or("not in use").escape_debug()
+    );
     if let Some(soft) = &r.software {
-        let _ = writeln!(s, "CPU     shaders on the software adapter ({soft})");
+        let _ = writeln!(
+            s,
+            "CPU     shaders on the software adapter ({})",
+            soft.escape_debug()
+        );
     }
     let _ = writeln!(s);
     let _ = writeln!(
@@ -178,7 +186,9 @@ fn report(resources: Result<&Resources, &String>, apps: &[ProcessUsage], color: 
     for sc in &r.screens {
         let wallpaper = sc.wallpaper.as_ref().map_or("—".to_owned(), |w| {
             let kind = w.kind.as_deref().unwrap_or("error");
-            let mut n = format!("{} ({kind})", w.name);
+            // Wallpaper text comes from files: never let it reach the
+            // terminal as control sequences.
+            let mut n = format!("{} ({})", w.name.escape_debug(), kind.escape_debug());
             if n.chars().count() > 26 {
                 n = n.chars().take(25).collect::<String>() + "…";
             }
@@ -193,7 +203,7 @@ fn report(resources: Result<&Resources, &String>, apps: &[ProcessUsage], color: 
         let _ = writeln!(
             s,
             "{:<10} {:<26} {:<4} {:>4.0}/{:<4.0} {:>6.1}% {:>6.2} ms {:>9} {:>8}",
-            sc.name,
+            sc.name.escape_debug().to_string(),
             wallpaper,
             on,
             sc.fps,
@@ -205,10 +215,10 @@ fn report(resources: Result<&Resources, &String>, apps: &[ProcessUsage], color: 
             mib(sc.video_bytes),
         );
         if let Some(h) = &sc.heavy {
-            let _ = writeln!(s, "{:<10} heavy: {}", "", h.detail);
+            let _ = writeln!(s, "{:<10} heavy: {}", "", h.detail.escape_debug());
         }
         if let Some(w) = sc.wallpaper.as_ref().and_then(|w| w.warning.as_ref()) {
-            let _ = writeln!(s, "{:<10} warning: {w}", "");
+            let _ = writeln!(s, "{:<10} warning: {}", "", w.escape_debug());
         }
     }
     if r.screens.iter().any(|s| s.software) {

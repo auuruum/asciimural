@@ -69,10 +69,15 @@ impl Entry {
 
     /// A shader's param values from `config` (defaults where unset).
     pub fn params(&self, config: &Config) -> Vec<asciimural_core::asc::ParamValue> {
+        self.params_as(config, &self.spec)
+    }
+
+    /// Parameter values saved under the `wallpaper` setting `spec`. The
+    /// entry found for a selection may be keyed differently (an absolute
+    /// path for a `~/` selection); values belong to the selection.
+    pub fn params_as(&self, config: &Config, spec: &str) -> Vec<asciimural_core::asc::ParamValue> {
         match &self.shader {
-            Some(s) => {
-                asciimural_core::asc::resolve_values(&s.params, config.params_for(&self.spec)).0
-            }
+            Some(s) => asciimural_core::asc::resolve_values(&s.params, config.params_for(spec)).0,
             None => Vec::new(),
         }
     }
@@ -361,7 +366,7 @@ fn worker(
                     notify.send(Update::Link(Link::Up));
                     notify.send(Update::Status(status.clone()));
                     for w in status.screens.into_iter().filter_map(|s| s.wallpaper) {
-                        loader.active(w);
+                        active(&endpoint, &loader, w).await;
                     }
                     fetch_settings(&endpoint, notify).await;
                     list(&endpoint, notify, &loader).await;
@@ -374,7 +379,7 @@ fn worker(
                                     }
                                     if let Event::WallpaperChanged {id, wallpaper} = event {
                                         notify.send(Update::Event(Event::WallpaperChanged { id, wallpaper: wallpaper.clone() }));
-                                        loader.active(wallpaper);
+                                        active(&endpoint, &loader, wallpaper).await;
                                     } else {
                                         notify.send(Update::Event(event));
                                     }
@@ -432,6 +437,24 @@ fn describe(e: &ClientError) -> String {
         ClientError::Connect(_) => "not running".into(),
         other => other.to_string(),
     }
+}
+
+/// Loads the preview of a wallpaper on screen: the version the daemon
+/// shows, which the file may no longer hold (a later save failed, or was
+/// saved again since).
+async fn active(endpoint: &Endpoint, loader: &Loader, w: asciimural_ipc::WallpaperStatus) {
+    if !Loader::previews(&w) {
+        return;
+    }
+    let source = Request::Source {
+        wallpaper: w.selection.clone(),
+    };
+    let text = match request(endpoint, source).await {
+        Ok(Response::Source { text }) => Some(text),
+        // Too large to send, or an older daemon: read the file.
+        _ => None,
+    };
+    loader.active(w, text);
 }
 
 async fn request(endpoint: &Endpoint, request: Request) -> Result<Response, ClientError> {
@@ -535,7 +558,8 @@ struct Loader(mpsc::Sender<Load>);
 
 enum Load {
     Library(Vec<LibraryEntry>),
-    Active(LibraryEntry),
+    /// A wallpaper on screen, with the text the daemon shows if known.
+    Active(LibraryEntry, Option<String>),
 }
 
 impl Loader {
@@ -546,21 +570,22 @@ impl Loader {
             .spawn(move || {
                 let mut engine = None;
                 for job in rx {
-                    let mut read = |e: LibraryEntry| match load(&e, &mut engine) {
-                        Ok(entry) => Some(entry),
-                        Err(message) => {
-                            log::warn!("{}: {message}", e.wallpaper);
-                            None
-                        }
-                    };
+                    let mut read =
+                        |e: LibraryEntry, text: Option<&str>| match load(&e, text, &mut engine) {
+                            Ok(entry) => Some(entry),
+                            Err(message) => {
+                                log::warn!("{}: {message}", e.wallpaper);
+                                None
+                            }
+                        };
                     match job {
                         Load::Library(entries) => {
                             notify.send(Update::Library(
-                                entries.into_iter().filter_map(read).collect(),
+                                entries.into_iter().filter_map(|e| read(e, None)).collect(),
                             ));
                         }
-                        Load::Active(e) => {
-                            if let Some(entry) = read(e) {
+                        Load::Active(e, text) => {
+                            if let Some(entry) = read(e, text.as_deref()) {
                                 notify.send(Update::Active(entry));
                             }
                         }
@@ -575,22 +600,39 @@ impl Loader {
         let _ = self.0.send(job);
     }
 
-    fn active(&self, w: asciimural_ipc::WallpaperStatus) {
-        // A failed save must leave the last good preview alone.
-        if w.warning.is_some() || builtin::names().any(|n| n == w.selection) {
+    /// Whether `w` gets a preview of its own: not the error wallpaper (its
+    /// last good preview stays) and not a built-in (the library has it).
+    fn previews(w: &asciimural_ipc::WallpaperStatus) -> bool {
+        !w.error && !builtin::names().any(|n| n == w.selection)
+    }
+
+    /// Loads the preview of `w` from `text`, or from its file.
+    fn active(&self, w: asciimural_ipc::WallpaperStatus, text: Option<String>) {
+        if !Self::previews(&w) {
             return;
         }
-        self.send(Load::Active(LibraryEntry {
-            name: w.name,
-            wallpaper: w.selection,
-            builtin: false,
-        }));
+        self.send(Load::Active(
+            LibraryEntry {
+                name: w.name,
+                wallpaper: w.selection,
+                builtin: false,
+            },
+            text,
+        ));
     }
 }
 
-fn load(e: &LibraryEntry, engine: &mut Option<Engine>) -> Result<Entry, String> {
+fn load(
+    e: &LibraryEntry,
+    text: Option<&str>,
+    engine: &mut Option<Engine>,
+) -> Result<Entry, String> {
     let wallpaper = if e.builtin {
         builtin::get(&e.wallpaper).ok_or("unknown built-in")?
+    } else if let Some(text) = text {
+        Wallpaper::parse(text)
+            .map_err(|err| err.to_string())?
+            .wallpaper
     } else {
         asciimural_daemon::load_wallpaper(&e.wallpaper)?
     };
@@ -664,7 +706,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn active_file_refreshes_only_after_successful_saves() {
+    fn active_preview_shows_the_version_the_daemon_shows() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("outside-library.asc");
         let (tx, rx) = mpsc::channel();
@@ -688,26 +730,34 @@ mod tests {
             e
         };
         std::fs::write(&path, source).unwrap();
-        loader.active(status.clone());
+        loader.active(status.clone(), None);
         let first = read();
-        status.warning = Some("failed to reload".into());
-        loader.active(status.clone());
+        assert!(first.shader.is_some());
+        // The daemon kept an accepted version while the file moved on to
+        // a broken one: the preview follows the daemon, warning or not.
+        let accepted = format!("{source}\n// accepted\n");
+        std::fs::write(&path, "broken").unwrap();
+        status.warning = Some("the saved file can't be shown".into());
+        loader.active(status.clone(), Some(accepted.clone()));
+        let second = read();
+        assert_eq!(first.spec, second.spec);
+        assert!(
+            second
+                .wallpaper
+                .shader()
+                .unwrap()
+                .source
+                .contains("// accepted")
+        );
+        // The error wallpaper leaves the last good preview alone.
+        status.error = true;
+        loader.active(status, Some(accepted));
         // A job on the same queue acts as a barrier.
         loader.send(Load::Library(Vec::new()));
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(5)),
             Ok(Update::Library(_))
         ));
-        status.warning = None;
-        std::fs::write(&path, format!("{source}\n// saved again\n")).unwrap();
-        loader.active(status);
-        let second = read();
-        assert_eq!(first.spec, second.spec);
-        assert!(second.shader.is_some());
-        assert_ne!(
-            first.wallpaper.shader().unwrap().source,
-            second.wallpaper.shader().unwrap().source
-        );
     }
 
     #[test]

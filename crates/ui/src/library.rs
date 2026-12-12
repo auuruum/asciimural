@@ -140,6 +140,7 @@ fn hero(app: &mut App, ui: &mut Ui, width: f32) {
         app.remote.send(Command::Request(Request::Set {
             wallpaper: entry.spec.clone(),
             screen: None,
+            checked: None,
         }));
     }
     if customize {

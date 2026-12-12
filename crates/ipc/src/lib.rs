@@ -62,6 +62,11 @@ pub enum Request {
     Set {
         wallpaper: String,
         screen: Option<String>,
+        /// The revision of the file a client checked (`asciimural set`
+        /// measures its cost first). The daemon refuses the request if the
+        /// file changed since, so what it shows is what was checked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checked: Option<String>,
     },
     Next,
     Pause,
@@ -76,6 +81,12 @@ pub enum Request {
     Subscribe,
     /// What the daemon and each screen cost (`asciimural resources`).
     Resources,
+    /// The text of the version of a selected wallpaper file the daemon
+    /// shows, which may be older than the file (a later save failed) or
+    /// newer than an event the client is handling.
+    Source {
+        wallpaper: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -120,6 +131,9 @@ pub enum Response {
     },
     Resources {
         resources: Resources,
+    },
+    Source {
+        text: String,
     },
 }
 

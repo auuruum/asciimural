@@ -229,6 +229,16 @@ impl Live {
         self.state.lock().unwrap().usage.insert(id, usage);
     }
 
+    /// The screen stopped drawing: it uses no CPU until it draws again. Its
+    /// renderer and memory stay.
+    pub fn idle(&self, id: ScreenId) {
+        if let Some(u) = self.state.lock().unwrap().usage.get_mut(&id) {
+            u.cpu_share = 0.0;
+            u.frame_cpu = Duration::ZERO;
+            u.frame_gpu = None;
+        }
+    }
+
     pub fn adapters(&self, adapters: Adapters) {
         self.state.lock().unwrap().adapters = adapters;
     }

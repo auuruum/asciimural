@@ -150,6 +150,9 @@ pub struct Renderer {
     shaders: Option<cells::Shaders>,
     /// The device measures GPU time.
     timestamps: bool,
+    /// A hardware device without timestamps: shader frames are timed by
+    /// waiting for one now and then (see `cells.rs`).
+    wall_timing: bool,
     belt: wgpu::util::StagingBelt,
     /// Counts atlas rebuilds; layers built on an older atlas start over.
     epoch: u64,
@@ -168,6 +171,8 @@ impl Renderer {
         let limits = adapter.limits();
         // Shader wallpapers report their GPU time to the budget guard.
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        // The guard measures the software adapter by CPU time instead.
+        let wall_timing = !timestamps && adapter.get_info().device_type != wgpu::DeviceType::Cpu;
         let (device, queue) = pollster::block_on(
             adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("asciimural"),
@@ -260,6 +265,7 @@ impl Renderer {
             pipelines: HashMap::new(),
             shaders: None,
             timestamps,
+            wall_timing,
             belt,
             epoch: 0,
             extent_size: (0, 0),

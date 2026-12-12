@@ -162,7 +162,7 @@ pub fn measure(wallpaper: &Wallpaper, frames: u32) -> Result<Cost, String> {
             let wall = Instant::now();
             for i in 0..frames {
                 instance
-                    .frame(f64::from(i + 1) / f64::from(fps.max(1.0)))
+                    .frame(f64::from(i + 1) / step_rate(fps))
                     .map_err(|e| e.to_string())?;
             }
             let spent = spent(started).unwrap_or_else(|| wall.elapsed());
@@ -190,7 +190,7 @@ fn run(
     let mut runner = shader::Runner::new();
     let input = |i: u32| shader::Input {
         scene: 0,
-        time: f64::from(i) / f64::from(fps.max(1.0)),
+        time: f64::from(i) / step_rate(fps),
         seed: 1,
         mouse: shader::Mouse::default(),
         params,
@@ -211,6 +211,17 @@ fn run(
         gpu_time / frames,
         cpu.as_secs_f64() / f64::from(frames) * f64::from(fps),
     ))
+}
+
+/// Frames per second the measured frames are spaced at: the wallpaper's
+/// own rate (the parser only accepts positive ones), so a slow wallpaper's
+/// later frames are sampled too.
+fn step_rate(fps: f32) -> f64 {
+    if fps > 0.0 && fps.is_finite() {
+        f64::from(fps)
+    } else {
+        1.0
+    }
 }
 
 fn spent(before: Option<Duration>) -> Option<Duration> {

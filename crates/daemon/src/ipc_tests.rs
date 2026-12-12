@@ -179,6 +179,7 @@ async fn library_selection_next_and_live_settings_preserve_hand_edits() {
     let set = |wallpaper: &str, screen: &str| Request::Set {
         wallpaper: wallpaper.into(),
         screen: Some(screen.into()),
+        checked: None,
     };
     rejected(&mut client, set("moon", "DP-404"), ErrorCode::UnknownScreen).await;
     rejected(
@@ -321,6 +322,27 @@ async fn saving_an_active_file_keeps_the_last_good_version_on_error() {
     })
     .await;
     assert!(Arc::ptr_eq(&old, &current()));
+    // Clients previewing it get the version on screen, not the file.
+    let mut client = desktop.connect().await;
+    let spec = path.display().to_string();
+    let Response::Source { text } = client
+        .request(Request::Source {
+            wallpaper: spec.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected the source")
+    };
+    assert_eq!(text, source);
+    rejected(
+        &mut client,
+        Request::Source {
+            wallpaper: "moon".into(),
+        },
+        ErrorCode::Unavailable,
+    )
+    .await;
 
     fs::write(&path, source).unwrap();
     eprintln!("waiting for the warning to clear after an in-place repair");
@@ -330,6 +352,28 @@ async fn saving_an_active_file_keeps_the_last_good_version_on_error() {
     })
     .await;
     assert!(!Arc::ptr_eq(&old, &current()));
+}
+
+#[tokio::test]
+async fn set_refuses_a_file_changed_since_it_was_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("checked.asc");
+    let source = include_str!("../../../examples/shaders/plasma.asc");
+    fs::write(&path, source).unwrap();
+    fs::write(dir.path().join("config.toml"), "[system]\ntray = false\n").unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| host.screen(&screen(1)));
+    let mut client = desktop.connect().await;
+    let set = |checked: &str| Request::Set {
+        wallpaper: path.display().to_string(),
+        screen: None,
+        checked: Some(checked.into()),
+    };
+    let measured = crate::revision(source);
+    fs::write(&path, format!("{source}\n// saved after the check\n")).unwrap();
+    rejected(&mut client, set(&measured), ErrorCode::InvalidWallpaper).await;
+    fs::write(&path, source).unwrap();
+    ok(&mut client, set(&measured)).await;
 }
 
 #[tokio::test]
@@ -349,6 +393,7 @@ async fn inline_screen_settings_can_be_patched_without_reformatting_the_file() {
         Request::Set {
             wallpaper: "moon".into(),
             screen: Some("DP-1".into()),
+            checked: None,
         },
     )
     .await;

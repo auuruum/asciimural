@@ -29,6 +29,7 @@ pub fn run(name: &str) -> Result<(), BoxError> {
         text.replace("{{name}}", title)
             .replace("{{file}}", &file)
             .replace("{{stem}}", title)
+            .replace("{{file_arg}}", &shell_arg(&file))
     };
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     std::fs::write(dir.join(&file), fill(TEMPLATE))?;
@@ -40,8 +41,29 @@ pub fn run(name: &str) -> Result<(), BoxError> {
     println!("  {file}  a working shader wallpaper to edit");
     println!("  AGENTS.md, CLAUDE.md and the asciimural-wallpaper skill for coding agents");
     println!();
-    println!("next: cd {} && asciimural check {file}", dir.display());
+    println!(
+        "next: cd {} && asciimural check {}",
+        shell_arg(&dir.display().to_string()),
+        shell_arg(&file)
+    );
     Ok(())
+}
+
+/// `arg` as one shell word: quoted when it holds anything but plain
+/// characters. Names never hold `"` (see [`run`]), so double quotes work
+/// for Windows shells.
+fn shell_arg(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:+,@%".contains(c));
+    if plain {
+        arg.to_owned()
+    } else if cfg!(windows) {
+        format!("\"{arg}\"")
+    } else {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    }
 }
 
 #[cfg(test)]
@@ -74,5 +96,23 @@ mod tests {
             "@AGENTS.md\n"
         );
         assert!(super::run(target.to_str().unwrap()).is_err(), "not twice");
+        let agents = std::fs::read_to_string(target.join("AGENTS.md")).unwrap();
+        if cfg!(unix) {
+            assert!(
+                agents.contains("asciimural check 'soft waves.asc' --json"),
+                "{agents}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_words() {
+        use super::shell_arg;
+        assert_eq!(shell_arg("rain.asc"), "rain.asc");
+        if cfg!(unix) {
+            assert_eq!(shell_arg("soft waves"), "'soft waves'");
+            assert_eq!(shell_arg("it's"), r"'it'\''s'");
+            assert_eq!(shell_arg("$x"), "'$x'");
+        }
     }
 }

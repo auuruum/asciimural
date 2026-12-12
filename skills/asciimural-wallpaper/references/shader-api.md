@@ -205,11 +205,15 @@ Characters must be allowed in cells ([format section 3](asc-format.md#3-cells-an
 and the wallpaper's fps. Budget: **2 ms of GPU time** per frame, and
 **5% of one core** on the software adapter. Over budget, `check` fails and
 `set` refuses the file unless `--force` is given. A running screen that
-stays over budget for 3 seconds halves its fps (down to 10), then shows an
-error wallpaper if still over at the minimum. The live guard scales its
-allowance up for grids larger than 30,000 cells. A GPU without timestamps
-can't report live shader time; offline checks then use elapsed time including
-readback. Validation and the budget are not an execution sandbox: an
+stays over budget for 3 seconds of drawing halves the fps it really runs at
+(after the `fps` caps, down to 10), then shows an error wallpaper if still
+over at the minimum. Pausing or a resize starts the count over. The live
+guard scales its allowance up for grids larger than 30,000 cells. A GPU
+without timestamps is timed by waiting for one frame a second, from submit
+to done (including the glyph pass); offline checks then use elapsed time
+including readback. `set` sends the daemon the revision it measured, so a
+save in between makes it fail rather than show an unchecked file; later
+saves of a wallpaper on screen are covered by the live guard only. Validation and the budget are not an execution sandbox: an
 unbounded loop can stall the driver before the first measurement. Only
 run shaders you trust.
 

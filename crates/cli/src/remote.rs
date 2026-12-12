@@ -22,14 +22,21 @@ pub(crate) fn set(
             .into_string()
             .map_err(|_| "wallpaper path is not UTF-8")?;
     }
+    let mut checked = None;
     if !force {
         wallpaper = asciimural_daemon::resolve(wallpaper, &asciimural_daemon::library_dir()?)?;
-        let source = asciimural_daemon::load_wallpaper(&wallpaper)?;
-        asciimural_daemon::budget::validate(&source).map_err(|e| {
+        let source = asciimural_daemon::load_source(&wallpaper)?;
+        asciimural_daemon::budget::validate(&source.wallpaper).map_err(|e| {
             format!("{wallpaper}: {e}. Run `asciimural check` for details, or add --force to skip the cost check")
         })?;
+        // The daemon reads the file again: it must be the version measured.
+        checked = source.revision();
     }
-    Ok(Request::Set { wallpaper, screen })
+    Ok(Request::Set {
+        wallpaper,
+        screen,
+        checked,
+    })
 }
 
 pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
@@ -41,7 +48,8 @@ pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
     let response =
         runtime.block_on(async { Client::connect(&endpoint).await?.request(request).await })?;
     match response {
-        Response::Ok => (),
+        // The CLI never asks for a wallpaper's source.
+        Response::Ok | Response::Source { .. } => (),
         Response::Library { wallpapers } => {
             for wallpaper in wallpapers {
                 if wallpaper.builtin {

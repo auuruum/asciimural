@@ -440,14 +440,20 @@ impl View {
         self.wallpaper.fps
     }
 
-    /// Halves a shader's frame rate, down to [`MIN_SHADER_FPS`]. `false`
-    /// when it already runs that slowly.
-    pub fn slow_down(&mut self) -> bool {
-        let fps = self.shader_fps();
+    /// The fps a shader really runs at under the frame rate cap `limit`.
+    pub fn effective_shader_fps(&self, limit: u32) -> f64 {
+        self.shader_fps().min(f64::from(limit.max(1)))
+    }
+
+    /// Halves the rate a shader really runs at under the cap `limit`, down
+    /// to [`MIN_SHADER_FPS`]. `false` when it already runs that slowly (a
+    /// cap below the minimum is never raised).
+    pub fn slow_down(&mut self, limit: u32) -> bool {
+        let fps = self.effective_shader_fps(limit);
         if fps <= MIN_SHADER_FPS {
             return false;
         }
-        let next = (fps / 2.0).max(MIN_SHADER_FPS.min(self.wallpaper.fps));
+        let next = (fps / 2.0).max(MIN_SHADER_FPS);
         self.slowdown = self.wallpaper.fps / next;
         true
     }
@@ -834,6 +840,43 @@ mod tests {
                 .iter()
                 .all(|c| c.fg == Rgb::new(1, 2, 3))
         );
+    }
+
+    #[test]
+    fn slowdowns_halve_the_rate_the_cap_allows() {
+        let settings = ScreenConfig {
+            fps: Some(120.0),
+            ..ScreenConfig::default()
+        };
+        let w = builtin::get("fire-shader").unwrap();
+        let program = Arc::new(shader::Program::compile(&w).unwrap());
+        let params = asciimural_core::asc::resolve_values(&program.params, None).0;
+        let p = Prepared::new(&w, &settings, Compiled::Shader(&program, &params)).unwrap();
+        let mut v = View::new(screen(), settings, p, Font::bundled().cell_metrics());
+        // Capped at 30, the shader runs at 30: halving starts there.
+        assert!(v.slow_down(30));
+        assert_eq!(v.effective_shader_fps(30), 15.0);
+        assert!(v.slow_down(30));
+        assert_eq!(v.effective_shader_fps(30), MIN_SHADER_FPS);
+        assert!(!v.slow_down(30));
+        // A cap under the minimum is never raised to reach it.
+        let mut capped = view_with(&w, &program, &params, 8.0);
+        assert!(!capped.slow_down(8));
+        assert_eq!(capped.effective_shader_fps(8), 8.0);
+    }
+
+    fn view_with(
+        w: &Wallpaper,
+        program: &Arc<shader::Program>,
+        params: &[ParamValue],
+        fps: f32,
+    ) -> View {
+        let settings = ScreenConfig {
+            fps: Some(fps),
+            ..ScreenConfig::default()
+        };
+        let p = Prepared::new(w, &settings, Compiled::Shader(program, params)).unwrap();
+        View::new(screen(), settings, p, Font::bundled().cell_metrics())
     }
 
     #[test]

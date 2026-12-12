@@ -385,6 +385,8 @@ pub struct Runner {
     frame: u32,
     last_time: Option<f64>,
     scene: Option<u64>,
+    /// The frame count a run starts at.
+    first_frame: u32,
 }
 
 impl Runner {
@@ -392,10 +394,20 @@ impl Runner {
         Runner::default()
     }
 
-    /// Starts over: memory cleared, frame 0.
+    /// A runner whose runs start at frame `frame` rather than 0: a still
+    /// of a shader without memory at a later time, as playback reaches it.
+    pub fn starting_at(frame: u32) -> Runner {
+        Runner {
+            frame,
+            first_frame: frame,
+            ..Runner::default()
+        }
+    }
+
+    /// Starts over: memory cleared, frame 0 (or the starting frame).
     pub fn reset(&mut self) {
         self.state = None;
-        self.frame = 0;
+        self.frame = self.first_frame;
         self.last_time = None;
         self.scene = None;
     }

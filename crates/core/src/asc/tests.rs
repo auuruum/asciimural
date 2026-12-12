@@ -514,7 +514,8 @@ fn shader_writer_refuses_what_the_reader_rejects() {
             step,
         };
     };
-    let bad: [(&str, &dyn Fn(&mut Shader)); 6] = [
+    type Edit<'a> = &'a dyn Fn(&mut Shader);
+    let bad: [(&str, Edit); 6] = [
         ("abi 0", &|s| s.abi = 0),
         ("infinite max", &|s| {
             number(s, 0.0, f32::INFINITY, 0.0, None)

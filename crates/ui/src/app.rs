@@ -51,6 +51,8 @@ pub struct App {
     /// Result of the last file drop.
     pub import_note: Option<Result<String, String>>,
     importing: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
+    /// Files dropped while an import runs; they're imported next.
+    dropped: Vec<std::path::PathBuf>,
     /// The accent this frame.
     pub accent: Color32,
 }
@@ -73,6 +75,7 @@ impl App {
                 .unwrap_or_default(),
             import_note: None,
             importing: None,
+            dropped: Vec::new(),
             accent: theme::FALLBACK_ACCENT,
         }
     }
@@ -242,6 +245,21 @@ impl App {
     }
 
     fn drops(&mut self, ui: &Ui) {
+        // egui hands over dropped files in one frame only: keep them even
+        // while another import runs.
+        let dropped: Vec<_> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.tab = Tab::Library;
+            self.customize = None;
+            self.dropped.extend(dropped);
+        }
         if let Some(rx) = &self.importing {
             let result = match rx.try_recv() {
                 Ok(result) => result,
@@ -256,19 +274,10 @@ impl App {
                 n => format!("Added {n} wallpapers to the library"),
             }));
         }
-        let dropped: Vec<_> = ui.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect()
-        });
-        if dropped.is_empty() {
+        if self.dropped.is_empty() {
             return;
         }
-        self.tab = Tab::Library;
-        self.customize = None;
+        let dropped = std::mem::take(&mut self.dropped);
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ui.ctx().clone();
         let worker = std::thread::Builder::new()

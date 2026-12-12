@@ -497,26 +497,20 @@ pub fn stepped_slider(
     let (rect, response) = ui.allocate_exact_size(vec2(width, 20.0), sense);
     let (lo, hi) = (*range.start(), *range.end());
     let mut new = value;
-    let delta = step.unwrap_or((hi - lo) / 100.0);
     if enabled {
         if let Some(pos) = response.interact_pointer_pos()
             && (response.dragged() || response.clicked())
         {
             let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            let offset = t * (hi - lo);
-            new = if t >= 1.0 {
-                hi
-            } else {
-                (lo + step.map_or(offset, |s| (offset / s).round() * s)).clamp(lo, hi)
-            };
+            new = slider_value(t, lo, hi, step);
         }
         if response.has_focus() {
             ui.input(|i| {
                 if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowDown) {
-                    new = (new - delta).max(lo);
+                    new = slider_nudge(new, lo, hi, step, -1.0);
                 }
                 if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowUp) {
-                    new = (new + delta).min(hi);
+                    new = slider_nudge(new, lo, hi, step, 1.0);
                 }
             });
             // Keep arrow keys on the slider rather than moving focus.
@@ -532,7 +526,7 @@ pub fn stepped_slider(
             });
         }
     }
-    let t = ((new - lo) / (hi - lo)).clamp(0.0, 1.0);
+    let t = slider_fraction(new, lo, hi);
     let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
     let p = ui.painter();
     p.rect_filled(track, 2, theme::SWITCH_OFF);
@@ -558,6 +552,46 @@ pub fn stepped_slider(
     }
     response.widget_info(|| WidgetInfo::slider(enabled, f64::from(new), label_text));
     (new != value).then_some(new)
+}
+
+// Slider arithmetic runs in f64: with bounds near f32's limits `hi - lo`
+// overflows f32, and a tiny step overflows `offset / step`.
+
+/// The value at `t` (0 to 1) along the track, on a step if there is one.
+fn slider_value(t: f32, lo: f32, hi: f32, step: Option<f32>) -> f32 {
+    if t >= 1.0 {
+        return hi;
+    }
+    let (lo64, hi64) = (f64::from(lo), f64::from(hi));
+    let offset = f64::from(t) * (hi64 - lo64);
+    let offset = step.map_or(offset, |s| {
+        let s = f64::from(s);
+        (offset / s).round() * s
+    });
+    to_f32_in(lo64 + offset, lo, hi)
+}
+
+/// `value` moved one step (or a hundredth of the range) in `direction`.
+fn slider_nudge(value: f32, lo: f32, hi: f32, step: Option<f32>, direction: f64) -> f32 {
+    let delta = step.map_or((f64::from(hi) - f64::from(lo)) / 100.0, f64::from);
+    to_f32_in(f64::from(value) + direction * delta, lo, hi)
+}
+
+/// Where `value` sits along the track, 0 to 1.
+fn slider_fraction(value: f32, lo: f32, hi: f32) -> f32 {
+    let span = f64::from(hi) - f64::from(lo);
+    if span <= 0.0 {
+        return 0.0;
+    }
+    ((f64::from(value) - f64::from(lo)) / span).clamp(0.0, 1.0) as f32
+}
+
+/// `v` as an f32 within `lo..=hi`; `lo` if it isn't a number.
+fn to_f32_in(v: f64, lo: f32, hi: f32) -> f32 {
+    if v.is_nan() {
+        return lo;
+    }
+    (v.clamp(f64::from(lo), f64::from(hi)) as f32).clamp(lo, hi)
 }
 
 /// A round color swatch with an accent ring when selected.
@@ -595,4 +629,21 @@ pub fn selection_ring(painter: &Painter, rect: Rect, radius: f32, offset: f32, a
         Stroke::new(2.0, accent),
         StrokeKind::Outside,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sliders_handle_huge_ranges_and_tiny_steps() {
+        assert_eq!(slider_value(0.0, -3e38, 3e38, None), -3e38);
+        assert_eq!(slider_value(0.5, -3e38, 3e38, None), 0.0);
+        assert_eq!(slider_value(1.0, -3e38, 3e38, None), 3e38);
+        assert_eq!(slider_fraction(0.0, -3e38, 3e38), 0.5);
+        assert!((slider_value(0.5, 0.0, 1.0, Some(1e-45)) - 0.5).abs() < 1e-6);
+        assert_eq!(slider_value(0.26, 0.0, 1.0, Some(0.5)), 0.5);
+        assert_eq!(slider_nudge(3e38, -3e38, 3e38, None, 1.0), 3e38);
+        assert_eq!(slider_nudge(0.0, 0.0, 1.0, Some(0.25), -1.0), 0.0);
+    }
 }
