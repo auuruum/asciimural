@@ -460,18 +460,6 @@ impl Renderer {
     }
 
     /// A new, larger atlas, for glyphs that no longer fit.
-    fn grow_atlas(&mut self) -> Result<(), String> {
-        let limit = self.device.limits().max_texture_dimension_2d.min(1 << 15);
-        let side = (self.atlas.side * 2).min(limit);
-        if side == self.atlas.side {
-            return Err(format!("glyphs cannot fit a {side} × {side} GPU atlas"));
-        }
-        self.atlas = Atlas::new(&self.device, &self.bindings, &self.extent, side);
-        self.ascii = [None; 128];
-        self.epoch += 1;
-        Ok(())
-    }
-
     /// Brings `layer` up to date with the grid and records the quads that
     /// changed in `layer.dirty`. `None` if the atlas is full: start over
     /// with a new one.

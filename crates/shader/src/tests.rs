@@ -93,6 +93,12 @@ fn rules_are_enforced_with_lines() {
         "// var<private> x: f32; @group(0)\n/* @compute */\nfn cell(c: Cell) -> Out {\n    var x = 1.0;\n    x += c.time;\n    return draw(32u, vec3f(x), vec3f(0.0));\n}\n",
     )
     .unwrap();
+    // Unicode names stay one token: `évar` is not `var`, `éam_x` is not `am_x`.
+    compile(
+        "",
+        &format!("const évar: f32 = 1.0;\nconst éam_x: f32 = 2.0;\n{ok}"),
+    )
+    .unwrap();
 
     let e = compile("", "fn other() {}\n").unwrap_err();
     assert!(e.message.contains("fn cell(c: Cell) -> Out"), "{e}");
@@ -146,6 +152,7 @@ const SIZE: GridSize = GridSize {
 
 fn input(time: f64, params: &[ParamValue]) -> Input<'_> {
     Input {
+        scene: 0,
         time,
         seed: 7,
         mouse: Mouse::default(),
@@ -261,12 +268,22 @@ fn memory_carries_over_and_resets() {
         );
     }
     assert_eq!(runner.frame(), 3);
-    // Reloading identical WGSL resets the scene clock, not the kernel cache.
-    let first = gpu
-        .run(&mut runner, &program, SIZE, &input(0.0, &[]))
-        .unwrap();
+    // Reloading identical WGSL is a new scene: memory starts over, even if
+    // the new scene's first frames were never drawn (time is past zero).
+    let reloaded = Input {
+        scene: 1,
+        ..input(0.2, &[])
+    };
+    let first = gpu.run(&mut runner, &program, SIZE, &reloaded).unwrap();
     assert!(first.cells().iter().all(|c| c.ch == '0'));
     assert_eq!(runner.frame(), 1);
+    // Time zero within the same scene doesn't reset it.
+    let same = Input {
+        scene: 1,
+        ..input(0.0, &[])
+    };
+    let next = gpu.run(&mut runner, &program, SIZE, &same).unwrap();
+    assert!(next.cells().iter().all(|c| c.ch == '1'));
     // A new size starts over.
     let other = GridSize { cols: 9, ..SIZE };
     let grid = gpu

@@ -282,9 +282,9 @@ impl Surface {
                 .shows(grid, &frame.placement, frame.background, size)
     }
 
-    /// GPU time of a recent shader frame.
-    pub fn gpu_time(&self) -> Option<Duration> {
-        self.shader.gpu_time()
+    /// GPU time of a shader frame measured since the last call.
+    pub fn take_gpu_time(&mut self) -> Option<Duration> {
+        self.shader.take_gpu_time()
     }
 
     /// Video memory held for this surface: its swapchain (an estimate:

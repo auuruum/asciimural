@@ -597,7 +597,11 @@ impl State {
         let drawn = Drawn {
             presented: true,
             cpu: spent(cpu_before),
-            gpu: if shader { surface.gpu_time() } else { None },
+            gpu: if shader {
+                surface.take_gpu_time()
+            } else {
+                None
+            },
             software: false,
             video_memory: surface.memory_bytes(),
         };

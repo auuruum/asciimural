@@ -61,7 +61,8 @@ fn hash(x: i32, y: i32, seed: u32) -> f32 {
 
 fn am_wrap(v: i32, period: i32) -> i32 {
     if period > 0 {
-        return ((v % period) + period) % period;
+        let r = v % period;
+        return select(r, r + period, r < 0);
     }
     return v;
 }

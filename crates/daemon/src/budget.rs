@@ -189,6 +189,7 @@ fn run(
 ) -> Result<(Duration, f64), String> {
     let mut runner = shader::Runner::new();
     let input = |i: u32| shader::Input {
+        scene: 0,
         time: f64::from(i) / f64::from(fps.max(1.0)),
         seed: 1,
         mouse: shader::Mouse::default(),

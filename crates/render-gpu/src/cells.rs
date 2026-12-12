@@ -11,10 +11,10 @@ use asciimural_core::{Placement, Rgb};
 use asciimural_shader::{Kernels, Runner, ShaderFrame};
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 
-use super::{CellQuad, Glyph, MAX_COORD, Renderer, Slot};
+use super::{Atlas, CellQuad, Glyph, MAX_COORD, Renderer, Slot};
 
-/// Most ripples the GPU effects draw at once.
-const MAX_RINGS: usize = 32;
+/// Most ripples the GPU effects draw at once: as many as the tracker keeps.
+const MAX_RINGS: usize = asciimural_core::input::MAX_RIPPLES;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -118,16 +118,26 @@ impl ShaderLayer {
         Self::default()
     }
 
-    /// Memory and frame count start over.
+    /// Memory and frame count start over; timing from the old scene is
+    /// dropped.
     pub fn reset(&mut self) {
         self.runner.reset();
         self.buffers = None;
+        self.forget_timing();
     }
 
-    /// GPU time of a recent frame (cell and finishing passes), when the
-    /// device has timestamps.
-    pub fn gpu_time(&self) -> Option<Duration> {
-        self.gpu_time
+    /// GPU time (cell and finishing passes) of a frame whose timestamps
+    /// came back since the last call, when the device has timestamps. Each
+    /// sample is returned once.
+    pub fn take_gpu_time(&mut self) -> Option<Duration> {
+        self.gpu_time.take()
+    }
+
+    /// Drops samples and readbacks in flight, so a new scene's first
+    /// sample is its own. Dropping the timer aborts its pending map.
+    fn forget_timing(&mut self) {
+        self.timer = None;
+        self.gpu_time = None;
     }
 
     /// Bytes of video memory this layer holds.
@@ -205,6 +215,18 @@ impl Renderer {
             .kernels
             .get(&self.device, frame.program)
             .map_err(ShaderError::Shader)?;
+        // The finishing quads are the largest buffer; a grid too big for
+        // them is this wallpaper's problem, not the device's.
+        let quad_bytes = size.cells() * std::mem::size_of::<CellQuad>() as u64;
+        if quad_bytes > self.device.limits().max_storage_buffer_binding_size {
+            return Err(ShaderError::Shader(format!(
+                "a {} × {} grid is larger than this GPU's storage buffer limit",
+                size.cols, size.rows
+            )));
+        }
+        if !layer.runner.continues(&kernel, size, &frame.input) {
+            layer.forget_timing();
+        }
         self.read_timer(layer);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -244,7 +266,10 @@ impl Renderer {
             .as_ref()
             .is_none_or(|b| b.key != key || b.source != cells);
         if stale {
-            layer.buffers = Some(self.shader_buffers(key, &cells)?);
+            layer.buffers = Some(
+                self.shader_buffers(key, &cells)
+                    .map_err(ShaderError::Shader)?,
+            );
         }
         let buffers = layer.buffers.as_ref().expect("just made");
         self.queue.write_buffer(
@@ -349,42 +374,54 @@ impl Renderer {
         }
     }
 
+    /// The shader's glyph table, or `None` if the atlas filled up.
+    fn glyph_table(&mut self, p: &Placement, extra: &[char]) -> Option<Vec<[u32; 4]>> {
+        let mut glyph = |ch: char| {
+            let g = self.atlas.glyph(&self.queue, &self.font, ch, p.font_px)?;
+            let g = bytemuck::cast::<Glyph, [u32; 3]>(g);
+            Some([ch as u32, g[0], g[1], g[2]])
+        };
+        let mut table: Vec<[u32; 4]> = vec![[0; 4]; 128];
+        for ch in '!'..='~' {
+            table[ch as usize] = glyph(ch)?;
+        }
+        for &ch in extra {
+            table.push(glyph(ch)?);
+        }
+        Some(table)
+    }
+
     fn shader_buffers(&mut self, key: Key, cells: &wgpu::Buffer) -> Result<Buffers, String> {
         let p = key.placement;
         let n = key.cells as usize;
         let size = n as u64 * std::mem::size_of::<CellQuad>() as u64;
-        if size > self.device.limits().max_storage_buffer_binding_size {
-            return Err("the grid exceeds the GPU's storage buffer limit".into());
-        }
-        // Glyphs: printable ASCII by code, then the extra characters.
-        let mut table: Vec<[u32; 4]> = vec![[0; 4]; 128];
-        let glyph = |r: &mut Renderer, ch: char| -> Result<[u32; 3], String> {
-            loop {
-                if let Some(g) = r.atlas.glyph(&r.queue, &r.font, ch, p.font_px) {
-                    return Ok(bytemuck::cast::<Glyph, [u32; 3]>(g));
-                }
-                r.grow_atlas()?;
+        // Glyphs: printable ASCII by code, then the extra characters. A full
+        // atlas first starts over at the same size (old glyphs may be for
+        // another font size or wallpaper), then grows; the whole table is
+        // looked up again each time.
+        let limit = self.device.limits().max_texture_dimension_2d.min(1 << 15);
+        let mut repacked = false;
+        let table = loop {
+            if let Some(table) = self.glyph_table(&p, &key.extra) {
+                break table;
             }
+            let side = if repacked {
+                if self.atlas.side >= limit {
+                    return Err(format!("glyphs cannot fit a {limit} × {limit} GPU atlas"));
+                }
+                (self.atlas.side * 2).min(limit)
+            } else {
+                self.atlas.side
+            };
+            repacked = true;
+            self.atlas = Atlas::new(&self.device, &self.bindings, &self.extent, side);
+            self.ascii = [None; 128];
+            self.epoch += 1;
         };
-        let start = self.epoch;
-        for ch in '!'..='~' {
-            let g = glyph(self, ch)?;
-            table[ch as usize] = [ch as u32, g[0], g[1], g[2]];
-        }
-        for &ch in &key.extra {
-            let g = glyph(self, ch)?;
-            table.push([ch as u32, g[0], g[1], g[2]]);
-        }
-        if self.epoch != start {
-            // The atlas started over while adding glyphs: look all up again.
-            return self.shader_buffers(
-                Key {
-                    epoch: self.epoch,
-                    ..key
-                },
-                cells,
-            );
-        }
+        let key = Key {
+            epoch: self.epoch,
+            ..key
+        };
         let init = |label, usage, contents: &[u8]| {
             wgpu::util::DeviceExt::create_buffer_init(
                 &self.device,
@@ -486,10 +523,15 @@ fn fx(frame: &ShaderFrame<'_>, background: Rgb, extra: u32) -> Fx {
     }
     let mut ring = [[0.0; 4]; MAX_RINGS];
     let mut rings = 0;
-    for r in f.input.ripples.iter().filter(|r| r.age < RIPPLE_LIFETIME) {
-        if rings == MAX_RINGS {
-            break;
-        }
+    let alive: Vec<_> = f
+        .input
+        .ripples
+        .iter()
+        .filter(|r| r.age < RIPPLE_LIFETIME)
+        .collect();
+    // The tracker keeps at most `MAX_RINGS`; should more arrive, the
+    // newest (last) ones are drawn.
+    for r in &alive[alive.len().saturating_sub(MAX_RINGS)..] {
         ring[rings] = [
             r.col,
             r.row,

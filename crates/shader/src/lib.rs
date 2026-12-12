@@ -134,6 +134,10 @@ impl Default for Mouse {
 /// Everything one frame depends on besides the grid.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Input<'a> {
+    /// Identifies one run of the wallpaper on one screen. A different value
+    /// starts memory and the frame count over, even if earlier frames of
+    /// the new run were never drawn.
+    pub scene: u64,
     /// Seconds since the wallpaper started on this screen.
     pub time: f64,
     pub seed: u32,
@@ -380,6 +384,7 @@ pub struct Runner {
     state: Option<State>,
     frame: u32,
     last_time: Option<f64>,
+    scene: Option<u64>,
 }
 
 impl Runner {
@@ -392,6 +397,17 @@ impl Runner {
         self.state = None;
         self.frame = 0;
         self.last_time = None;
+        self.scene = None;
+    }
+
+    /// Whether the next [`Runner::encode`] of `kernel` continues the
+    /// current run rather than starting over.
+    pub fn continues(&self, kernel: &Kernel, size: GridSize, input: &Input<'_>) -> bool {
+        self.scene == Some(input.scene)
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.program == kernel.program && s.size == size)
     }
 
     /// Frames run since the last reset.
@@ -438,14 +454,17 @@ impl Runner {
                 size.cols, size.rows
             ));
         }
-        let fits = self.state.as_ref().is_some_and(|s| {
-            s.program == kernel.program && s.size == size && s.cells.usage().contains(extra_usage)
-        });
-        // A fresh scene starts at time zero even if a save generated the
-        // same kernel (e.g. only the parameter defaults changed).
-        if !fits || (input.time == 0.0 && self.last_time.is_some()) {
+        // A new scene starts over even if a save generated the same kernel
+        // (e.g. only the parameter defaults changed).
+        let fits = self.continues(kernel, size, input)
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.cells.usage().contains(extra_usage));
+        if !fits {
             self.reset();
             self.state = Some(State::new(device, kernel, size, extra_usage));
+            self.scene = Some(input.scene);
         }
         let state = self.state.as_ref().expect("just made");
         let dt = self.last_time.map_or(0.0, |last| {
@@ -754,28 +773,42 @@ impl Gpu {
         Ok((grid, Timing { wall, gpu }))
     }
 
-    /// Maps `buffer`, copies its bytes out and unmaps it.
+    /// Maps `buffer`, copies its bytes out and unmaps it. The buffer is
+    /// unmapped on every exit where its mapping is pending or active, so a
+    /// timeout doesn't leave it unusable for the next run.
     fn map(&self, buffer: &wgpu::Buffer) -> Result<Vec<u8>, String> {
         let (send, receive) = std::sync::mpsc::channel();
         buffer.map_async(wgpu::MapMode::Read, .., move |r| {
             let _ = send.send(r);
         });
-        self.device
+        let waited = self
+            .device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
                 timeout: Some(Duration::from_secs(10)),
             })
-            .map_err(|e| format!("the shader took too long: {e}"))?;
-        receive
-            .recv_timeout(Duration::from_secs(1))
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        let bytes = buffer
-            .get_mapped_range(..)
-            .map_err(|e| e.to_string())?
-            .to_vec();
+            .map_err(|e| format!("the shader took too long: {e}"))
+            .and_then(|_| {
+                receive
+                    .recv_timeout(Duration::from_secs(1))
+                    .map_err(|e| format!("the shader took too long: {e}"))
+            });
+        let mapped = match waited {
+            // Still pending: unmapping aborts the request.
+            Err(e) => {
+                buffer.unmap();
+                return Err(e);
+            }
+            // The map failed and left the buffer idle; there is nothing to
+            // unmap.
+            Ok(Err(e)) => return Err(e.to_string()),
+            Ok(Ok(())) => buffer
+                .get_mapped_range(..)
+                .map(|range| range.to_vec())
+                .map_err(|e| e.to_string()),
+        };
         buffer.unmap();
-        Ok(bytes)
+        mapped
     }
 }
 

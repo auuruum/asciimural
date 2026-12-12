@@ -382,12 +382,15 @@ fn check_rules(shader: &Shader) -> Result<(), CompileError> {
     Ok(())
 }
 
+// WGSL identifiers may hold Unicode (XID) characters. Counting every
+// non-ASCII byte as part of a name keeps `évar` one token; naga rejects the
+// non-XID ones later.
 fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
+    b.is_ascii_alphabetic() || b == b'_' || !b.is_ascii()
 }
 
 fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii()
 }
 
 fn ident_at(src: &str, at: usize) -> &str {

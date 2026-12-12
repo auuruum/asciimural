@@ -173,9 +173,18 @@ fn shader_frames_match_the_cpu_path() {
     };
     let mut gpu = Renderer::new(&adapter, || {}).unwrap();
     let cpu = asciimural_render_cpu::Renderer::new(Font::bundled());
-    let mut shaders = asciimural_shader::Gpu::open(AdapterChoice::Any).unwrap();
+    // The reference runs on a device of its own; it follows the same
+    // optional-adapter policy as the first.
+    let mut shaders = match asciimural_shader::Gpu::open(AdapterChoice::Any) {
+        Ok(shaders) => shaders,
+        Err(e) if std::env::var_os("ASCIIMURAL_REQUIRE_GPU_TEST").is_none() => {
+            eprintln!("skipping shader parity: {e}");
+            return;
+        }
+        Err(e) => panic!("shader parity needs a reference adapter: {e}"),
+    };
     let wallpaper = Wallpaper::parse(
-        "asciimural 1\nkind = \"shader\"\nname = \"t\"\nabi = 1\nramps = { b = \" ░▒▓█\" }\n---\n@wgsl\nfn cell(c: Cell) -> Out {\n    let v = fract(c.pos.x * 0.093 + c.pos.y * 0.071 + c.time * 0.3);\n    var ch = ramp(v);\n    if c.row % 5u == 0u { ch = ramp_b(v); }\n    if c.col % 7u == 0u { ch = 32u; }\n    let bg = select(rgb(0x05060a), rgb(0x203040), c.col % 11u == 0u);\n    return draw(ch, vec3f(v, 0.6, 1.0 - v), bg);\n}\n",
+        "asciimural 1\nkind = \"shader\"\nname = \"t\"\nabi = 1\nramps = { b = \" ░▒▓█\" }\n---\n@wgsl\nfn cell(c: Cell) -> Out {\n    // Sixteenths are exact on every adapter, so both devices pack the\n    // same cells even if one fuses multiply-adds.\n    let v = f32((c.col * 7u + c.row * 3u) % 16u) / 16.0;\n    var ch = ramp(v);\n    if c.row % 5u == 0u { ch = ramp_b(v); }\n    if c.col % 7u == 0u { ch = 32u; }\n    let bg = select(rgb(0x05060a), rgb(0x203040), c.col % 11u == 0u);\n    return draw(ch, vec3f(v, 0.6, 1.0 - v), bg);\n}\n",
     )
     .unwrap()
     .wallpaper;
@@ -221,6 +230,7 @@ fn shader_frames_match_the_cpu_path() {
             program: &program,
             size,
             input: Input {
+                scene: 0,
                 time: 1.75,
                 seed: 3,
                 mouse: Mouse::default(),

@@ -8,6 +8,9 @@ use crate::effects::{InputState, Pointer, RIPPLE_LIFETIME, Ripple};
 
 /// Seconds without movement before the glow fades out.
 pub const IDLE_AFTER: f64 = 1.5;
+/// Most ripples alive at once; a new click drops the oldest. The CPU and
+/// GPU effects both draw all of them.
+pub const MAX_RIPPLES: usize = 32;
 /// How fast presence fades in and out (per second, exponential).
 const FADE_RATE: f64 = 8.0;
 /// How fast the smoothed position follows the cursor (per second).
@@ -60,6 +63,9 @@ impl Tracker {
         if let Some(p) = self.target {
             self.pos = p;
             self.last_move = t;
+            if self.ripples.len() == MAX_RIPPLES {
+                self.ripples.remove(0);
+            }
             self.ripples.push((p, t));
         }
     }

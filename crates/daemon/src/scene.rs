@@ -43,6 +43,8 @@ enum Art {
 }
 
 struct ShaderArt {
+    /// This run's identity: a rebuilt view is a new scene for the runner.
+    scene: u64,
     program: Arc<shader::Program>,
     params: Vec<ParamValue>,
     seed: u32,
@@ -52,6 +54,12 @@ struct ShaderArt {
     clicks: Vec<((f32, f32), f64, u32)>,
     size: shader::GridSize,
     finish: shader::Finish,
+}
+
+/// A new shader scene identity, unique in this process.
+fn next_scene() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl std::fmt::Debug for Art {
@@ -107,6 +115,7 @@ impl Prepared {
             }
         } else if let Compiled::Shader(program, params) = compiled {
             Art::Shader(Box::new(ShaderArt {
+                scene: next_scene(),
                 program: program.clone(),
                 params: params.to_vec(),
                 seed: seed as u32,
@@ -684,6 +693,7 @@ impl View {
                 program: &s.program,
                 size: s.size,
                 input: shader::Input {
+                    scene: s.scene,
                     time: now.saturating_duration_since(started).as_secs_f64(),
                     seed: s.seed,
                     mouse,

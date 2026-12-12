@@ -163,6 +163,7 @@ pub fn shader_grid(
         }
         // Seed 0, like `render` gives scripts.
         let input = shader::Input {
+            scene: 0,
             time,
             seed: 0,
             mouse: m,
