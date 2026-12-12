@@ -18,6 +18,7 @@ asciimural-ipc.workspace = true
 asciimural-platform.workspace = true
 asciimural-render-cpu.workspace = true
 asciimural-script.workspace = true
+asciimural-shader.workspace = true
 directories.workspace = true
 eframe.workspace = true
 egui.workspace = true

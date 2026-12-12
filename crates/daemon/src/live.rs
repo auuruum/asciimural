@@ -1,13 +1,16 @@
 //! What the backend actually put on screen. IPC readers never wake the
 //! compositor, and a presentation only writes one atomic counter.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use asciimural_ipc::{Event, Renderer, ScreenStatus, Status, WallpaperStatus};
-use asciimural_platform::{Screen, ScreenId};
+use asciimural_ipc::{
+    Event, Heavy, ProcessUsage, Renderer, Resources, ScreenStatus, ScreenUsage, Status,
+    WallpaperStatus,
+};
+use asciimural_platform::{Adapters, Screen, ScreenId, process};
 use tokio::sync::broadcast;
 
 // Eight 250ms buckets. One word per bucket so a reader can never see a
@@ -60,11 +63,27 @@ impl Rate {
     }
 }
 
+/// One screen's cost over the last seconds, from the compositor thread.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Usage {
+    pub fps_target: f64,
+    pub fps: f64,
+    pub cpu_share: f64,
+    pub frame_cpu: Duration,
+    pub frame_gpu: Option<Duration>,
+    pub software: bool,
+    pub video_memory: u64,
+}
+
 #[derive(Default)]
 struct State {
     paused: bool,
     pause_covered: bool,
     screens: BTreeMap<ScreenId, (ScreenStatus, Arc<Rate>)>,
+    usage: BTreeMap<ScreenId, Usage>,
+    adapters: Adapters,
+    /// Process CPU time samples, one per second, for the last 10 seconds.
+    cpu: VecDeque<(Instant, Duration)>,
 }
 
 impl State {
@@ -136,6 +155,7 @@ impl Live {
             renderer: None,
             covered: false,
             fps: 0.0,
+            heavy: None,
         };
         let rate = Arc::new(Rate::new());
         state
@@ -147,6 +167,7 @@ impl Live {
 
     pub fn remove(&self, id: ScreenId) {
         let mut state = self.state.lock().unwrap();
+        state.usage.remove(&id);
         if state.screens.remove(&id).is_some() {
             self.emit(Event::ScreenRemoved { id });
         }
@@ -181,6 +202,89 @@ impl Live {
         {
             screen.wallpaper = Some(wallpaper.clone());
             self.emit(Event::WallpaperChanged { id, wallpaper });
+        }
+    }
+
+    pub fn heavy(&self, id: ScreenId, heavy: Option<Heavy>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some((screen, _)) = state.screens.get_mut(&id)
+            && screen.heavy != heavy
+        {
+            screen.heavy = heavy;
+            self.emit(Event::ScreenChanged {
+                screen: screen.clone(),
+            });
+        }
+    }
+
+    pub fn usage(&self, id: ScreenId, usage: Usage) {
+        self.state.lock().unwrap().usage.insert(id, usage);
+    }
+
+    pub fn adapters(&self, adapters: Adapters) {
+        self.state.lock().unwrap().adapters = adapters;
+    }
+
+    pub fn process_cpu(&self, now: Instant, cpu: Duration) {
+        let mut state = self.state.lock().unwrap();
+        state.cpu.push_back((now, cpu));
+        while state
+            .cpu
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > Duration::from_secs(11))
+        {
+            state.cpu.pop_front();
+        }
+    }
+
+    /// The `resources` answer. Reads the process's memory now.
+    pub fn resources(&self) -> Resources {
+        let state = self.state.lock().unwrap();
+        let pid = process::own_pid();
+        let me = process::process(pid);
+        let cpu_percent = match (state.cpu.front(), state.cpu.back()) {
+            (Some((t0, c0)), Some((t1, c1))) if t1 > t0 => {
+                c1.saturating_sub(*c0).as_secs_f64() / t1.duration_since(*t0).as_secs_f64() * 100.0
+            }
+            _ => 0.0,
+        };
+        let now = Instant::now();
+        let screens: Vec<ScreenUsage> = state
+            .screens
+            .values()
+            .map(|(status, rate)| {
+                let u = state.usage.get(&status.id).cloned().unwrap_or_default();
+                let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+                let idle = state.paused || (status.covered && state.pause_covered);
+                ScreenUsage {
+                    id: status.id,
+                    name: status.name.clone(),
+                    wallpaper: status.wallpaper.clone(),
+                    renderer: status.renderer,
+                    software: u.software,
+                    fps_target: u.fps_target,
+                    fps: if idle { 0.0 } else { rate.fps(now) },
+                    cpu_percent: u.cpu_share * 100.0,
+                    frame_cpu_ms: ms(u.frame_cpu),
+                    frame_gpu_ms: u.frame_gpu.map(ms),
+                    video_bytes: u.video_memory,
+                    heavy: status.heavy.clone(),
+                }
+            })
+            .collect();
+        let video_bytes =
+            state.adapters.gpu_memory + screens.iter().map(|s| s.video_bytes).sum::<u64>();
+        Resources {
+            daemon: ProcessUsage {
+                pid,
+                cpu_percent,
+                memory_bytes: me.map_or(0, |p| p.memory),
+                video_driver_bytes: process::video_memory(pid),
+            },
+            gpu: state.adapters.gpu.clone(),
+            software: state.adapters.software.clone(),
+            video_bytes,
+            screens,
         }
     }
 

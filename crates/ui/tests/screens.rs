@@ -38,10 +38,13 @@ fn screen(
             selection: wallpaper.into(),
             name: wallpaper.into(),
             error: false,
+            kind: None,
+            warning: None,
         }),
         renderer: None,
         covered: false,
         fps: 12.0,
+        heavy: None,
     }
 }
 

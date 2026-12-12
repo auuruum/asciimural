@@ -9,7 +9,7 @@ use smithay_client_toolkit::shm::{
 };
 use wayland_client::protocol::{wl_shm, wl_surface::WlSurface};
 
-use crate::Frame;
+use asciimural_core::{Grid, Placement, Rgb};
 
 /// More than two only when the compositor holds on to buffers.
 const MOST: usize = 3;
@@ -94,17 +94,13 @@ impl Buffers {
     pub fn show(
         &mut self,
         renderer: &mut Renderer,
-        frame: &Frame<'_>,
+        grid: &Grid,
+        placement: &Placement,
+        background: Rgb,
         surface: &WlSurface,
     ) -> Result<bool, String> {
         let current = self.current.and_then(|i| self.slots[i].shown.as_ref());
-        let damage = renderer.changes(
-            current,
-            frame.grid,
-            &frame.placement,
-            frame.background,
-            self.size,
-        );
+        let damage = renderer.changes(current, grid, placement, background, self.size);
         if damage == Damage::None {
             return Ok(false);
         }
@@ -124,13 +120,7 @@ impl Buffers {
             PixelFormat::Bgra,
         )
         .ok_or("the buffer has the wrong size")?;
-        renderer.draw_update(
-            frame.grid,
-            &frame.placement,
-            frame.background,
-            &mut target,
-            &mut slot.shown,
-        );
+        renderer.draw_update(grid, placement, background, &mut target, &mut slot.shown);
         slot.buffer.attach_to(surface).map_err(|e| e.to_string())?;
         match damage {
             Damage::Rects(rects) => {

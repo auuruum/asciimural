@@ -1,11 +1,12 @@
 //! Serializes settings, library access, and scene preparation off the
 //! compositor thread. The Host installs finished views at a wakeup.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
-use asciimural_core::asc::Content;
+use asciimural_core::asc::{Content, resolve_values};
 use asciimural_core::{CellMetrics, Wallpaper};
 use asciimural_ipc::{ErrorCode, Failure, Request, Response};
 use asciimural_platform::{Screen, ScreenId, Waker};
@@ -14,9 +15,10 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 use crate::{
     Msg,
-    scene::{Prepared, View},
+    scene::{Compiled, Prepared, View},
     settings::{self, Settings},
     tray::Tray,
+    watch,
 };
 
 pub(crate) struct Pending {
@@ -34,6 +36,8 @@ pub(crate) enum Work {
     Screen(Screen),
     Removed(ScreenId),
     Reload,
+    /// A wallpaper file on screen was saved.
+    WallpaperFile(PathBuf),
     Ipc(Request, Pending),
     Stop,
 }
@@ -48,6 +52,8 @@ pub(crate) struct Control {
     host: Sender<Msg>,
     waker: Waker,
     tray: Tray,
+    files: Option<watch::Wallpapers>,
+    work: Option<Sender<Work>>,
 }
 
 impl Control {
@@ -69,11 +75,26 @@ impl Control {
             engine: None,
             host,
             waker,
+            files: None,
+            work: None,
         }
+    }
+
+    /// Lets the control thread watch wallpaper files; changes come back as
+    /// [`Work::WallpaperFile`].
+    pub fn watch_files(mut self, work: Sender<Work>) -> Self {
+        self.work = Some(work);
+        self
     }
 
     pub fn run(mut self, inbox: Receiver<Work>) {
         self.tray.enable(self.settings.config.system.tray);
+        if let Some(work) = self.work.take() {
+            match watch::Wallpapers::start(work) {
+                Ok(w) => self.files = Some(w),
+                Err(e) => log::warn!("can't watch wallpaper files for changes: {e}"),
+            }
+        }
         while let Ok(work) = inbox.recv() {
             match work {
                 Work::Screen(screen) => {
@@ -95,6 +116,7 @@ impl Control {
                         }
                     }
                 }
+                Work::WallpaperFile(path) => self.file_changed(&path),
                 Work::Ipc(request, pending) if !pending.reply.is_closed() => {
                     self.request(request, pending)
                 }
@@ -119,8 +141,26 @@ impl Control {
             .entry(spec.clone())
             .or_insert_with(|| load(spec, &mut self.engine));
         let prepared = match loaded {
-            Ok(loaded) => Prepared::new(&loaded.wallpaper, &settings, loaded.program.as_ref())
-                .map_err(|e| format!("{spec}: {e}")),
+            Ok(loaded) => {
+                let params = match &loaded.shader {
+                    Some(program) => {
+                        let user = self.settings.config.params_for(spec);
+                        let (values, warnings) = resolve_values(&program.params, user);
+                        for w in warnings {
+                            log::warn!("{spec}: [params]: {w}");
+                        }
+                        values
+                    }
+                    None => Vec::new(),
+                };
+                let compiled = match (&loaded.program, &loaded.shader) {
+                    (Some(p), _) => Compiled::Script(p),
+                    (None, Some(s)) => Compiled::Shader(s, &params),
+                    (None, None) => Compiled::None,
+                };
+                Prepared::new(&loaded.wallpaper, &settings, compiled)
+                    .map_err(|e| format!("{spec}: {e}"))
+            }
             Err(e) => Err(e.clone()),
         }
         .unwrap_or_else(|e| {
@@ -131,10 +171,20 @@ impl Control {
     }
 
     fn apply(&mut self, target: Option<&str>, done: Option<Pending>) {
+        self.apply_where(
+            |screen, _| target.is_none_or(|name| screen.name == name),
+            done,
+        );
+    }
+
+    /// Prepares new views for the screens `pick` selects (by screen and
+    /// its `wallpaper` setting).
+    fn apply_where(&mut self, pick: impl Fn(&Screen, &str) -> bool, done: Option<Pending>) {
+        let config = &self.settings.config;
         let screens: Vec<_> = self
             .screens
             .values()
-            .filter(|screen| target.is_none_or(|name| screen.name == name))
+            .filter(|screen| pick(screen, &config.screen(&screen.name).wallpaper))
             .cloned()
             .collect();
         let views = screens
@@ -147,6 +197,67 @@ impl Control {
             views,
             done,
         });
+        self.watch_wallpapers();
+    }
+
+    /// Watches the files of the wallpapers on screen.
+    fn watch_wallpapers(&mut self) {
+        let Some(files) = self.files.as_mut() else {
+            return;
+        };
+        let config = &self.settings.config;
+        let paths: BTreeSet<PathBuf> = self
+            .screens
+            .values()
+            .filter_map(|s| settings::wallpaper_path(&config.screen(&s.name).wallpaper).ok()?)
+            .filter_map(|p| std::path::absolute(p).ok())
+            .collect();
+        files.set(paths);
+    }
+
+    /// A wallpaper file on screen was saved: show the new version, or keep
+    /// the old one and say why the new one can't be shown.
+    fn file_changed(&mut self, path: &std::path::Path) {
+        let config = &self.settings.config;
+        let specs: BTreeSet<String> = self
+            .screens
+            .values()
+            .map(|s| config.screen(&s.name).wallpaper)
+            .filter(|spec| {
+                settings::wallpaper_path(spec)
+                    .ok()
+                    .flatten()
+                    .and_then(|p| std::path::absolute(p).ok())
+                    .as_deref()
+                    == Some(path)
+            })
+            .collect();
+        for spec in specs {
+            match load(&spec, &mut self.engine) {
+                Ok(loaded) => {
+                    log::info!("{spec}: changed on disk; reloading");
+                    self.cache.insert(spec.clone(), Ok(loaded));
+                    self.apply_where(|_, w| w == spec, None);
+                    self.send(Msg::ReloadWarning {
+                        wallpaper: spec,
+                        warning: None,
+                    });
+                }
+                Err(e) if matches!(self.cache.get(&spec), Some(Ok(_))) => {
+                    log::error!("{e}; still showing the last version that loaded");
+                    self.send(Msg::ReloadWarning {
+                        wallpaper: spec,
+                        warning: Some(format!(
+                            "the saved file can't be shown ({e}); still showing the last version that loaded"
+                        )),
+                    });
+                }
+                Err(e) => {
+                    self.cache.insert(spec.clone(), Err(e));
+                    self.apply_where(|_, w| w == spec, None);
+                }
+            }
+        }
     }
 
     fn request(&mut self, request: Request, pending: Pending) {
@@ -184,7 +295,9 @@ impl Control {
                 }
                 Err(e) => Err(e),
             },
-            Request::Subscribe | Request::Status => unreachable!("handled by IPC runtime"),
+            Request::Subscribe | Request::Status | Request::Resources => {
+                unreachable!("handled by IPC runtime")
+            }
         };
         let _ = pending.reply.send(response);
     }
@@ -240,6 +353,7 @@ impl Control {
 struct Loaded {
     wallpaper: Wallpaper,
     program: Option<Program>,
+    shader: Option<Arc<asciimural_shader::Program>>,
 }
 
 fn load(spec: &str, engine: &mut Option<Result<Engine, ScriptError>>) -> Result<Loaded, String> {
@@ -255,5 +369,15 @@ fn load(spec: &str, engine: &mut Option<Result<Engine, ScriptError>>) -> Result<
         ),
         _ => None,
     };
-    Ok(Loaded { wallpaper, program })
+    let shader = match &wallpaper.content {
+        Content::Shader(_) => Some(Arc::new(
+            asciimural_shader::Program::compile(&wallpaper).map_err(|e| format!("{spec}: {e}"))?,
+        )),
+        _ => None,
+    };
+    Ok(Loaded {
+        wallpaper,
+        program,
+        shader,
+    })
 }

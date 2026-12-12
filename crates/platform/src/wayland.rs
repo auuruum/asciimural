@@ -25,6 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asciimural_render_cpu::{Font, Renderer};
+use asciimural_render_gpu::ShaderError;
+use asciimural_shader::{AdapterChoice, Runner};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_dispatch2, delegate_registry,
@@ -64,8 +66,8 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 
 use crate::hyprland::{self, Hyprland};
 use crate::{
-    ActiveRenderer, Area, Button, Error, Host, MouseMode, NotSupported, PointerEvent, RendererMode,
-    Screen, ScreenId, Waker,
+    ActiveRenderer, Area, Button, Drawn, Error, Host, MouseMode, NotSupported, Picture,
+    PointerEvent, RendererMode, Screen, ScreenId, Waker, process,
 };
 
 /// The layer-shell namespace, visible in `hyprctl layers`.
@@ -167,7 +169,6 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
         }
     }
 
-    let renderer_mode = host.renderer_mode();
     let mut state = State {
         conn,
         registry: RegistryState::new(&globals),
@@ -180,9 +181,9 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
         host,
         waker: waker.clone(),
         views: Vec::new(),
-        renderer_mode,
         gpu: None,
         cpu: None,
+        software: None,
         next_id: 1,
         pointer: None,
         keyboard: keyboard::Keyboard::default(),
@@ -194,6 +195,7 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
         toplevels: HashMap::new(),
         warned_everywhere: false,
         gpu_broken: false,
+        reported: crate::Adapters::default(),
     };
     state.host.started(waker)?;
     state.apply_mouse_mode();
@@ -237,6 +239,11 @@ pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
             log::info!("no screen draws on the GPU; closing the GPU device");
             state.gpu = None;
         }
+        if matches!(state.software, Some(Ok(_))) && !state.views.iter().any(|v| v.software) {
+            log::info!("no screen runs a shader on the CPU; closing the software adapter");
+            state.software = None;
+        }
+        state.report_adapters();
         if state.polling() {
             if state.poll_at <= now {
                 state.poll_cursor(now);
@@ -280,6 +287,12 @@ struct View {
     cost_since: Option<Instant>,
     /// The last frame drawn on the GPU.
     gpu_drawn: Option<Instant>,
+    /// This screen's `renderer` setting, as last applied.
+    mode: RendererMode,
+    /// A shader's state when it runs on the software adapter.
+    runner: Runner,
+    /// The last frame was a shader run on the software adapter.
+    software: bool,
 }
 
 impl View {
@@ -347,9 +360,11 @@ struct State {
     host: Box<dyn Host>,
     waker: Waker,
     views: Vec<View>,
-    renderer_mode: RendererMode,
     gpu: Option<gpu::Gpu>,
     cpu: Option<Renderer>,
+    /// The software adapter for shaders drawn on the CPU, opened on first
+    /// use; the error says what to install.
+    software: Option<Result<asciimural_shader::Gpu, String>>,
     next_id: ScreenId,
     pointer: Option<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
     keyboard: keyboard::Keyboard,
@@ -364,6 +379,8 @@ struct State {
     warned_everywhere: bool,
     /// The GPU failed with `renderer = "auto"`: stay on the CPU.
     gpu_broken: bool,
+    /// What [`Host::adapters`] was last told.
+    reported: crate::Adapters,
 }
 
 impl State {
@@ -374,19 +391,19 @@ impl State {
     }
 
     fn update_renderer(&mut self) -> Result<(), Error> {
-        let mode = self.host.renderer_mode();
-        if mode != self.renderer_mode {
-            self.renderer_mode = mode;
-            for v in &mut self.views {
+        for v in &mut self.views {
+            let mode = self.host.renderer_mode(v.id);
+            if mode != v.mode {
+                log::info!("{}: renderer setting is now {mode}", v.name);
+                v.mode = mode;
                 v.paint = Paint::Pending;
                 v.retry_at = None;
                 v.frame_pending = None;
+                v.runner.reset();
+                self.gpu_broken = false;
                 self.host.renderer_changed(v.id, None);
                 self.host.redraw(v.id);
             }
-            self.gpu = None;
-            self.cpu = None;
-            self.gpu_broken = false;
         }
         if let Some(Err(e)) = self.gpu.as_ref().map(gpu::Gpu::check) {
             for i in 0..self.views.len() {
@@ -399,9 +416,25 @@ impl State {
         Ok(())
     }
 
+    /// Tells the host which devices are open, when that changed.
+    fn report_adapters(&mut self) {
+        let now = crate::Adapters {
+            gpu: self.gpu.as_ref().map(gpu::Gpu::adapter_name),
+            gpu_memory: self.gpu.as_ref().map_or(0, gpu::Gpu::memory_bytes),
+            software: match &self.software {
+                Some(Ok(g)) => Some(g.info().name.clone()),
+                _ => None,
+            },
+        };
+        if now != self.reported {
+            self.reported = now.clone();
+            self.host.adapters(now);
+        }
+    }
+
     fn gpu_failed(&mut self, i: usize, error: &str) -> Result<(), Error> {
         let v = &mut self.views[i];
-        if self.renderer_mode == RendererMode::Gpu {
+        if v.mode == RendererMode::Gpu {
             return Err(Error::Failed(format!(
                 "{}: GPU renderer required: {error}",
                 v.name
@@ -430,7 +463,10 @@ impl State {
         now: Instant,
     ) -> Option<Instant> {
         let v = &mut self.views[i];
-        if self.renderer_mode != RendererMode::Auto || !matches!(v.paint, Paint::Gpu(_)) {
+        if v.mode != RendererMode::Auto
+            || !matches!(v.paint, Paint::Gpu(_))
+            || self.host.shows_shader(v.id)
+        {
             return None;
         }
         let drawn = *v.gpu_drawn.get_or_insert(now);
@@ -472,9 +508,13 @@ impl State {
         let v = &mut self.views[i];
         v.retry_at = None;
         if matches!(v.paint, Paint::Pending) {
-            let gpu = match self.renderer_mode {
+            // Shaders start on the GPU with `auto` (ADR 0024); other kinds
+            // move there when drawing them on the CPU gets expensive.
+            let gpu = match v.mode {
                 RendererMode::Gpu => true,
-                RendererMode::Auto => v.want_gpu && !self.gpu_broken,
+                RendererMode::Auto => {
+                    (v.want_gpu || self.host.shows_shader(v.id)) && !self.gpu_broken
+                }
                 RendererMode::Cpu => false,
             };
             if !gpu {
@@ -497,36 +537,57 @@ impl State {
     }
 
     fn draw_gpu(&mut self, i: usize, now: Instant) -> Result<(), String> {
+        let cpu_before = process::cpu_time();
         let v = &mut self.views[i];
         let size = v.pixels();
         let gpu = self.gpu.as_mut().expect("GPU surface has a device");
         let Paint::Gpu(surface) = &mut v.paint else {
             unreachable!()
         };
-        let Some(frame) = self.host.frame(v.id, now) else {
+        v.software = false;
+        let id = v.id;
+        let Some(frame) = self.host.frame(id, now) else {
             return Ok(());
         };
         if surface.shows(&frame, size) {
             // Same picture as on screen: nothing to send.
-            self.host.shown(v.id, now, false);
+            self.host.shown(id, now, Drawn::default());
             return Ok(());
         }
         let Some(texture) = surface.acquire(gpu, size)? else {
             v.retry_at = Some(Instant::now() + RETRY_AFTER);
             return Ok(());
         };
-        let format = surface.format();
-        gpu.draw(surface.layer(), frame, &texture, format, size)?;
+        let shader = matches!(frame.picture, Picture::Shader(_));
+        match gpu.draw(surface, &frame, &texture, size) {
+            Ok(()) => {}
+            Err(ShaderError::Gpu(e)) => return Err(e),
+            Err(ShaderError::Shader(e)) => {
+                drop(texture);
+                log::error!("{}: {e}", v.name);
+                self.host.shader_failed(id, &e);
+                self.host.redraw(id);
+                return Ok(());
+            }
+        }
         v.gpu_drawn = Some(now);
 
         let wl = v.layer.wl_surface();
-        v.frame_pending = Some(wl.frame(&self.qh, FrameDone(v.id)));
+        v.frame_pending = Some(wl.frame(&self.qh, FrameDone(id)));
         gpu.present(texture)?;
-        self.host.shown(v.id, now, true);
+        let drawn = Drawn {
+            presented: true,
+            cpu: spent(cpu_before),
+            gpu: if shader { surface.gpu_time() } else { None },
+            software: false,
+            video_memory: surface.memory_bytes(),
+        };
+        self.host.shown(id, now, drawn);
         Ok(())
     }
 
     fn draw_cpu(&mut self, i: usize, now: Instant) -> Result<(), Error> {
+        let cpu_before = process::cpu_time();
         let v = &mut self.views[i];
         let size = v.pixels();
         let name = &v.name;
@@ -540,7 +601,8 @@ impl State {
             v.retry_at = Some(Instant::now() + BUFFER_WAIT);
             return Ok(());
         }
-        let Some(frame) = self.host.frame(v.id, now) else {
+        let id = v.id;
+        let Some(frame) = self.host.frame(id, now) else {
             return Ok(());
         };
         let cpu = self
@@ -548,15 +610,58 @@ impl State {
             .get_or_insert_with(|| Renderer::new(Font::bundled()));
         let surface = v.layer.wl_surface().clone();
         let started = Instant::now();
-        let shown = buffers.show(cpu, &frame, &surface).map_err(error)?;
-        if self.renderer_mode == RendererMode::Auto && !self.gpu_broken {
+        let grid;
+        let picture = match &frame.picture {
+            Picture::Grid(g) => {
+                v.runner.reset();
+                v.software = false;
+                *g
+            }
+            Picture::Shader(shader) => {
+                v.software = true;
+                let software = self.software.get_or_insert_with(|| {
+                    let gpu = asciimural_shader::Gpu::open(AdapterChoice::Software)
+                        .map_err(|e| e.to_string())?;
+                    log::info!("software adapter for shaders: {}", gpu.info().name);
+                    Ok(gpu)
+                });
+                let result = match software {
+                    Ok(gpu) => gpu.draw(&mut v.runner, shader),
+                    Err(e) => Err(e.clone()),
+                };
+                match result {
+                    Ok(g) => {
+                        grid = g;
+                        &grid
+                    }
+                    Err(e) => {
+                        let name = v.name.clone();
+                        log::error!("{name}: {e}");
+                        self.host.shader_failed(id, &e);
+                        self.host.redraw(id);
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        let shown = buffers
+            .show(cpu, picture, &frame.placement, frame.background, &surface)
+            .map_err(error)?;
+        if v.mode == RendererMode::Auto && !self.gpu_broken && !v.software {
             v.measure(started, now);
         }
         if shown {
-            v.frame_pending = Some(surface.frame(&self.qh, FrameDone(v.id)));
+            v.frame_pending = Some(surface.frame(&self.qh, FrameDone(id)));
             v.layer.commit();
         }
-        self.host.shown(v.id, now, shown);
+        let drawn = Drawn {
+            presented: shown,
+            cpu: spent(cpu_before),
+            gpu: None,
+            software: v.software,
+            video_memory: 0,
+        };
+        self.host.shown(id, now, drawn);
         Ok(())
     }
 
@@ -687,6 +792,14 @@ impl State {
                 self.host.covered(v.id, c);
             }
         }
+    }
+}
+
+/// Process CPU time since `before`.
+fn spent(before: Option<Duration>) -> Duration {
+    match (before, process::cpu_time()) {
+        (Some(a), Some(b)) => b.saturating_sub(a),
+        _ => Duration::ZERO,
     }
 }
 
@@ -850,6 +963,9 @@ impl OutputHandler for State {
             cost: Duration::ZERO,
             cost_since: None,
             gpu_drawn: None,
+            mode: self.host.renderer_mode(id),
+            runner: Runner::new(),
+            software: false,
         };
         set_input_region(&self.compositor, &view, self.mouse);
         view.layer.commit();

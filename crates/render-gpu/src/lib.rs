@@ -13,7 +13,7 @@ use asciimural_render_cpu::Font;
 use bytemuck::{Pod, Zeroable, cast_slice};
 
 use atlas::{Atlas, Glyph};
-pub use cells::ShaderLayer;
+pub use cells::{ShaderError, ShaderLayer};
 
 /// Where one cell slot is on the target. Changes only with the layout, so
 /// it is uploaded only when the whole layer is rebuilt.
@@ -111,6 +111,12 @@ impl Layer {
                 let at = r * grid.cols();
                 grid.cells()[at + cols.start..at + cols.end] == *old
             })
+    }
+
+    /// Bytes of video memory this layer holds.
+    pub fn memory_bytes(&self) -> u64 {
+        self.instances.as_ref().map_or(0, |b| b.size())
+            + self.slot_buffer.as_ref().map_or(0, |b| b.size())
     }
 
     /// Forgets the last frame, so the next one is built in full.
@@ -262,6 +268,11 @@ impl Renderer {
         };
         renderer.check()?;
         Ok(renderer)
+    }
+
+    /// Bytes of video memory shared by every target: the glyph atlas.
+    pub fn memory_bytes(&self) -> u64 {
+        u64::from(self.atlas.side) * u64::from(self.atlas.side) + 16
     }
 
     pub fn device(&self) -> &wgpu::Device {

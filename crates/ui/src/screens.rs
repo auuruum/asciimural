@@ -125,6 +125,7 @@ fn diagram(app: &mut App, ui: &mut Ui, width: f32) {
         if let Some(entry) = app.entry(&spec).cloned() {
             let mut look = app.remote.config.screen(&s.name);
             look.character_size = SCREEN_FONT;
+            let params = entry.params(&app.remote.config);
             app.previews.show(
                 ui,
                 &format!("screen:{}", s.name),
@@ -133,6 +134,7 @@ fn diagram(app: &mut App, ui: &mut Ui, width: f32) {
                     entry: &entry,
                     look: &look,
                     scale: Scale::Own,
+                    params: &params,
                 },
                 6,
             );
@@ -302,6 +304,7 @@ fn strip(app: &mut App, ui: &mut Ui, width: f32) {
         let tile = Rect::from_min_size(min, vec2(tile_w, tile_h));
         let preview = Rect::from_min_size(min, vec2(tile_w, STRIP_PREVIEW_H));
         let look = app.gallery_look(&entry.spec, STRIP_FONT);
+        let params = entry.params(&app.remote.config);
         app.previews.show(
             ui,
             &format!("strip:{}", entry.spec),
@@ -310,6 +313,7 @@ fn strip(app: &mut App, ui: &mut Ui, width: f32) {
                 entry,
                 look: &look,
                 scale: Scale::Own,
+                params: &params,
             },
             6,
         );

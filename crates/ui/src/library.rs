@@ -49,6 +49,7 @@ fn hero(app: &mut App, ui: &mut Ui, width: f32) {
         return;
     };
     let look = app.gallery_look(&entry.spec, HERO_FONT);
+    let params = entry.params(&app.remote.config);
     app.previews.show(
         ui,
         "hero",
@@ -57,6 +58,7 @@ fn hero(app: &mut App, ui: &mut Ui, width: f32) {
             entry: &entry,
             look: &look,
             scale: Scale::Own,
+            params: &params,
         },
         10,
     );
@@ -305,6 +307,7 @@ fn grid(app: &mut App, ui: &mut Ui, width: f32) {
         let selected = app.selected.as_deref() == Some(entry.spec.as_str());
 
         let look = app.gallery_look(&entry.spec, TILE_FONT);
+        let params = entry.params(&app.remote.config);
         app.previews.show(
             ui,
             &format!("tile:{}", entry.spec),
@@ -313,6 +316,7 @@ fn grid(app: &mut App, ui: &mut Ui, width: f32) {
                 entry,
                 look: &look,
                 scale: Scale::Own,
+                params: &params,
             },
             8,
         );

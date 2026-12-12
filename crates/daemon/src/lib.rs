@@ -3,7 +3,9 @@
 //! access, and socket traffic stay on their own threads.
 
 mod control;
+mod cost;
 mod live;
+mod notice;
 pub mod scene;
 mod server;
 mod settings;
@@ -20,15 +22,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use asciimural_core::{CellMetrics, Config};
-use asciimural_ipc::{Endpoint, Renderer, WallpaperStatus};
+use asciimural_ipc::{Endpoint, Heavy, Renderer};
 use asciimural_platform::{
-    ActiveRenderer, Frame, Host, KeyboardEvent, MouseMode, PointerEvent, RendererMode, Screen,
-    ScreenId, Waker, power,
+    ActiveRenderer, Adapters, Drawn, Frame, Host, KeyboardEvent, MouseMode, PointerEvent,
+    RendererMode, Screen, ScreenId, Waker, power, process,
 };
 use asciimural_render_cpu::Font;
 
 use control::{Control, Pending, Work};
+use cost::{Meter, Verdict};
 use live::{Live, Rate};
+use notice::Notices;
 use scene::View;
 use settings::Settings;
 
@@ -53,6 +57,12 @@ pub(crate) enum Msg {
     SettingsError(String),
     Pause(bool, Pending),
     Battery(bool),
+    /// An edited wallpaper file couldn't be loaded; screens showing it
+    /// keep the previous version. `None` clears the warning.
+    ReloadWarning {
+        wallpaper: String,
+        warning: Option<String>,
+    },
 }
 
 /// Runs the daemon until the desktop goes away or an error stops it.
@@ -105,6 +115,9 @@ struct Output {
     view: Option<View>,
     rate: Arc<Rate>,
     drawn: u32,
+    meter: Meter,
+    heavy: Option<Heavy>,
+    renderer: Option<ActiveRenderer>,
 }
 
 /// The daemon as the platform backend sees it.
@@ -124,6 +137,9 @@ struct Daemon {
     last_report: Instant,
     watcher: Option<notify::RecommendedWatcher>,
     power_watch: Option<Sender<()>>,
+    notices: Notices,
+    /// Process CPU time at the last usage report.
+    cpu_sample: Option<(Instant, std::time::Duration)>,
 }
 
 impl Daemon {
@@ -156,6 +172,8 @@ impl Daemon {
             last_report: now,
             watcher: None,
             power_watch: None,
+            notices: Notices::default(),
+            cpu_sample: None,
         }
     }
 
@@ -179,8 +197,102 @@ impl Daemon {
         }
         log::info!("{}: prepared {}", view.screen.name, view.wallpaper.name);
         output.view = Some(view);
+        output.meter.reset();
+        output.heavy = None;
+        self.live.heavy(output.screen.id, None);
     }
 
+    /// A screen finished a measurement window: report its cost, look for
+    /// a heavy screen and keep shaders in budget.
+    fn measured(&mut self, id: ScreenId, window: cost::Window, now: Instant) {
+        let Some(output) = self.outputs.get_mut(&id) else {
+            return;
+        };
+        let mode = self.config.renderer_for(&output.screen.name);
+        if let Some(view) = output.view.as_mut()
+            && let Some(cells) = view.shader_cells()
+            && !view.wallpaper.is_error()
+        {
+            let at_minimum = view.shader_fps() <= scene::MIN_SHADER_FPS;
+            match output.meter.guard(&window, cells, at_minimum) {
+                Verdict::Fine => {}
+                Verdict::SlowDown(why) => {
+                    view.slow_down();
+                    let message = format!(
+                        "{} is too slow here: {why}; lowered to {:.0} fps",
+                        view.wallpaper.name,
+                        view.shader_fps()
+                    );
+                    log::warn!("{}: {message}", output.screen.name);
+                    view.set_warning(Some(message));
+                }
+                Verdict::Stop(why) => {
+                    let message = format!("this shader is too slow for this screen: {why}");
+                    let selection = view.settings.wallpaper.clone();
+                    let name = view.wallpaper.name.clone();
+                    view.fail(&message);
+                    self.notices.once(
+                        &selection,
+                        "stopped",
+                        format!("asciimural stopped {name}"),
+                        format!("{message}. Pick another wallpaper or lower its settings."),
+                    );
+                }
+            }
+        }
+        let heavy = output.meter.heavy(mode);
+        if heavy != output.heavy {
+            if let Some(h) = &heavy
+                && let Some(view) = &output.view
+            {
+                log::warn!("{}: heavy screen: {}", output.screen.name, h.detail);
+                self.notices.once(
+                    &view.settings.wallpaper,
+                    "heavy",
+                    format!(
+                        "asciimural: {} is heavy on {}",
+                        view.wallpaper.name, output.screen.name
+                    ),
+                    heavy_advice(h),
+                );
+            }
+            output.heavy = heavy.clone();
+            self.live.heavy(id, heavy);
+        }
+        let (fps, cpu, gpu) = output.meter.averages();
+        let target = output.view.as_ref().map_or(0.0, |v| {
+            if v.shader_cells().is_some() {
+                v.shader_fps()
+            } else {
+                v.fps()
+            }
+        });
+        self.live.usage(
+            id,
+            live::Usage {
+                fps_target: target,
+                fps,
+                cpu_share: output.meter.cpu_share(),
+                frame_cpu: cpu,
+                frame_gpu: gpu,
+                software: window.software,
+                video_memory: window.video_memory,
+            },
+        );
+        // The process as a whole, once per window of any screen.
+        if let Some(cpu) = process::cpu_time() {
+            let due = self
+                .cpu_sample
+                .is_none_or(|(at, _)| now.saturating_duration_since(at) >= cost::WINDOW);
+            if due {
+                self.cpu_sample = Some((now, cpu));
+                self.live.process_cpu(now, cpu);
+            }
+        }
+    }
+}
+
+impl Daemon {
     fn report(&mut self, now: Instant) {
         let secs = now.duration_since(self.last_report).as_secs_f64();
         if secs < REPORT_EVERY.as_secs_f64() {
@@ -198,6 +310,29 @@ impl Daemon {
             );
             v.drawn = 0;
         }
+    }
+}
+
+/// What to tell the user about a heavy screen.
+fn heavy_advice(h: &Heavy) -> String {
+    use asciimural_ipc::HeavyReason::*;
+    match h.reason {
+        SoftwareNoGpu => format!(
+            "{}. The shader runs on the CPU because no GPU works here; check the GPU driver or pick a lighter wallpaper.",
+            h.detail
+        ),
+        SoftwareChosen => format!(
+            "{}. The shader runs on the CPU because renderer = \"cpu\"; set renderer = \"auto\" to use the GPU.",
+            h.detail
+        ),
+        SlowShader => format!(
+            "{}. Pick a lighter wallpaper or lower its settings.",
+            h.detail
+        ),
+        Busy => format!(
+            "Drawing it takes {}. A larger character size or a lower frame rate helps.",
+            h.detail
+        ),
     }
 }
 
@@ -229,7 +364,8 @@ impl Host for Daemon {
             self.tx.clone(),
             waker.clone(),
             tray::Tray::new(self.live.clone()),
-        );
+        )
+        .watch_files(self.work.clone());
         self.control = Some(
             thread::Builder::new()
                 .name("control".into())
@@ -278,6 +414,15 @@ impl Host for Daemon {
                     self.on_battery = b;
                     log::info!("{}", if b { "on battery" } else { "on mains power" });
                 }
+                Msg::ReloadWarning { wallpaper, warning } => {
+                    for output in self.outputs.values_mut() {
+                        if let Some(view) = output.view.as_mut()
+                            && view.settings.wallpaper == wallpaper
+                        {
+                            view.set_warning(warning.clone());
+                        }
+                    }
+                }
             }
         }
     }
@@ -286,11 +431,47 @@ impl Host for Daemon {
         self.config.mouse
     }
 
-    fn renderer_mode(&self) -> RendererMode {
-        self.config.renderer
+    fn renderer_mode(&self, id: ScreenId) -> RendererMode {
+        match self.outputs.get(&id) {
+            Some(o) => self.config.renderer_for(&o.screen.name),
+            None => self.config.renderer,
+        }
+    }
+
+    fn shows_shader(&self, id: ScreenId) -> bool {
+        self.outputs
+            .get(&id)
+            .and_then(|o| o.view.as_ref())
+            .is_some_and(|v| v.shader_cells().is_some())
+    }
+
+    fn shader_failed(&mut self, id: ScreenId, message: &str) {
+        let Some(view) = self.view_mut(id) else {
+            return;
+        };
+        let selection = view.settings.wallpaper.clone();
+        let name = view.wallpaper.name.clone();
+        view.fail(message);
+        self.notices.once(
+            &selection,
+            "failed",
+            format!("asciimural can't show {name}"),
+            message.to_owned(),
+        );
+    }
+
+    fn adapters(&mut self, adapters: Adapters) {
+        if let Some(gpu) = &adapters.gpu {
+            log::info!("GPU in use: {gpu}");
+        }
+        self.live.adapters(adapters);
     }
 
     fn renderer_changed(&mut self, id: ScreenId, renderer: Option<ActiveRenderer>) {
+        if let Some(o) = self.outputs.get_mut(&id) {
+            o.renderer = renderer;
+            o.meter.reset();
+        }
         self.live.renderer(
             id,
             renderer.map(|renderer| match renderer {
@@ -314,6 +495,9 @@ impl Host for Daemon {
             view: None,
             rate,
             drawn: 0,
+            meter: Meter::default(),
+            heavy: None,
+            renderer: None,
         });
         output.screen.clone_from(screen);
         if let Some(v) = output.view.as_mut() {
@@ -381,26 +565,24 @@ impl Host for Daemon {
         Some(self.view_mut(id)?.frame(now, t))
     }
 
-    fn shown(&mut self, id: ScreenId, now: Instant, presented: bool) {
+    fn shown(&mut self, id: ScreenId, now: Instant, drawn: Drawn) {
+        let mut window = None;
         if let Some(output) = self.outputs.get_mut(&id) {
             if let Some(view) = &mut output.view
                 && view.take_wallpaper_changed()
             {
-                self.live.wallpaper(
-                    id,
-                    WallpaperStatus {
-                        selection: view.settings.wallpaper.clone(),
-                        name: view.wallpaper.name.clone(),
-                        error: view.wallpaper.is_error(),
-                    },
-                );
+                self.live.wallpaper(id, view.status());
             }
-            if presented {
+            if drawn.presented {
                 output.rate.presented(now);
                 output.drawn += 1;
             }
+            window = output.meter.record(&drawn, now);
         }
-        if presented {
+        if let Some(w) = window {
+            self.measured(id, w, now);
+        }
+        if drawn.presented {
             self.report(now);
         }
     }

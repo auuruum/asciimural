@@ -11,7 +11,7 @@ pub use lines::{FrameError, Lines, MAX_LINE_BYTES};
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RequestFrame {
@@ -74,6 +74,8 @@ pub enum Request {
         toml: String,
     },
     Subscribe,
+    /// What the daemon and each screen cost (`asciimural resources`).
+    Resources,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -116,6 +118,9 @@ pub enum Response {
         toml: String,
         disk_error: Option<String>,
     },
+    Resources {
+        resources: Resources,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +156,37 @@ pub struct WallpaperStatus {
     pub selection: String,
     pub name: String,
     pub error: bool,
+    /// `static`, `frames`, `script` or `shader`; `null` for the error
+    /// wallpaper.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Something the user should know that didn't stop it: an edit of the
+    /// file that couldn't be loaded (the previous version keeps running), or
+    /// a shader slowed down to stay in budget.
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+/// Why a screen costs more than it should (ADR 0024).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HeavyReason {
+    /// A shader runs on the software adapter because there is no working
+    /// GPU.
+    SoftwareNoGpu,
+    /// A shader runs on the software adapter because `renderer = "cpu"`.
+    SoftwareChosen,
+    /// A shader goes over its budget.
+    SlowShader,
+    /// Drawing takes more than 5% of a core, averaged over 10 seconds.
+    Busy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Heavy {
+    pub reason: HeavyReason,
+    /// For people: "software adapter: no GPU · 7.5% of a core".
+    pub detail: String,
 }
 
 /// Where a screen sits in the desktop's layout, in logical (scaled)
@@ -180,6 +216,56 @@ pub struct ScreenStatus {
     pub renderer: Option<Renderer>,
     pub covered: bool,
     pub fps: f64,
+    /// Set when the screen is heavy; `null` otherwise.
+    #[serde(default)]
+    pub heavy: Option<Heavy>,
+}
+
+/// One process's use of the machine.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcessUsage {
+    pub pid: u32,
+    /// Share of one core, in percent, averaged over the last 10 seconds.
+    pub cpu_percent: f64,
+    /// Resident memory in bytes.
+    pub memory_bytes: u64,
+    /// Video memory the driver reports for the process, when it does.
+    pub video_driver_bytes: Option<u64>,
+}
+
+/// What one screen costs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScreenUsage {
+    pub id: u32,
+    pub name: String,
+    pub wallpaper: Option<WallpaperStatus>,
+    pub renderer: Option<Renderer>,
+    /// A shader on the software adapter.
+    pub software: bool,
+    /// Frames per second it aims for, and what it draws.
+    pub fps_target: f64,
+    pub fps: f64,
+    /// Share of one core, in percent, averaged over the last 10 seconds.
+    pub cpu_percent: f64,
+    /// Average CPU and GPU time per drawn frame, in milliseconds.
+    pub frame_cpu_ms: f64,
+    pub frame_gpu_ms: Option<f64>,
+    /// Video memory asciimural holds for this screen, in bytes.
+    pub video_bytes: u64,
+    pub heavy: Option<Heavy>,
+}
+
+/// The `resources` response.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Resources {
+    pub daemon: ProcessUsage,
+    /// The hardware GPU in use, if any screen uses it.
+    pub gpu: Option<String>,
+    /// The software adapter in use, if a shader runs on the CPU.
+    pub software: Option<String>,
+    /// Video memory asciimural holds (screens plus the glyph atlas).
+    pub video_bytes: u64,
+    pub screens: Vec<ScreenUsage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

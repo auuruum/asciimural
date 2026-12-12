@@ -6,9 +6,10 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use asciimural_core::asc::ParamValue;
 use asciimural_core::config::ScreenConfig;
 use asciimural_core::layout::CellMetrics;
-use asciimural_daemon::scene::{Prepared, View};
+use asciimural_daemon::scene::{Compiled, Offscreen, Prepared, View};
 use asciimural_platform::{Button, PointerEvent, Screen};
 use asciimural_render_cpu::{Canvas, Damage, Font, PixelFormat, Renderer, Shown};
 use egui::{ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Ui};
@@ -50,6 +51,7 @@ pub enum Scale {
 struct Preview {
     entry_spec: String,
     look: ScreenConfig,
+    params: Vec<ParamValue>,
     scale: Scale,
     view: View,
     canvas: Canvas,
@@ -67,6 +69,8 @@ pub struct Subject<'a> {
     pub entry: &'a Entry,
     pub look: &'a ScreenConfig,
     pub scale: Scale,
+    /// A shader's param values, in header order.
+    pub params: &'a [ParamValue],
 }
 
 pub struct Previews {
@@ -76,6 +80,8 @@ pub struct Previews {
     map: HashMap<String, Preview>,
     /// The soonest a preview drawn this frame wants its next frame.
     next: Option<Instant>,
+    /// Runs shader previews, on the GPU when there is one (ADR 0023).
+    shaders: Offscreen,
 }
 
 impl Previews {
@@ -87,6 +93,7 @@ impl Previews {
             renderer: Renderer::new(font),
             map: HashMap::new(),
             next: None,
+            shaders: Offscreen::new(asciimural_shader::AdapterChoice::Any),
         }
     }
 
@@ -102,7 +109,12 @@ impl Previews {
         subject: Subject<'_>,
         radius: impl Into<CornerRadius>,
     ) {
-        let Subject { entry, look, scale } = subject;
+        let Subject {
+            entry,
+            look,
+            scale,
+            params,
+        } = subject;
         let radius = radius.into();
         if !ui.is_rect_visible(rect) || rect.width() < 1.0 || rect.height() < 1.0 {
             return;
@@ -115,13 +127,12 @@ impl Previews {
         let now = self.clock.now();
         let metrics = self.metrics;
 
-        let stale = self
-            .map
-            .get(key)
-            .is_none_or(|p| p.entry_spec != entry.spec || p.look != *look || p.scale != scale);
+        let stale = self.map.get(key).is_none_or(|p| {
+            p.entry_spec != entry.spec || p.look != *look || p.scale != scale || p.params != params
+        });
         if stale {
             let previous = self.map.remove(key);
-            let mut preview = Preview::new(entry, look, scale, px, ppp, metrics, now);
+            let mut preview = Preview::new(entry, look, params, scale, px, ppp, metrics, now);
             if let Some(old) = previous {
                 // Keep the clock running so animations don't restart.
                 preview.start = old.start;
@@ -173,6 +184,13 @@ impl Previews {
         if let Some(due) = p.view.next_frame(p.start, now, t, MAX_FPS, false) {
             if due <= now {
                 let frame = p.view.frame(now, t);
+                let grid = match self.shaders.grid(&frame) {
+                    Ok(grid) => grid,
+                    Err(e) => {
+                        p.view.fail(&e);
+                        return;
+                    }
+                };
                 let mut placement = frame.placement;
                 if p.factor != 1.0 {
                     let f = p.factor;
@@ -183,7 +201,7 @@ impl Previews {
                     placement.off_y *= f;
                 }
                 let damage = self.renderer.draw_update(
-                    frame.grid,
+                    &grid,
                     &placement,
                     frame.background,
                     &mut p.canvas.target(),
@@ -236,9 +254,11 @@ impl Previews {
 }
 
 impl Preview {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         entry: &Entry,
         look: &ScreenConfig,
+        params: &[ParamValue],
         scale: Scale,
         px: (u32, u32),
         ppp: f32,
@@ -252,11 +272,17 @@ impl Preview {
                 .round()
                 .clamp(1.0, 255.0) as u8;
         }
-        let prepared = Prepared::new(&entry.wallpaper, &scaled, entry.program.as_ref())
+        let compiled = match (&entry.program, &entry.shader) {
+            (Some(p), _) => Compiled::Script(p),
+            (None, Some(s)) => Compiled::Shader(s, params),
+            (None, None) => Compiled::None,
+        };
+        let prepared = Prepared::new(&entry.wallpaper, &scaled, compiled)
             .unwrap_or_else(|e| Prepared::error(&format!("{}: {e}", entry.spec)));
         Preview {
             entry_spec: entry.spec.clone(),
             look: look.clone(),
+            params: params.to_vec(),
             scale,
             view: View::new(screen, scaled, prepared, metrics),
             canvas: Canvas::new(px.0, px.1, PixelFormat::Rgba),

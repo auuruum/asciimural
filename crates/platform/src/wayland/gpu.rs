@@ -3,7 +3,9 @@
 
 use std::ptr::NonNull;
 
-use asciimural_render_gpu::{Layer, Renderer};
+use std::time::Duration;
+
+use asciimural_render_gpu::{Layer, Renderer, ShaderError, ShaderLayer};
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WaylandDisplayHandle,
     WaylandWindowHandle, WindowHandle,
@@ -12,7 +14,7 @@ use smithay_client_toolkit::shell::{WaylandSurface, wlr_layer::LayerSurface};
 use wayland_client::{Connection, Proxy};
 use wgpu::{CurrentSurfaceTexture, TextureFormat};
 
-use crate::{Frame, Waker};
+use crate::{Frame, Picture, Waker};
 
 #[derive(Debug, Clone)]
 struct Display(Connection);
@@ -130,25 +132,53 @@ impl Gpu {
 
     pub fn draw(
         &mut self,
-        layer: &mut Layer,
-        frame: Frame<'_>,
+        surface: &mut Surface,
+        frame: &Frame<'_>,
         texture: &wgpu::SurfaceTexture,
-        format: TextureFormat,
         size: (u32, u32),
-    ) -> Result<(), String> {
+    ) -> Result<(), ShaderError> {
+        let format = surface.format();
         let view = texture.texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(format),
             ..Default::default()
         });
-        self.renderer.draw(
-            layer,
-            frame.grid,
-            &frame.placement,
-            frame.background,
-            &view,
-            format,
-            size,
-        )
+        match &frame.picture {
+            Picture::Grid(grid) => {
+                // A grid follows; a later shader starts afresh.
+                surface.shader.reset();
+                Ok(self.renderer.draw(
+                    &mut surface.layer,
+                    grid,
+                    &frame.placement,
+                    frame.background,
+                    &view,
+                    format,
+                    size,
+                )?)
+            }
+            Picture::Shader(shader) => {
+                surface.layer.forget();
+                self.renderer.draw_shader(
+                    &mut surface.shader,
+                    shader,
+                    &frame.placement,
+                    frame.background,
+                    &view,
+                    format,
+                    size,
+                )
+            }
+        }
+    }
+
+    pub fn adapter_name(&self) -> String {
+        let info = self.adapter.get_info();
+        format!("{} ({:?})", info.name, info.backend)
+    }
+
+    /// Video memory shared by all surfaces.
+    pub fn memory_bytes(&self) -> u64 {
+        self.renderer.memory_bytes()
     }
 
     pub fn present(&self, texture: wgpu::SurfaceTexture) -> Result<(), String> {
@@ -224,6 +254,8 @@ pub(super) struct Surface {
     /// The last presented frame, to skip frames that change nothing and
     /// rebuild only changed cells.
     layer: Layer,
+    /// A shader wallpaper's state on this surface.
+    shader: ShaderLayer,
 }
 
 impl Surface {
@@ -234,24 +266,37 @@ impl Surface {
             reconfigure: true,
             timeouts: 0,
             layer: Layer::new(),
+            shader: ShaderLayer::new(),
         }
     }
 
-    /// Whether the screen already shows exactly `frame`.
+    /// Whether the screen already shows exactly `frame`. Shader frames
+    /// are always new.
     pub fn shows(&self, frame: &Frame<'_>, size: (u32, u32)) -> bool {
+        let Picture::Grid(grid) = frame.picture else {
+            return false;
+        };
         !self.reconfigure
             && self
                 .layer
-                .shows(frame.grid, &frame.placement, frame.background, size)
+                .shows(grid, &frame.placement, frame.background, size)
+    }
+
+    /// GPU time of a recent shader frame.
+    pub fn gpu_time(&self) -> Option<Duration> {
+        self.shader.gpu_time()
+    }
+
+    /// Video memory held for this surface: its swapchain (an estimate:
+    /// up to three images), grid buffers and shader state.
+    pub fn memory_bytes(&self) -> u64 {
+        let image = u64::from(self.config.width) * u64::from(self.config.height) * 4;
+        image * 3 + self.layer.memory_bytes() + self.shader.memory_bytes()
     }
 
     /// Treats the screen as showing nothing known.
     pub fn forget(&mut self) {
         self.layer.forget();
-    }
-
-    pub fn layer(&mut self) -> &mut Layer {
-        &mut self.layer
     }
 
     pub fn format(&self) -> TextureFormat {

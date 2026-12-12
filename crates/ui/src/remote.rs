@@ -35,13 +35,15 @@ pub struct Entry {
     pub wallpaper: Arc<Wallpaper>,
     /// Compiled once, started per preview.
     pub program: Option<Program>,
+    /// A shader wallpaper's compiled shader.
+    pub shader: Option<Arc<asciimural_shader::Program>>,
     pub accent: Color32,
 }
 
 impl Entry {
     /// A static or frames wallpaper (scripts need a compiled program).
     pub fn new(spec: String, builtin: bool, wallpaper: Wallpaper) -> Entry {
-        Entry::with_program(spec, builtin, wallpaper, None)
+        Entry::with_program(spec, builtin, wallpaper, None, None)
     }
 
     fn with_program(
@@ -49,6 +51,7 @@ impl Entry {
         builtin: bool,
         wallpaper: Wallpaper,
         program: Option<Program>,
+        shader: Option<Arc<asciimural_shader::Program>>,
     ) -> Entry {
         Entry {
             accent: theme::accent(wallpaper.accent()),
@@ -57,6 +60,17 @@ impl Entry {
             builtin,
             wallpaper: Arc::new(wallpaper),
             program,
+            shader,
+        }
+    }
+
+    /// A shader's param values from `config` (defaults where unset).
+    pub fn params(&self, config: &Config) -> Vec<asciimural_core::asc::ParamValue> {
+        match &self.shader {
+            Some(s) => {
+                asciimural_core::asc::resolve_values(&s.params, config.params_for(&self.spec)).0
+            }
+            None => Vec::new(),
         }
     }
 }
@@ -489,11 +503,18 @@ fn load(e: &LibraryEntry, engine: &Mutex<Option<Engine>>) -> Result<Entry, Strin
         }
         _ => None,
     };
+    let shader = match &wallpaper.content {
+        Content::Shader(_) => Some(Arc::new(
+            asciimural_shader::Program::compile(&wallpaper).map_err(|e| e.to_string())?,
+        )),
+        _ => None,
+    };
     Ok(Entry::with_program(
         e.wallpaper.clone(),
         e.builtin,
         wallpaper,
         program,
+        shader,
     ))
 }
 

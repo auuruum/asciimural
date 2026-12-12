@@ -51,13 +51,19 @@ pub(super) fn screen(id: ScreenId) -> Screen {
 fn draw(daemon: &mut Daemon, id: ScreenId, at: Instant) -> Vec<u8> {
     let frame = daemon.frame(id, at).unwrap();
     let mut canvas = Canvas::new(320, 200, PixelFormat::Bgra);
-    Renderer::new(Font::bundled()).draw(
-        frame.grid,
-        &frame.placement,
-        frame.background,
-        &mut canvas,
+    let grid = crate::scene::Offscreen::new(asciimural_shader::AdapterChoice::Any)
+        .grid(&frame)
+        .unwrap()
+        .into_owned();
+    Renderer::new(Font::bundled()).draw(&grid, &frame.placement, frame.background, &mut canvas);
+    daemon.shown(
+        id,
+        at,
+        asciimural_platform::Drawn {
+            presented: true,
+            ..Default::default()
+        },
     );
-    daemon.shown(id, at, true);
     canvas.pixels().to_vec()
 }
 

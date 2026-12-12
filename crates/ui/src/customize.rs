@@ -203,6 +203,7 @@ fn preview(
     } else {
         2
     };
+    let params = entry.params(&app.remote.config);
     app.previews.show(
         ui,
         "customize",
@@ -211,6 +212,7 @@ fn preview(
             entry,
             look: &state.look,
             scale: Scale::Screen(sw, sh),
+            params: &params,
         },
         radius,
     );

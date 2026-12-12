@@ -231,6 +231,7 @@ fn shader_frames_match_the_cpu_path() {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let actual = read_with(&mut gpu, (w, h), format, |gpu, view| {
             gpu.draw_shader(&mut layer, &frame, &p, background, view, format, (w, h))
+                .map_err(|e| e.to_string())
         });
         let cells = shaders
             .run(&mut Runner::new(), &program, size, &frame.input)

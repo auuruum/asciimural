@@ -183,19 +183,27 @@ fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> &'a mut dyn TableLike 
 
 /// Loads a `wallpaper` setting: a built-in name or an `.asc` path.
 pub fn load_wallpaper(spec: &str) -> Result<Wallpaper, String> {
-    if !looks_like_path(spec) {
-        return builtin::get(spec).ok_or_else(|| {
+    match wallpaper_path(spec)? {
+        Some(path) => read_wallpaper(&path),
+        None => builtin::get(spec).ok_or_else(|| {
             format!("no wallpaper called {spec:?}; use `asciimural list` or give an .asc file path")
-        });
+        }),
     }
-    let path = match spec.strip_prefix("~/") {
+}
+
+/// The file a `wallpaper` setting names, with `~/` expanded; `None` for a
+/// built-in.
+pub fn wallpaper_path(spec: &str) -> Result<Option<PathBuf>, String> {
+    if !looks_like_path(spec) {
+        return Ok(None);
+    }
+    Ok(Some(match spec.strip_prefix("~/") {
         Some(rest) => directories::BaseDirs::new()
             .ok_or("can't find the home directory")?
             .home_dir()
             .join(rest),
         None => PathBuf::from(spec),
-    };
-    read_wallpaper(&path)
+    }))
 }
 
 pub(crate) fn looks_like_path(spec: &str) -> bool {

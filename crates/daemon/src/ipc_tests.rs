@@ -81,7 +81,14 @@ impl Desktop {
                             return false;
                         }
                         // One duplicate is displayed but not submitted.
-                        host.shown(id, now, i != 0);
+                        host.shown(
+                            id,
+                            now,
+                            asciimural_platform::Drawn {
+                                presented: i != 0,
+                                ..Default::default()
+                            },
+                        );
                     }
                     true
                 }) {
@@ -446,12 +453,12 @@ async fn protocol_errors_and_partial_clients_do_not_stop_the_service() {
             Some(14),
         ),
         (
-            b"{\"version\":1,\"id\":15,\"request\":\"unknown\"}\n",
+            b"{\"version\":2,\"id\":15,\"request\":\"unknown\"}\n",
             ErrorCode::Protocol,
             Some(15),
         ),
         (
-            b"{\"version\":1,\"id\":16,\"request\":\"status\",\"ignored\":\"\xff\"}\n",
+            b"{\"version\":2,\"id\":16,\"request\":\"status\",\"ignored\":\"\xff\"}\n",
             ErrorCode::Protocol,
             None,
         ),
@@ -466,12 +473,12 @@ async fn protocol_errors_and_partial_clients_do_not_stop_the_service() {
             id: got,
             message,
         } = serde_json::from_slice(&reply).unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, asciimural_ipc::PROTOCOL_VERSION);
         assert_eq!(got, id);
         assert!(matches!(message, Message::Error { error } if error.code == code));
     }
     let mut partial = desktop.endpoint.connect().await.unwrap();
-    partial.write_all(b"{\"version\":1,").await.unwrap();
+    partial.write_all(b"{\"version\":2,").await.unwrap();
     assert!(
         status(&mut desktop.connect().await)
             .await
@@ -480,7 +487,7 @@ async fn protocol_errors_and_partial_clients_do_not_stop_the_service() {
     );
     partial
         .write_all(
-            b"\"id\":1,\"request\":\"status\"}\n{\"version\":1,\"id\":2,\"request\":\"status\"}\n",
+            b"\"id\":1,\"request\":\"status\"}\n{\"version\":2,\"id\":2,\"request\":\"status\"}\n",
         )
         .await
         .unwrap();

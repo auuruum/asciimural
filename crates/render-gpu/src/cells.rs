@@ -81,6 +81,29 @@ impl Shaders {
     }
 }
 
+/// Why a shader frame wasn't drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShaderError {
+    /// This GPU can't run this shader; other wallpapers still can.
+    Shader(String),
+    /// The device or surface failed.
+    Gpu(String),
+}
+
+impl std::fmt::Display for ShaderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ShaderError::Shader(e) | ShaderError::Gpu(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<String> for ShaderError {
+    fn from(e: String) -> Self {
+        ShaderError::Gpu(e)
+    }
+}
+
 /// One surface's shader state, kept between frames.
 #[derive(Default)]
 pub struct ShaderLayer {
@@ -159,14 +182,18 @@ impl Renderer {
         view: &wgpu::TextureView,
         format: wgpu::TextureFormat,
         (w, h): (u32, u32),
-    ) -> Result<(), String> {
+    ) -> Result<(), ShaderError> {
         self.check()?;
         if w > MAX_COORD || h > MAX_COORD {
-            return Err(format!("{w} × {h} exceeds the GPU renderer's size limit"));
+            return Err(ShaderError::Gpu(format!(
+                "{w} × {h} exceeds the GPU renderer's size limit"
+            )));
         }
         let size = frame.size;
         if (size.cols as usize, size.rows as usize) != (p.cols, p.rows) {
-            return Err("the shader grid doesn't match its placement".into());
+            return Err(ShaderError::Gpu(
+                "the shader grid doesn't match its placement".into(),
+            ));
         }
         if self.shaders.is_none() {
             self.shaders = Some(Shaders::new(&self.device));
@@ -176,7 +203,8 @@ impl Renderer {
             .as_mut()
             .expect("just made")
             .kernels
-            .get(&self.device, frame.program)?;
+            .get(&self.device, frame.program)
+            .map_err(ShaderError::Shader)?;
         self.read_timer(layer);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -201,7 +229,8 @@ impl Renderer {
                 &frame.input,
                 wgpu::BufferUsages::empty(),
                 writes,
-            )?
+            )
+            .map_err(ShaderError::Shader)?
             .clone();
 
         let key = Key {
@@ -267,7 +296,7 @@ impl Renderer {
             });
             t.pending = Some(receive);
         }
-        self.check()
+        Ok(self.check()?)
     }
 
     /// Makes the layer's timer on first use, when the device has

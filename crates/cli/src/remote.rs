@@ -55,6 +55,7 @@ pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
                     Some(Renderer::Gpu) => "gpu",
                     None => "no active renderer",
                 };
+                let warning = screen.wallpaper.as_ref().and_then(|w| w.warning.clone());
                 let wallpaper = match screen.wallpaper {
                     Some(w) if w.name == w.selection => w.name.escape_debug().to_string(),
                     Some(w) => {
@@ -70,9 +71,17 @@ pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
                     screen.fps,
                     if screen.covered { " (covered)" } else { "" }
                 );
+                if let Some(h) = screen.heavy {
+                    println!("  heavy: {}", h.detail.escape_debug());
+                }
+                if let Some(w) = warning {
+                    println!("  warning: {}", w.escape_debug());
+                }
             }
         }
-        Response::Settings { .. } => return Err("unexpected settings reply from daemon".into()),
+        Response::Settings { .. } | Response::Resources { .. } => {
+            return Err("unexpected reply from daemon".into());
+        }
     }
     Ok(())
 }
