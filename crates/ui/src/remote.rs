@@ -3,6 +3,7 @@
 //! library wallpapers; the UI thread only reads the results.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -342,37 +343,71 @@ impl Notify {
     }
 }
 
+/// Watches the library folder for imports from other processes.
+struct LibraryWatch {
+    watcher: notify::RecommendedWatcher,
+    dir: PathBuf,
+    /// The folder (or the symlink naming it) was replaced since the last
+    /// [`LibraryWatch::rewatch`].
+    replaced: Arc<AtomicBool>,
+}
+
+impl LibraryWatch {
+    /// Re-registers the folder after it was replaced, so a symlink that now
+    /// names another folder is followed. Call before relisting.
+    fn rewatch(&mut self) {
+        use notify::{RecursiveMode, Watcher};
+        if self.replaced.swap(false, Ordering::AcqRel)
+            && let Err(e) = self.watcher.watch(&self.dir, RecursiveMode::NonRecursive)
+        {
+            log::debug!("can't watch library yet: {e}");
+        }
+    }
+}
+
 /// Watch before the first list, including on a fresh install. A single
 /// pending notification covers the whole burst of events from a rename.
-fn watch_library(
-    dir: &Path,
-    changed: tokio_mpsc::Sender<()>,
-) -> notify::Result<notify::RecommendedWatcher> {
+fn watch_library(dir: &Path, changed: tokio_mpsc::Sender<()>) -> notify::Result<LibraryWatch> {
     use notify::{EventKind, RecursiveMode, Watcher};
 
     std::fs::create_dir_all(dir)?;
-    // Watch the app data directory so replacing wallpapers/ doesn't end the watch.
     let library = dir.to_owned();
+    let replaced = Arc::new(AtomicBool::new(false));
+    let flag = replaced.clone();
     let mut watcher = notify::RecommendedWatcher::new(
         move |event: notify::Result<notify::Event>| match event {
-            Ok(event)
-                if !matches!(event.kind, EventKind::Access(_))
-                    && event.paths.iter().any(|p| {
-                        p == &library
-                            || (p.parent() == Some(library.as_path())
-                                && p.extension()
-                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("asc")))
-                    }) =>
-            {
-                let _ = changed.try_send(());
+            Ok(event) if !matches!(event.kind, EventKind::Access(_)) => {
+                let mut relevant = false;
+                for p in &event.paths {
+                    if p == &library {
+                        flag.store(true, Ordering::Release);
+                        relevant = true;
+                    } else if p.parent() == Some(library.as_path())
+                        && p.extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("asc"))
+                    {
+                        relevant = true;
+                    }
+                }
+                if relevant {
+                    let _ = changed.try_send(());
+                }
             }
             Err(e) => log::warn!("can't watch library: {e}"),
             _ => {}
         },
         notify::Config::default().with_follow_symlinks(false),
     )?;
+    // The app data directory reports wallpapers/ being replaced, without
+    // following unrelated symlinks in it.
     watcher.watch(dir.parent().unwrap_or(dir), RecursiveMode::Recursive)?;
-    Ok(watcher)
+    // The folder itself is watched through a symlink, if it is one.
+    watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    Ok(LibraryWatch {
+        watcher,
+        dir: dir.to_owned(),
+        replaced,
+    })
 }
 
 fn worker(
@@ -386,9 +421,15 @@ fn worker(
     let endpoint = Endpoint::current().map_err(|e| format!("no IPC endpoint: {e}"))?;
     let loader = Loader::start(notify.clone())?;
     let (changed, mut changes) = tokio_mpsc::channel(1);
-    let _watcher = asciimural_daemon::library_dir()
+    let mut watch = asciimural_daemon::library_dir()
         .and_then(|dir| Ok(watch_library(&dir, changed)?))
-        .map_err(|e| log::warn!("can't watch library: {e}"));
+        .map_err(|e| log::warn!("can't watch library: {e}"))
+        .ok();
+    let mut rewatch = move || {
+        if let Some(w) = &mut watch {
+            w.rewatch();
+        }
+    };
     let mut meter = asciimural_daemon::ProcessMeter::default();
     runtime.block_on(async {
         let mut listed_locally = false;
@@ -409,7 +450,10 @@ fn worker(
                     list(&endpoint, notify, &loader).await;
                     loop {
                         tokio::select! {
-                            Some(()) = changes.recv() => list(&endpoint, notify, &loader).await,
+                            Some(()) = changes.recv() => {
+                                rewatch();
+                                list(&endpoint, notify, &loader).await;
+                            }
                             event = events.next_event() => match event {
                                 Ok(event) => {
                                     if matches!(event, Event::SettingsChanged { .. }) {
@@ -448,7 +492,10 @@ fn worker(
                     }
                     tokio::select! {
                         () = tokio::time::sleep(RETRY) => {}
-                        Some(()) = changes.recv() => list_locally(notify, &loader),
+                        Some(()) = changes.recv() => {
+                            rewatch();
+                            list_locally(notify, &loader);
+                        }
                         command = commands.recv() => match command {
                             Some(Command::Start) => {
                                 if let Err(e) = crate::autostart::start_daemon() {
@@ -771,27 +818,62 @@ mod tests {
         ));
     }
 
+    /// Waits for a change and handles it like the worker does.
+    async fn next_change(rx: &mut tokio_mpsc::Receiver<()>, watch: &mut LibraryWatch) {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        watch.rewatch();
+    }
+
+    /// Handles the rest of a burst of events, like the worker would.
+    async fn settle(rx: &mut tokio_mpsc::Receiver<()>, watch: &mut LibraryWatch) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while rx.try_recv().is_ok() {
+            watch.rewatch();
+        }
+    }
+
     #[tokio::test]
     async fn recreated_library_still_reports_imports() {
         let root = tempfile::tempdir().unwrap();
         let library = root.path().join("wallpapers");
         let (tx, mut rx) = tokio_mpsc::channel(1);
-        let _watcher = watch_library(&library, tx).unwrap();
+        let mut watch = watch_library(&library, tx).unwrap();
         std::fs::remove_dir(&library).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        next_change(&mut rx, &mut watch).await;
         std::fs::create_dir(&library).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        next_change(&mut rx, &mut watch).await;
         std::fs::write(library.join("new.asc"), builtin::ALL[0].1).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        next_change(&mut rx, &mut watch).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_library_reports_imports_and_retargeting() {
+        let root = tempfile::tempdir().unwrap();
+        let (first, second) = (root.path().join("a"), root.path().join("b"));
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let library = data.join("wallpapers");
+        std::os::unix::fs::symlink(&first, &library).unwrap();
+        let (tx, mut rx) = tokio_mpsc::channel(1);
+        let mut watch = watch_library(&library, tx).unwrap();
+        std::fs::write(first.join("one.asc"), builtin::ALL[0].1).unwrap();
+        next_change(&mut rx, &mut watch).await;
+        // Point the symlink somewhere else; the new folder is watched.
+        settle(&mut rx, &mut watch).await;
+        let staged = data.join("staged");
+        std::os::unix::fs::symlink(&second, &staged).unwrap();
+        std::fs::rename(&staged, &library).unwrap();
+        next_change(&mut rx, &mut watch).await;
+        // Only the new file may wake us now.
+        settle(&mut rx, &mut watch).await;
+        std::fs::write(second.join("two.asc"), builtin::ALL[0].1).unwrap();
+        next_change(&mut rx, &mut watch).await;
     }
 
     #[tokio::test]
@@ -799,7 +881,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let library = dir.path().join("wallpapers");
         let (tx, mut rx) = tokio_mpsc::channel(1);
-        let _watcher = watch_library(&library, tx).unwrap();
+        let _watch = watch_library(&library, tx).unwrap();
         let path = dir.path().join("outside.asc");
         std::fs::write(&path, builtin::ALL[0].1).unwrap();
         let imported = asciimural_daemon::import(&path, &library).unwrap();

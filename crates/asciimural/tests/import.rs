@@ -147,3 +147,19 @@ fn name_conflict_keeps_both_files_and_reuses_the_numbered_copy() {
     assert_eq!(success(run(root, &["import", "test.asc"])), printed);
     assert_eq!(imported_files(&library), 2);
 }
+
+#[test]
+fn installed_file_imports_from_a_read_only_library() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let library = root.join(LIBRARY);
+    fs::create_dir_all(&library).unwrap();
+    fs::write(library.join("moon.asc"), MOON).unwrap();
+    fs::write(root.join("test.asc"), MOON).unwrap();
+    fs::set_permissions(&library, fs::Permissions::from_mode(0o555)).unwrap();
+    let output = run(root, &["import", "test.asc"]);
+    fs::set_permissions(&library, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(Path::new(&success(output)), library.join("moon.asc"));
+    assert!(!library.join(".import.lock").exists());
+}

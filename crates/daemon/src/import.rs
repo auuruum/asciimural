@@ -24,6 +24,24 @@ pub fn import(path: &Path, dir: &Path) -> Result<Import, String> {
     let (wallpaper, text) = read_wallpaper(path)?;
     crate::budget::validate(&wallpaper).map_err(|e| format!("{}: {e}", path.display()))?;
 
+    // Check all names, including numbered copies even if an earlier one was deleted.
+    let identical = |p: &Path| {
+        p.to_str().is_some()
+            && p.metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == text.len() as u64)
+            && read_disk(p, text.len()).is_ok_and(|existing| existing == text)
+    };
+    let installed = |paths: &[PathBuf]| {
+        paths.iter().find(|p| identical(p)).map(|existing| Import {
+            path: existing.clone(),
+            added: false,
+        })
+    };
+    // Nothing to write needs no lock, so a read-only library still accepts it.
+    if let Some(existing) = library_paths(dir).ok().and_then(|p| installed(&p)) {
+        return Ok(existing);
+    }
+
     let err = |e: io::Error| {
         format!(
             "can't import {} into {}: {e}",
@@ -44,18 +62,8 @@ pub fn import(path: &Path, dir: &Path) -> Result<Import, String> {
     lock.lock().map_err(err)?;
 
     let paths = library_paths(dir).map_err(|e| e.to_string())?;
-    // Check all names, including numbered copies even if an earlier one was deleted.
-    let identical = |p: &Path| {
-        p.to_str().is_some()
-            && p.metadata()
-                .is_ok_and(|m| m.is_file() && m.len() == text.len() as u64)
-            && read_disk(p, text.len()).is_ok_and(|existing| existing == text)
-    };
-    if let Some(existing) = paths.iter().find(|p| identical(p)) {
-        return Ok(Import {
-            path: existing.clone(),
-            added: false,
-        });
+    if let Some(existing) = installed(&paths) {
+        return Ok(existing);
     }
     if paths.len() >= MAX_LIBRARY_ENTRIES {
         return Err(format!(
