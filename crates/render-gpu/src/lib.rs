@@ -157,6 +157,11 @@ impl Renderer {
         let (device, queue) = pollster::block_on(
             adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("asciimural"),
+                // The default (`Performance`) reserves 128 MiB blocks of video
+                // memory up front; a wallpaper needs a few MiB of buffers.
+                // Measured on three 1080p screens: 255 → 75 MiB, same fps
+                // and CPU (docs/performance.md).
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 required_limits: wgpu::Limits::downlevel_defaults()
                     .using_alignment(limits.clone())
                     .using_resolution(limits),
