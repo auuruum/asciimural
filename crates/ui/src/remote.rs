@@ -2,6 +2,7 @@
 //! subscription open, sends commands on short-lived connections, and loads
 //! library wallpapers; the UI thread only reads the results.
 
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -104,6 +105,23 @@ pub enum Command {
     Start,
 }
 
+impl Command {
+    fn edits_settings(&self) -> bool {
+        matches!(self, Self::Edit(_) | Self::Request(Request::Set { .. }))
+    }
+
+    fn patch(&self, text: &str) -> Result<String, String> {
+        match self {
+            Self::Edit(e) => edit::apply(text, e),
+            Self::Request(Request::Set {
+                wallpaper, screen, ..
+            }) => asciimural_daemon::set_wallpaper(text, wallpaper, screen.as_deref())
+                .map_err(|e| e.to_string()),
+            _ => unreachable!("only settings edits are queued for replay"),
+        }
+    }
+}
+
 enum Update {
     Link(Link),
     Status(Status),
@@ -116,6 +134,7 @@ enum Update {
         toml: String,
         disk_error: Option<String>,
     },
+    EditFinished(Result<(), String>),
     Library(Vec<Entry>),
     Active(Entry),
     Failed(String),
@@ -128,14 +147,19 @@ pub struct Remote {
     pub resources: Option<asciimural_ipc::Resources>,
     pub app_usage: Option<asciimural_ipc::ProcessUsage>,
     sampled: Option<std::time::Instant>,
-    /// Settings text as last read; edits are applied to it optimistically.
+    // The worker processes writes in order. Only its explicit replies
+    // retire edits; a settings snapshot may predate any of them.
+    confirmed: String,
+    pending: VecDeque<Command>,
+    /// Confirmed settings with outstanding edits applied optimistically.
     pub settings: String,
     pub config: Config,
     /// Why the file on disk isn't in use, if it's broken.
     pub disk_error: Option<String>,
     pub library: Vec<Entry>,
     /// A file selected from the CLI need not be in the library.
-    pub(crate) active: Vec<Entry>,
+    active: Vec<Entry>,
+    requested: HashSet<String>,
     /// The last command that failed, for the header.
     pub notice: Option<String>,
     /// Commands sent, kept only without a background thread (tests).
@@ -191,11 +215,14 @@ impl Remote {
                 paused: false,
                 screens: Vec::new(),
             },
+            confirmed: Config::STARTER.to_owned(),
+            pending: VecDeque::new(),
             settings: Config::STARTER.to_owned(),
             config: Config::default(),
             disk_error: None,
             library: Vec::new(),
             active: Vec::new(),
+            requested: HashSet::new(),
             notice: None,
             sent: Vec::new(),
             tx: None,
@@ -209,12 +236,18 @@ impl Remote {
             return;
         };
         let updates: Vec<Update> = rx.try_iter().collect();
+        let mut sync_previews = false;
         for update in updates {
+            sync_previews |= !matches!(
+                update,
+                Update::Resources(..) | Update::Event(Event::Fps { .. }) | Update::Failed(_)
+            );
             match update {
                 Update::Link(link) => {
                     if link != Link::Up {
                         self.status.screens.clear();
                         self.active.clear();
+                        self.requested.clear();
                         self.resources = None;
                         self.sampled = None;
                         self.status.paused = false;
@@ -228,6 +261,7 @@ impl Remote {
                 }
                 Update::Event(event) => self.event(event),
                 Update::Settings { toml, disk_error } => self.set_settings(toml, disk_error),
+                Update::EditFinished(result) => self.finish_edit(result),
                 Update::Library(entries) => self.library = entries,
                 Update::Active(entry) => {
                     if let Some(old) = self.library.iter_mut().find(|e| e.spec == entry.spec) {
@@ -239,21 +273,91 @@ impl Remote {
                 Update::Failed(message) => self.notice = Some(message),
             }
         }
-        self.active.retain(|entry| {
-            self.status.screens.iter().any(|s| {
-                s.wallpaper
-                    .as_ref()
-                    .is_some_and(|w| w.selection == entry.spec)
-            })
-        });
+        if sync_previews {
+            self.sync_previews();
+        }
+    }
+
+    pub(crate) fn entry(&self, spec: &str) -> Option<&Entry> {
+        self.active.iter().find(|e| e.spec == spec).or_else(|| {
+            self.library
+                .iter()
+                .find(|e| crate::app::same_spec(&e.spec, spec))
+        })
+    }
+
+    fn sync_previews(&mut self) {
+        let assigned: HashSet<_> = self
+            .status
+            .screens
+            .iter()
+            .map(|s| self.config.screen(&s.name).wallpaper)
+            .collect();
+        let presented = |spec: &str| {
+            self.status
+                .screens
+                .iter()
+                .any(|s| s.wallpaper.as_ref().is_some_and(|w| w.selection == spec))
+        };
+        self.active
+            .retain(|e| assigned.contains(&e.spec) || presented(&e.spec));
+        self.requested.retain(|spec| assigned.contains(spec));
+
+        // A paused or covered screen may never emit WallpaperChanged.
+        // Ask for the daemon's accepted source even before the first frame.
+        let Some(tx) = &self.tx else { return };
+        for spec in assigned {
+            if !presented(&spec)
+                && !builtin::names().any(|n| n == spec)
+                && self.entry(&spec).is_none()
+                && self.requested.insert(spec.clone())
+            {
+                let _ = tx.send(Command::Request(Request::Source { wallpaper: spec }));
+            }
+        }
     }
 
     fn set_settings(&mut self, toml: String, disk_error: Option<String>) {
-        if let Ok(parsed) = Config::parse(&toml) {
+        self.disk_error = disk_error;
+        // A broken local file during reconnect isn't a new rollback point.
+        if self.disk_error.is_none() || Config::parse(&toml).is_ok() {
+            self.confirmed = toml;
+            self.replay();
+        }
+    }
+
+    fn replay(&mut self) {
+        let mut text = self.confirmed.clone();
+        for edit in &self.pending {
+            if let Ok(next) = edit.patch(&text) {
+                text = next;
+            }
+        }
+        self.show_settings(text);
+    }
+
+    fn show_settings(&mut self, text: String) {
+        if let Ok(parsed) = Config::parse(&text) {
             self.config = parsed.config;
         }
-        self.settings = toml;
-        self.disk_error = disk_error;
+        self.settings = text;
+    }
+
+    fn finish_edit(&mut self, result: Result<(), String>) {
+        let Some(edit) = self.pending.pop_front() else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                if let Ok(text) = edit.patch(&self.confirmed) {
+                    self.confirmed = text;
+                }
+            }
+            Err(message) => {
+                self.notice = Some(message);
+                self.replay();
+            }
+        }
     }
 
     fn event(&mut self, event: Event) {
@@ -290,34 +394,35 @@ impl Remote {
     /// controls never lag behind a click.
     pub fn send(&mut self, command: Command) {
         self.notice = None;
-        match &command {
-            Command::Edit(e) => match edit::apply(&self.settings, e) {
-                Ok(text) => self.set_settings(text, self.disk_error.clone()),
+        let patch = if command.edits_settings() {
+            match command.patch(&self.settings) {
+                Ok(text) => Some(text),
                 Err(message) => {
                     self.notice = Some(message);
                     return;
                 }
-            },
-            // A second click (e.g. Use on all screens) can arrive before
-            // SettingsChanged. Mirror the daemon's patch until it replies.
-            Command::Request(Request::Set {
-                wallpaper, screen, ..
-            }) => {
-                if let Ok(text) =
-                    asciimural_daemon::set_wallpaper(&self.settings, wallpaper, screen.as_deref())
-                {
-                    self.set_settings(text, self.disk_error.clone());
-                }
             }
-            Command::Request(Request::Pause) => self.status.paused = true,
-            Command::Request(Request::Resume) => self.status.paused = false,
-            _ => {}
-        }
+        } else {
+            None
+        };
         match &self.tx {
             Some(tx) => {
-                let _ = tx.send(command);
+                if tx.send(command.clone()).is_err() {
+                    self.notice = Some("the daemon connection closed".into());
+                    return;
+                }
             }
-            None => self.sent.push(command),
+            None => self.sent.push(command.clone()),
+        }
+        if let Some(text) = patch {
+            self.pending.push_back(command);
+            self.show_settings(text);
+        } else {
+            match command {
+                Command::Request(Request::Pause) => self.status.paused = true,
+                Command::Request(Request::Resume) => self.status.paused = false,
+                _ => {}
+            }
         }
     }
 
@@ -347,6 +452,14 @@ struct Notify {
 }
 
 impl Notify {
+    fn finished(&self, edits_settings: bool, result: Result<(), String>) {
+        if edits_settings {
+            self.send(Update::EditFinished(result));
+        } else if let Err(message) = result {
+            self.send(Update::Failed(message));
+        }
+    }
+
     fn send(&self, update: Update) {
         // Frame rates aren't shown anywhere; don't wake a hidden window
         // every second for them.
@@ -528,9 +641,11 @@ fn worker(
                                 tokio::time::sleep(Duration::from_millis(300)).await;
                             }
                             Some(Command::Relist) => list_locally(notify, &loader),
-                            Some(_) => notify.send(Update::Failed(
-                                "the daemon isn't running; start it first".into(),
-                            )),
+                            Some(Command::Request(Request::Source { .. })) => {}
+                            Some(command) => notify.finished(
+                                command.edits_settings(),
+                                Err("the daemon isn't running; start it first".into()),
+                            ),
                             None => return,
                         },
                     }
@@ -555,15 +670,19 @@ async fn active(endpoint: &Endpoint, loader: &Loader, w: asciimural_ipc::Wallpap
     if !Loader::previews(&w) {
         return;
     }
+    let text = source(endpoint, &w.selection).await;
+    loader.active(w, text);
+}
+
+async fn source(endpoint: &Endpoint, spec: &str) -> Option<String> {
     let source = Request::Source {
-        wallpaper: w.selection.clone(),
+        wallpaper: spec.to_owned(),
     };
-    let text = match request(endpoint, source).await {
+    match request(endpoint, source).await {
         Ok(Response::Source { text }) => Some(text),
         // Too large to send, or an older daemon: read the file.
         _ => None,
-    };
-    loader.active(w, text);
+    }
 }
 
 async fn request(endpoint: &Endpoint, request: Request) -> Result<Response, ClientError> {
@@ -571,11 +690,18 @@ async fn request(endpoint: &Endpoint, request: Request) -> Result<Response, Clie
 }
 
 async fn run(endpoint: &Endpoint, notify: &Notify, loader: &Loader, command: Command) {
+    let edits_settings = command.edits_settings();
     let result = match command {
-        Command::Request(r) => request(endpoint, r)
-            .await
-            .map(drop)
-            .map_err(|e| e.to_string()),
+        Command::Request(Request::Source { wallpaper }) => {
+            let text = source(endpoint, &wallpaper).await;
+            loader.send(Load::Active(wallpaper, text));
+            return;
+        }
+        Command::Request(r) => match request(endpoint, r).await {
+            Ok(Response::Ok) => Ok(()),
+            Ok(_) => Err("unexpected reply from the daemon".into()),
+            Err(e) => Err(e.to_string()),
+        },
         Command::Edit(e) => edit_settings(endpoint, &e).await,
         Command::Relist => {
             list(endpoint, notify, loader).await;
@@ -583,9 +709,9 @@ async fn run(endpoint: &Endpoint, notify: &Notify, loader: &Loader, command: Com
         }
         Command::Start => Ok(()),
     };
-    if let Err(message) = result {
-        notify.send(Update::Failed(message));
-        // Put the controls back to what the daemon really has.
+    let failed = result.is_err();
+    notify.finished(edits_settings, result);
+    if failed {
         fetch_settings(endpoint, notify).await;
     }
 }
@@ -616,7 +742,8 @@ async fn edit_settings(endpoint: &Endpoint, e: &Edit) -> Result<(), String> {
         )
         .await
         {
-            Ok(_) => return Ok(()),
+            Ok(Response::Ok) => return Ok(()),
+            Ok(_) => return Err("unexpected reply from the daemon".into()),
             Err(ClientError::Rejected(f)) if f.code == ErrorCode::SettingsConflict => continue,
             Err(e) => return Err(e.to_string()),
         }
@@ -667,8 +794,8 @@ struct Loader(mpsc::Sender<Load>);
 
 enum Load {
     Library(Vec<LibraryEntry>),
-    /// A wallpaper on screen, with the text the daemon shows if known.
-    Active(LibraryEntry, Option<String>),
+    /// A presented or assigned wallpaper, with its accepted text if known.
+    Active(String, Option<String>),
 }
 
 impl Loader {
@@ -679,22 +806,26 @@ impl Loader {
             .spawn(move || {
                 let mut engine = None;
                 for job in rx {
-                    let mut read =
-                        |e: LibraryEntry, text: Option<&str>| match load(&e, text, &mut engine) {
+                    let mut read = |spec: &str, builtin, text: Option<&str>| {
+                        match load(spec, builtin, text, &mut engine) {
                             Ok(entry) => Some(entry),
                             Err(message) => {
-                                log::warn!("{}: {message}", e.wallpaper);
+                                log::warn!("{spec}: {message}");
                                 None
                             }
-                        };
+                        }
+                    };
                     match job {
                         Load::Library(entries) => {
                             notify.send(Update::Library(
-                                entries.into_iter().filter_map(|e| read(e, None)).collect(),
+                                entries
+                                    .into_iter()
+                                    .filter_map(|e| read(&e.wallpaper, e.builtin, None))
+                                    .collect(),
                             ));
                         }
-                        Load::Active(e, text) => {
-                            if let Some(entry) = read(e, text.as_deref()) {
+                        Load::Active(spec, text) => {
+                            if let Some(entry) = read(&spec, false, text.as_deref()) {
                                 notify.send(Update::Active(entry));
                             }
                         }
@@ -720,30 +851,24 @@ impl Loader {
         if !Self::previews(&w) {
             return;
         }
-        self.send(Load::Active(
-            LibraryEntry {
-                name: w.name,
-                wallpaper: w.selection,
-                builtin: false,
-            },
-            text,
-        ));
+        self.send(Load::Active(w.selection, text));
     }
 }
 
 fn load(
-    e: &LibraryEntry,
+    spec: &str,
+    builtin: bool,
     text: Option<&str>,
     engine: &mut Option<Engine>,
 ) -> Result<Entry, String> {
-    let wallpaper = if e.builtin {
-        builtin::get(&e.wallpaper).ok_or("unknown built-in")?
+    let wallpaper = if builtin {
+        builtin::get(spec).ok_or("unknown built-in")?
     } else if let Some(text) = text {
         Wallpaper::parse(text)
             .map_err(|err| err.to_string())?
             .wallpaper
     } else {
-        asciimural_daemon::load_wallpaper(&e.wallpaper)?
+        asciimural_daemon::load_wallpaper(spec)?
     };
     let program = match &wallpaper.content {
         Content::Script(s) => {
@@ -762,8 +887,8 @@ fn load(
         _ => None,
     };
     Ok(Entry::with_program(
-        e.wallpaper.clone(),
-        e.builtin,
+        spec.to_owned(),
+        builtin,
         wallpaper,
         program,
         shader,
@@ -785,6 +910,122 @@ pub fn import(paths: &[PathBuf], dir: &Path) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn set(wallpaper: &str, screen: Option<&str>) -> Command {
+        Command::Request(Request::Set {
+            wallpaper: wallpaper.into(),
+            screen: screen.map(str::to_owned),
+            checked: None,
+        })
+    }
+
+    #[test]
+    fn stale_settings_keep_newer_choices_and_rejections_only_undo_the_failed_edit() {
+        let mut remote = Remote::empty();
+        let (tx, rx) = mpsc::channel();
+        remote.rx = Some(rx);
+        remote.send(set("planet", Some("DP-1")));
+        remote.send(set("donut", Some("DP-1")));
+        tx.send(Update::EditFinished(Ok(()))).unwrap();
+        tx.send(Update::Settings {
+            toml: "[screens.DP-1]\nwallpaper = 'planet'\n[screens.DP-2]\nwallpaper = 'moon'"
+                .into(),
+            disk_error: None,
+        })
+        .unwrap();
+        remote.poll();
+        assert_eq!(remote.config.screen("DP-1").wallpaper, "donut");
+        assert_eq!(remote.config.screen("DP-2").wallpaper, "moon");
+
+        remote.send(set("fire", Some("DP-2")));
+        tx.send(Update::EditFinished(Err("rejected".into()))).unwrap();
+        remote.poll();
+        assert_eq!(remote.notice.as_deref(), Some("rejected"));
+        assert_eq!(remote.config.screen("DP-1").wallpaper, "planet");
+        assert_eq!(remote.config.screen("DP-2").wallpaper, "fire");
+    }
+
+    #[tokio::test]
+    async fn failed_set_and_failed_refresh_restore_the_last_acknowledged_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let notify = Notify {
+            tx,
+            ctx: egui::Context::default(),
+        };
+        let loader = Loader::start(notify.clone()).unwrap();
+        let mut remote = Remote::empty();
+        remote.rx = Some(rx);
+        remote.send(set("planet", Some("DP-1")));
+        notify.send(Update::EditFinished(Ok(())));
+        remote.send(set("donut", None));
+        let command = remote.sent.pop().unwrap();
+        // Neither the write nor the recovery read can reach a daemon.
+        run(&endpoint, &notify, &loader, command).await;
+        remote.poll();
+        assert!(remote.notice.is_some());
+        assert_eq!(remote.config.screen("DP-1").wallpaper, "planet");
+        assert_eq!(remote.config.screen("DP-2").wallpaper, "fire");
+    }
+
+    #[tokio::test]
+    async fn paused_assignment_loads_and_keeps_an_external_preview_until_reassigned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outside.asc");
+        std::fs::write(&path, builtin::ALL[0].1).unwrap();
+        let spec = path.to_str().unwrap();
+        let mut remote = Remote::empty();
+        remote.link = Link::Up;
+        remote.status.paused = true;
+        remote.status.screens.push(asciimural_ipc::ScreenStatus {
+            id: 1,
+            name: "DP-1".into(),
+            description: String::new(),
+            width: 1920,
+            height: 1080,
+            area: None,
+            refresh_mhz: None,
+            wallpaper: None,
+            renderer: None,
+            covered: false,
+            fps: 0.0,
+            heavy: None,
+        });
+        let (tx, rx) = mpsc::channel();
+        remote.rx = Some(rx);
+        let (commands, mut queue) = tokio_mpsc::unbounded_channel();
+        remote.tx = Some(commands);
+        let assign = |spec: &str| {
+            let toml = asciimural_daemon::set_wallpaper(Config::STARTER, spec, Some("DP-1"));
+            tx.send(Update::Settings {
+                toml: toml.unwrap(),
+                disk_error: None,
+            })
+            .unwrap();
+        };
+        assign(spec);
+        remote.poll();
+        let command = queue.try_recv().unwrap();
+        let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+        let (results, loaded) = mpsc::channel();
+        let notify = Notify {
+            tx: results,
+            ctx: egui::Context::default(),
+        };
+        let loader = Loader::start(notify.clone()).unwrap();
+        run(&endpoint, &notify, &loader, command).await;
+        let preview = loaded.recv_timeout(Duration::from_secs(5)).unwrap();
+        tx.send(preview).unwrap();
+        remote.poll();
+        assign(spec);
+        remote.poll();
+        assert_eq!(remote.entry(spec).unwrap().spec, spec);
+        assert!(queue.try_recv().is_err());
+        assign("fire");
+        remote.poll();
+        assert!(remote.entry(spec).is_none());
+    }
 
     #[test]
     fn pending_quit_closes_the_window_even_when_reconnect_fails() {

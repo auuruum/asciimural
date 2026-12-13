@@ -80,18 +80,9 @@ impl App {
         }
     }
 
-    /// The library entry a `wallpaper` setting selects.
+    /// The preview entry a `wallpaper` setting selects.
     pub fn entry(&self, spec: &str) -> Option<&Entry> {
-        self.remote
-            .active
-            .iter()
-            .find(|e| e.spec == spec)
-            .or_else(|| {
-                self.remote
-                    .library
-                    .iter()
-                    .find(|e| same_spec(&e.spec, spec))
-            })
+        self.remote.entry(spec)
     }
 
     /// The first screen, which counts as the primary one.

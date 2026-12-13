@@ -202,7 +202,9 @@ fonts.
    - the screen diagram, then a sentence "<SCREEN> is showing <Wallpaper>"
      (title size) with "Use on all screens" (ghost) and "Customize" (primary).
      Say "will show" until the assigned wallpaper has drawn its first frame.
-     Don't carry the previous wallpaper's title or warnings over to the new one.
+     If the daemon reports an error for that assignment, say "can't show"
+     and keep the diagnostic visible. Don't carry the previous wallpaper's
+     title or warnings over to the new one.
    - under each screen label show a short error-colored warning when heavy,
      broken or running the last good revision. Show the selected screen's
      full reason below the diagram, wrapping long diagnostics.

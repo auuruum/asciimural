@@ -73,7 +73,7 @@ fn arrangement(screens: &[ScreenStatus]) -> Vec<Rect> {
         .collect()
 }
 
-fn displayed<'a>(screen: &'a ScreenStatus, spec: &str) -> Option<&'a WallpaperStatus> {
+fn matching_status<'a>(screen: &'a ScreenStatus, spec: &str) -> Option<&'a WallpaperStatus> {
     screen
         .wallpaper
         .as_ref()
@@ -81,7 +81,7 @@ fn displayed<'a>(screen: &'a ScreenStatus, spec: &str) -> Option<&'a WallpaperSt
 }
 
 fn warning<'a>(screen: &'a ScreenStatus, spec: &str) -> Option<&'a str> {
-    displayed(screen, spec)?
+    matching_status(screen, spec)?
         .warning
         .as_deref()
         .or_else(|| screen.heavy.as_ref().map(|h| h.detail.as_str()))
@@ -232,6 +232,14 @@ fn spec_line(s: &ScreenStatus) -> String {
     parts.join(" \u{b7} ")
 }
 
+fn presentation(status: Option<&WallpaperStatus>) -> &'static str {
+    match status {
+        Some(w) if w.error => "can't show",
+        Some(_) => "is showing",
+        None => "will show",
+    }
+}
+
 fn sentence(app: &mut App, ui: &mut Ui, width: f32) {
     let Some(screen) = app
         .screen
@@ -243,11 +251,11 @@ fn sentence(app: &mut App, ui: &mut Ui, width: f32) {
     };
     let spec = app.showing(&screen);
     let entry = app.entry(&spec).cloned();
-    let shown = displayed(&screen, &spec);
+    let status = matching_status(&screen, &spec);
     let wallpaper_name = entry
         .as_ref()
         .map(|e| e.name.clone())
-        .or_else(|| shown.map(|w| w.name.clone()))
+        .or_else(|| status.filter(|w| !w.error).map(|w| w.name.clone()))
         .unwrap_or_else(|| spec.clone());
 
     let buttons_w = 200.0 + 10.0 + 130.0;
@@ -271,11 +279,7 @@ fn sentence(app: &mut App, ui: &mut Ui, width: f32) {
     };
     job.append(&screen.name, 0.0, fmt(big.clone(), theme::TEXT, spacing));
     job.append(
-        if shown.is_some() {
-            "is showing"
-        } else {
-            "will show"
-        },
+        presentation(status),
         10.0,
         fmt(theme::inter(20.0, Weight::Medium), theme::TEXT_3, 0.0),
     );
@@ -421,5 +425,26 @@ fn strip(app: &mut App, ui: &mut Ui, width: f32) {
             where_,
             theme::TEXT_3,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_shader_is_not_a_presented_frame() {
+        let mut status = WallpaperStatus {
+            selection: "plasma.asc".into(),
+            name: "Error".into(),
+            kind: None,
+            error: true,
+            warning: Some("shader failed".into()),
+        };
+        assert_eq!(presentation(None), "will show");
+        assert_eq!(presentation(Some(&status)), "can't show");
+        // A warning alone can mean the last good revision is running.
+        status.error = false;
+        assert_eq!(presentation(Some(&status)), "is showing");
     }
 }
