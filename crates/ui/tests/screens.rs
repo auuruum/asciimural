@@ -60,7 +60,11 @@ fn app() -> App {
     let library = builtin::names()
         .map(|n| Entry::new(n.into(), true, builtin::get(n).unwrap()))
         .collect();
-    let mut remote = Remote::fixed(status, Config::STARTER, library);
+    let settings = format!(
+        "{}\n[screens.HDMI-A-1]\nwallpaper = 'moon'\n",
+        Config::STARTER
+    );
+    let mut remote = Remote::fixed(status, &settings, library);
     let daemon = asciimural_ipc::ProcessUsage {
         pid: 42,
         cpu_percent: 1.2,
@@ -156,6 +160,47 @@ fn screens() {
     });
     let mut h = harness(a);
     snapshot(&mut h, "screens");
+}
+
+#[test]
+fn fullscreen_picker_uses_new_selection_before_the_next_frame() {
+    let _gpu = gpu();
+    let mut a = app();
+    a.tab = Tab::Screens;
+    a.screen = Some("DP-1".into());
+    a.remote.status.screens[1].covered = true;
+    let mut h = harness(a);
+    h.run();
+    h.get_by_label("Show Planet on DP-1").click();
+    h.run();
+    assert_eq!(h.state().screens_showing("planet"), ["DP-1"]);
+
+    // No frame or IPC round trip between these clicks.
+    h.get_by_label("Use on all screens").click();
+    h.run();
+    assert!(matches!(
+        h.state().remote.sent.last(),
+        Some(Command::Request(Request::Set { wallpaper, screen: None, .. })) if wallpaper == "planet"
+    ));
+    assert_eq!(
+        h.state().screens_showing("planet"),
+        ["HDMI-A-1", "DP-1", "DP-2"]
+    );
+}
+
+#[test]
+fn paused_picker_uses_saved_assignments_not_the_last_frames() {
+    let mut a = app();
+    a.remote.status.paused = true;
+    a.remote.status.screens[2].covered = true;
+    a.remote = Remote::fixed(
+        a.remote.status,
+        "[screens.default]\nwallpaper = 'planet'\n[screens.DP-1]\nwallpaper = 'donut'",
+        a.remote.library,
+    );
+    assert_eq!(a.screens_showing("planet"), ["HDMI-A-1", "DP-2"]);
+    assert_eq!(a.screens_showing("donut"), ["DP-1"]);
+    assert!(a.screens_showing("fire").is_empty());
 }
 
 #[test]

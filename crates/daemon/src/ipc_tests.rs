@@ -436,6 +436,59 @@ async fn a_full_server_reports_busy_and_recovers_when_clients_leave() {
 }
 
 #[tokio::test]
+async fn set_all_reaches_a_covered_screen_when_it_becomes_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Desktop::start(dir.path());
+    let mut client = desktop.connect().await;
+    desktop.call(|host| {
+        host.screen(&screen(1));
+        host.screen(&screen(2));
+    });
+    desktop.draw(1, 1).await;
+    desktop.draw(2, 1).await;
+    desktop.call(|host| host.covered(2, true));
+    ok(
+        &mut client,
+        Request::Set {
+            wallpaper: "planet".into(),
+            screen: None,
+            checked: None,
+        },
+    )
+    .await;
+    desktop.draw(1, 1).await;
+
+    // Settings describe the assignment; status describes the last frame.
+    let Response::Settings { toml, .. } = client.request(Request::GetSettings).await.unwrap()
+    else {
+        panic!("expected settings")
+    };
+    let config = Config::parse(&toml).unwrap().config;
+    assert_eq!(config.screen("DP-2").wallpaper, "planet");
+    let current = status(&mut client).await;
+    assert_eq!(
+        current.screens[0].wallpaper.as_ref().unwrap().selection,
+        "planet"
+    );
+    assert_eq!(
+        current.screens[1].wallpaper.as_ref().unwrap().selection,
+        "fire"
+    );
+    desktop.call(|host| {
+        let now = Instant::now();
+        assert!(host.next_frame(2, now).is_none());
+        host.covered(2, false);
+        assert_eq!(host.next_frame(2, now), Some(now));
+    });
+    desktop.draw(2, 1).await;
+    let current = status(&mut client).await;
+    assert_eq!(
+        current.screens[1].wallpaper.as_ref().unwrap().selection,
+        "planet"
+    );
+}
+
+#[tokio::test]
 async fn status_observes_presentations_and_subscribers_can_reconnect() {
     let dir = tempfile::tempdir().unwrap();
     let desktop = Desktop::start(dir.path());

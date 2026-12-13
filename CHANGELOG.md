@@ -10,6 +10,9 @@ once it has releases.
 
 ### Fixed
 
+- The Screens tab and "Use on all screens" now follow the wallpaper you
+  just picked, even when playback is paused or a fullscreen app covers
+  the desktop.
 - A screen already covered by a fullscreen app when the daemon starts is
   now paused; it used to keep drawing behind the app.
 

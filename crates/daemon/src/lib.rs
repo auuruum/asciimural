@@ -17,7 +17,9 @@ pub use usage::ProcessMeter;
 mod watch;
 
 pub use import::{Import, import};
-pub use settings::{Source, library, load_source, load_wallpaper, resolve, revision};
+pub use settings::{
+    Source, library, load_source, load_wallpaper, resolve, revision, set_wallpaper,
+};
 
 use std::collections::HashMap;
 use std::path::PathBuf;

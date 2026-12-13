@@ -149,13 +149,9 @@ pub(crate) fn read_disk(path: &Path, limit: usize) -> Result<String, String> {
 
 /// Patch only the wallpaper keys, preserving comments and newer settings
 /// elsewhere in the document (including inline or dotted screen tables).
-pub(crate) fn set_wallpaper(
-    text: &str,
-    spec: &str,
-    screen: Option<&str>,
-) -> Result<String, Failure> {
+pub fn set_wallpaper(text: &str, spec: &str, screen: Option<&str>) -> Result<String, Failure> {
     let mut doc: DocumentMut = text.parse().map_err(conflict)?;
-    let screens = table(doc.as_table_mut(), "screens");
+    let screens = table(doc.as_table_mut(), "screens")?;
     if screen.is_none() {
         for (name, entry) in screens.iter_mut() {
             if name.get() != "default"
@@ -165,7 +161,7 @@ pub(crate) fn set_wallpaper(
             }
         }
     }
-    let target = table(screens, screen.unwrap_or("default"));
+    let target = table(screens, screen.unwrap_or("default"))?;
     let mut value = Value::from(spec);
     if let Some(old) = target.get("wallpaper").and_then(Item::as_value) {
         *value.decor_mut() = old.decor().clone();
@@ -174,12 +170,12 @@ pub(crate) fn set_wallpaper(
     Ok(doc.to_string())
 }
 
-fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> &'a mut dyn TableLike {
+fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> Result<&'a mut dyn TableLike, Failure> {
     parent
         .entry(key)
         .or_insert(Item::Table(Table::new()))
         .as_table_like_mut()
-        .expect("validated config tables")
+        .ok_or_else(|| conflict(format!("{key} must be a table")))
 }
 
 /// Loads a `wallpaper` setting: a built-in name or an `.asc` path.
