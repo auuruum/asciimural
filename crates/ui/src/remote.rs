@@ -806,13 +806,16 @@ impl Loader {
             .spawn(move || {
                 let mut engine = None;
                 for job in rx {
-                    let mut read = |spec: &str, builtin, text: Option<&str>| {
-                        match load(spec, builtin, text, &mut engine) {
-                            Ok(entry) => Some(entry),
-                            Err(message) => {
-                                log::warn!("{spec}: {message}");
-                                None
-                            }
+                    let mut read = |spec: &str, builtin, text: Option<&str>| match load(
+                        spec,
+                        builtin,
+                        text,
+                        &mut engine,
+                    ) {
+                        Ok(entry) => Some(entry),
+                        Err(message) => {
+                            log::warn!("{spec}: {message}");
+                            None
                         }
                     };
                     match job {
@@ -928,8 +931,7 @@ mod tests {
         remote.send(set("donut", Some("DP-1")));
         tx.send(Update::EditFinished(Ok(()))).unwrap();
         tx.send(Update::Settings {
-            toml: "[screens.DP-1]\nwallpaper = 'planet'\n[screens.DP-2]\nwallpaper = 'moon'"
-                .into(),
+            toml: "[screens.DP-1]\nwallpaper = 'planet'\n[screens.DP-2]\nwallpaper = 'moon'".into(),
             disk_error: None,
         })
         .unwrap();
@@ -938,7 +940,8 @@ mod tests {
         assert_eq!(remote.config.screen("DP-2").wallpaper, "moon");
 
         remote.send(set("fire", Some("DP-2")));
-        tx.send(Update::EditFinished(Err("rejected".into()))).unwrap();
+        tx.send(Update::EditFinished(Err("rejected".into())))
+            .unwrap();
         remote.poll();
         assert_eq!(remote.notice.as_deref(), Some("rejected"));
         assert_eq!(remote.config.screen("DP-1").wallpaper, "planet");
