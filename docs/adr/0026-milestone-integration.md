@@ -1,6 +1,6 @@
 # 26. Integrate ticket branches within one milestone PR
 
-- Status: accepted; supersedes [0018](0018-git-workflow.md)
+- Status: accepted; supersedes [0018](0018-git-workflow.md); amended by [0028](0028-close-tickets-on-integration.md)
 - Date: 2026-12-14
 
 ## Context

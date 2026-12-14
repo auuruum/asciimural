@@ -11,12 +11,12 @@ to read a ticket, then read its parent spec and comments too.
   `gh issue create --parent SPEC --label ready-for-agent --title TITLE --body-file FILE`.
   Add `--blocked-by N,M` for native GitHub dependencies, not a second list
   in the body. To add an edge later: `gh issue edit CHILD --add-blocked-by N`.
-- Check open blockers before starting. Within a single milestone PR,
-  tickets stay open until merge: a blocker is satisfied for dependent
-  work only once its tested change is in the integration branch. Record
-  that commit in the handoff. A label alone never establishes readiness.
-- Link the spec and each completed ticket from the milestone PR with a
-  separate `Closes #NUMBER` reference. Let GitHub close them when the owner
-  merges into `main`; do not close them when a ticket branch lands.
+- Check open blockers before starting. A blocker is satisfied once its
+  tested change is merged into the milestone branch and that branch is
+  pushed. Record the commit in the handoff. A label alone never establishes
+  readiness.
+- When a ticket's change is pushed to the milestone branch, close it
+  (`gh issue close N --comment ...`) naming the commit and what was and was
+  not verified (ADR 0028). Still reference each ticket in the final PR.
 
 **PRs as a request surface: no.**

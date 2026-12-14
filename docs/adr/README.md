@@ -33,3 +33,4 @@ add a new ADR that supersedes the old one and mark the old one
 | [0025](0025-ai-first-authoring.md) | Wallpaper authoring is AI-first: `new`, `check`, the skill |
 | [0026](0026-milestone-integration.md) | Integrate ticket branches within one milestone PR |
 | [0027](0027-test-artifacts.md) | Test packages in Actions, not releases |
+| [0028](0028-close-tickets-on-integration.md) | Close tickets when their work is pushed to the milestone branch |
