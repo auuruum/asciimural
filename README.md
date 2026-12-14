@@ -25,6 +25,12 @@ Tier 1: live animation and mouse effects. Tier 2: a static or slowly updated
 image, because GNOME offers no way to draw a live wallpaper. Details and test
 checklists: [`docs/platforms.md`](docs/platforms.md).
 
+## Test artifacts
+
+Unsigned Linux and macOS test archives are available from successful CI runs.
+See [`docs/test-artifacts.md`](docs/test-artifacts.md) for downloads, checksum
+verification and the distinction between packaging and desktop support.
+
 ## Build from source
 
 You need [Rust](https://rustup.rs). The right compiler version is picked up

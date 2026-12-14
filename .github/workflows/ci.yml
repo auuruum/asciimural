@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -25,7 +26,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Installs the toolchain pinned in rust-toolchain.toml, with its
       # components and the wasm32 target.
@@ -36,7 +37,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev mesa-vulkan-drivers
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Format
         run: cargo fmt --all --check
@@ -80,3 +81,59 @@ jobs:
           cargo run --locked -p asciimural -- build examples/scripts/planet --out target/ci-planet.asc
           cargo run --locked -p asciimural -- render target/ci-fire.asc --out target/ci-fire.png --size 640x360
           cargo run --locked -p asciimural -- render target/ci-planet.asc --out target/ci-planet.png --size 640x360
+
+  unix-artifacts:
+    name: Test package (${{ matrix.platform }})
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+          - os: macos-26-intel
+            platform: macos-x86_64
+          - os: macos-26
+            platform: macos-aarch64
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: rustup toolchain install
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+      - name: Test packaging interface
+        run: python3 dist/tests/test_unix_package.py
+      - name: Build and package tested revision
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          cargo build --locked --release -p asciimural
+          dist/unix/package.sh target/release/asciimural "$PLATFORM" "$TESTED_SHA" artifacts
+      - name: Verify package and run extracted executable
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          (cd artifacts && shasum -a 256 -c SHA256SUMS)
+          mkdir extracted
+          tar -xzf "artifacts/asciimural-$PLATFORM-$TESTED_SHA.tar.gz" -C extracted
+          package="extracted/asciimural-$PLATFORM-$TESTED_SHA"
+          test -x "$package/asciimural"
+          cmp target/release/asciimural "$package/asciimural"
+          test "$(cat "$package/REVISION")" = "$TESTED_SHA"
+          "$package/asciimural" --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asciimural-${{ matrix.platform }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/*.tar.gz
+            artifacts/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
