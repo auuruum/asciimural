@@ -117,16 +117,20 @@ fn diagram(app: &mut App, ui: &mut Ui, width: f32) {
     );
     if screens.is_empty() {
         let message = if app.remote.is_up() {
-            "No screens connected"
+            app.remote
+                .status
+                .desktop_error
+                .as_deref()
+                .unwrap_or("No screens connected")
         } else {
             "Start the daemon to see your screens"
         };
-        let g = widgets::galley(
+        let g = widgets::wrapped(
             ui,
             message,
             theme::inter(14.0, Weight::Regular),
             theme::TEXT_3,
-            0.0,
+            area.width(),
         );
         widgets::paint(ui.painter(), area.center(), Align2::CENTER_CENTER, g);
         return;

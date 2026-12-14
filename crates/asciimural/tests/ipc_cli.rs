@@ -171,6 +171,7 @@ async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
             },
             ("status", Request::Status) => Response::Status {
                 status: Status {
+                    desktop_error: None,
                     paused: false,
                     screens: vec![ScreenStatus {
                         id: 1,

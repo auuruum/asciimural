@@ -285,6 +285,9 @@ pub struct Resources {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Status {
+    /// Why the desktop backend cannot attach, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_error: Option<String>,
     pub paused: bool,
     pub screens: Vec<ScreenStatus>,
 }

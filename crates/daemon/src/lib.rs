@@ -558,6 +558,11 @@ impl Host for Daemon {
         }
     }
 
+    fn desktop_error(&mut self, message: &str) {
+        log::error!("{message}");
+        self.live.desktop_error(message);
+    }
+
     fn screen(&mut self, screen: &Screen) {
         let rate = self.live.screen(screen);
         let output = self.outputs.entry(screen.id).or_insert_with(|| Output {

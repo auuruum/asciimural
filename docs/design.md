@@ -165,6 +165,8 @@ fonts.
   - each row: label (500) + hint (13, `text-3`) on the left, the control on
     the right, wrapping under on narrow widths
 - **Screen diagram** (Screens):
+  - when no screens are available, show the daemon's desktop error and
+    recovery hint in place of the generic empty message, if known
   - a `well` panel showing the real monitor arrangement from the compositor or
     OS, scaled to fit, with gaps of about 10px between screens
   - each screen previews its assigned wallpaper. The diagram, tile labels,

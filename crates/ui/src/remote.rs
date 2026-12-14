@@ -212,6 +212,7 @@ impl Remote {
             app_usage: None,
             sampled: None,
             status: Status {
+                desktop_error: None,
                 paused: false,
                 screens: Vec::new(),
             },
@@ -246,6 +247,7 @@ impl Remote {
                 Update::Link(link) => {
                     if link != Link::Up {
                         self.status.screens.clear();
+                        self.status.desktop_error = None;
                         self.active.clear();
                         self.requested.clear();
                         self.resources = None;
@@ -364,6 +366,7 @@ impl Remote {
         let screens = &mut self.status.screens;
         match event {
             Event::ScreenAdded { screen } | Event::ScreenChanged { screen } => {
+                self.status.desktop_error = None;
                 match screens.iter_mut().find(|s| s.id == screen.id) {
                     Some(s) => *s = screen,
                     None => screens.push(screen),
@@ -575,6 +578,10 @@ fn worker(
                     listed_locally = false;
                     fetch_settings(&endpoint, notify).await;
                     notify.send(Update::Link(Link::Up));
+                    // A host probe can finish after we subscribed, without
+                    // ever producing a screen event. Refresh only while pending.
+                    let mut probe = tokio::time::interval(RETRY);
+                    let mut probing = cfg!(windows) && status.screens.is_empty() && status.desktop_error.is_none();
                     notify.send(Update::Status(status.clone()));
                     for w in status.screens.into_iter().filter_map(|s| s.wallpaper) {
                         active(&endpoint, &loader, w).await;
@@ -582,6 +589,14 @@ fn worker(
                     list(&endpoint, notify, &loader).await;
                     loop {
                         tokio::select! {
+                            _ = probe.tick(), if probing => {
+                                if let Ok(Response::Status { status }) = request(&endpoint, Request::Status).await
+                                    && status.desktop_error.is_some()
+                                {
+                                    probing = false;
+                                    notify.send(Update::Status(status));
+                                }
+                            }
                             Some(()) = changes.recv() => {
                                 rewatch();
                                 list(&endpoint, notify, &loader).await;
@@ -592,6 +607,11 @@ fn worker(
                                     return;
                                 }
                                 Ok(event) => {
+                                    match &event {
+                                        Event::ScreenAdded { .. } => probing = false,
+                                        Event::ScreenRemoved { .. } if cfg!(windows) => probing = true,
+                                        _ => {}
+                                    }
                                     if matches!(event, Event::SettingsChanged { .. }) {
                                         fetch_settings(&endpoint, notify).await;
                                     }

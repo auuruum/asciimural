@@ -17,7 +17,7 @@ script and shader wallpapers, with GPU rendering and a CPU fallback. The app and
 |---|---|---|
 | Hyprland, sway, niri, KDE Plasma (Wayland), COSMIC | 1 | works on Hyprland; others built, waiting for tests |
 | X11 (EWMH window managers) | 1 | planned after the first version |
-| Windows 10 (1809+) and 11 | 1 | planned after the first version |
+| Windows 10 (1809+) and 11 | 1 | [experimental static CPU desktop](docs/platforms.md#static-cpu-desktop-check-22), primary display; native verification pending |
 | macOS 13+ | 1 | planned after the first version |
 | GNOME 45+ | 2 | planned after the first version |
 

@@ -75,7 +75,10 @@ disk first. TOML documents are limited to 128 KiB. An acknowledged change
 has been applied to the daemon (and written, for a persistent command); a
 covered or paused screen may not show it until it draws again.
 
-A status snapshot has `paused` and `screens`. A screen contains `id` (unique
+A status snapshot has `paused` and `screens`. An optional `desktop_error`
+string explains why the daemon could not attach to the desktop. This is
+additive in v3; request a fresh snapshot for changes without screen events.
+A screen contains `id` (unique
 until disconnect), `name`, `description`, `width` and `height` in pixels,
 `area` (its place in the desktop's layout in logical coordinates, `{x, y,
 width, height}`, or `null` when the desktop doesn't say), `refresh_mhz`

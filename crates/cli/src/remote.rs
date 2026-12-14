@@ -81,7 +81,9 @@ pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
         }
         Response::Status { status } => {
             println!("{}", if status.paused { "Paused" } else { "Running" });
-            if status.screens.is_empty() {
+            if let Some(error) = status.desktop_error {
+                println!("{error}");
+            } else if status.screens.is_empty() {
                 println!("No connected screens");
             }
             for screen in status.screens {

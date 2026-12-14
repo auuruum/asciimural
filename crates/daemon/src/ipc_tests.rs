@@ -489,6 +489,56 @@ async fn set_all_reaches_a_covered_screen_when_it_becomes_visible() {
 }
 
 #[tokio::test]
+async fn static_cpu_screen_sleeps_until_invalidated() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        "renderer = 'cpu'\n[screens.default]\nwallpaper = 'moon'\n",
+    )
+    .unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| {
+        host.screen(&screen(1));
+        host.renderer_changed(1, Some(ActiveRenderer::Cpu));
+    });
+    desktop.draw(1, 1).await;
+    desktop.call(|host| {
+        let now = Instant::now();
+        assert_eq!(host.next_frame(1, now), None);
+        host.redraw(1);
+        assert_eq!(host.next_frame(1, now), Some(now));
+        assert!(matches!(
+            host.frame(1, now).unwrap().picture,
+            asciimural_platform::Picture::Grid(_)
+        ));
+        host.shown(
+            1,
+            now,
+            Drawn {
+                presented: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(host.next_frame(1, now + Duration::from_secs(60)), None);
+    });
+}
+
+#[tokio::test]
+async fn unavailable_desktop_reports_the_problem_without_stopping_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| host.desktop_error("Can't verify Explorer. Restart the daemon."));
+    let mut client = desktop.connect().await;
+    ok(&mut client, Request::Pause).await;
+    let snapshot = status(&mut client).await;
+    assert!(snapshot.paused && snapshot.screens.is_empty());
+    assert_eq!(
+        snapshot.desktop_error.as_deref(),
+        Some("Can't verify Explorer. Restart the daemon.")
+    );
+}
+
+#[tokio::test]
 async fn status_observes_presentations_and_subscribers_can_reconnect() {
     let dir = tempfile::tempdir().unwrap();
     let desktop = Desktop::start(dir.path());

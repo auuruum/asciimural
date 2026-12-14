@@ -50,6 +50,7 @@ fn screen(
 
 fn app() -> App {
     let status = Status {
+        desktop_error: None,
         paused: false,
         screens: vec![
             screen(1, "HDMI-A-1", (1080, 1920), (0, 0), "moon"),

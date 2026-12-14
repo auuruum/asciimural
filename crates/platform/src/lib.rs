@@ -27,7 +27,7 @@ pub mod power;
 pub mod process;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod wayland;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod windows;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod x11;
@@ -234,6 +234,8 @@ pub trait Host {
     fn renderer_changed(&mut self, id: ScreenId, renderer: Option<ActiveRenderer>);
     /// Request a fresh frame, e.g. after changing the presentation path.
     fn redraw(&mut self, id: ScreenId);
+    /// No safe wallpaper host is available. Keep servicing control requests.
+    fn desktop_error(&mut self, message: &str);
     /// A screen appeared, or its size changed.
     fn screen(&mut self, screen: &Screen);
     fn screen_removed(&mut self, id: ScreenId);

@@ -76,6 +76,7 @@ pub(crate) struct Usage {
 
 #[derive(Default)]
 struct State {
+    desktop_error: Option<String>,
     paused: bool,
     pause_covered: bool,
     screens: BTreeMap<ScreenId, (ScreenStatus, Arc<Rate>)>,
@@ -101,6 +102,7 @@ impl State {
             .collect();
         Status {
             paused: self.paused,
+            desktop_error: self.desktop_error.clone(),
             screens,
         }
     }
@@ -140,8 +142,13 @@ impl Live {
         (state.snapshot(), self.events.subscribe())
     }
 
+    pub fn desktop_error(&self, message: &str) {
+        self.state.lock().unwrap().desktop_error = Some(message.to_owned());
+    }
+
     pub fn screen(&self, screen: &Screen) -> Arc<Rate> {
         let mut state = self.state.lock().unwrap();
+        state.desktop_error = None;
         if let Some((status, rate)) = state.screens.get_mut(&screen.id) {
             status.name.clone_from(&screen.name);
             status.description.clone_from(&screen.description);

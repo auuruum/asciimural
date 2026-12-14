@@ -1,7 +1,7 @@
 # Windows desktop hosting: behind Explorer’s icons
 
 Source review only; no builds or desktop tests. [ADR 0016](../../adr/0016-platform-tiers.md) targets live
-wallpapers on Windows 10 1809+ and Windows 11; the [Windows backend](../../../crates/platform/src/windows.rs) is still a stub.
+wallpapers on Windows 10 1809+ and Windows 11; the [Windows backend](../../../crates/platform/src/windows.rs) now implements the first static CPU slice (see the [native checklist](../../platforms.md#static-cpu-desktop-check-22)).
 
 ## Confirmed in documentation and source
 

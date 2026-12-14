@@ -84,12 +84,54 @@ See `docs/autostart.md`.
 
 | Note | Verified |
 |---|---|
-| WorkerW technique: send message `0x052C` to `Progman`, then parent our window behind the desktop icons. | not yet |
-| Windows 11 24H2 changed the desktop window hierarchy. Research how current open-source wallpaper engines handle both versions, and document it here. | not yet |
+| Classic: a top-level WorkerW below the icon host contains our child. Raised: Progman contains DefView → our layered child → WorkerW, front to back. | [Source audit](research/windows/desktop.md) and offscreen layout tests. Neither desktop verified. |
 | Mouse: buttons and scroll only on the bare desktop. `everywhere` also tracks motion over apps. Never consume Explorer clicks. | [Source audit](research/windows/input-power.md); native tests pending. |
 | No wallpaper keyboard acquisition, even with an enabled config from another OS. Preserve the settings for supported backends. | [Deferred](roadmap.md) pending a safe focus mechanism. |
 | Fullscreen detection: the foreground window covers a monitor, or `SHQueryUserNotificationState`. | not yet |
 | Autostart: the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key. Tray: `tray-icon`. | not yet |
+
+#### Static CPU desktop check (#22)
+
+This first slice targets **one primary display**, using the normal Explorer
+shell, not a particular Windows build number. The daemon asks Explorer for
+its wallpaper host (`0x052C`, one-second timeout), validates the shell process
+and hierarchy, and creates a hidden, disabled, click-through child. It checks
+the order before and after showing it and periodically while idle. It never
+sets the system wallpaper. A failed check removes our surface; see
+`asciimural status` or the Screens tab. Restart the daemon after restoring
+Explorer. Automatic reattachment, independent monitors, GPU presentation,
+tray Quit and wallpaper input are separate tickets.
+
+Run this checklist **separately on Windows 10 (1809+) and 11** as a normal
+user. Record the build, revision, display scale and logged layout (classic or
+raised). No screenshots. Stop any running daemon first; a scratch config
+doesn't isolate IPC. From PowerShell beside the test executable:
+
+```powershell
+$config = Join-Path $env:TEMP "asciimural-$PID.toml"
+@'
+renderer = "cpu"
+[screens.default]
+wallpaper = "moon"
+effects = []
+'@ | Set-Content -Encoding ascii $config
+.\asciimural.exe daemon --config $config
+```
+
+- [ ] The moon appears behind icons. The terminal keeps focus; no wallpaper
+  taskbar button or Alt+Tab entry appears. From another terminal check
+  `.\asciimural.exe status`: primary, CPU, then 0 fps at rest.
+- [ ] Select an icon and drag a selection rectangle. Drag a disposable file
+  onto a desktop folder, double-click to open it and right-click both an
+  icon and empty space. Explorer alone handles each action.
+- [ ] Press Win+D twice. Icons, stacking, window restoration and input still
+  work. Change `background` under `[screens.default]` to `"#102030"`, save,
+  check for a redraw and a return to 0 fps. Check pause/resume via the CLI.
+- [ ] Stop with Ctrl+C. Repeat with forced termination of **only the test
+  daemon**. The original background returns without changing Personalization.
+  Repeat with tray Quit when available. Remove the scratch file.
+- [ ] If the host is unsupported, verify no overlay appears and status gives
+  a recovery hint. Pause, resume and status must still respond.
 
 ### macOS 13+
 
