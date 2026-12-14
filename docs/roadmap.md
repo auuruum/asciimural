@@ -1,7 +1,7 @@
 # Roadmap
 
-Each milestone is one branch and one pull request. After each pull request the
-owner tests it and merges it; only then does the next one start.
+Each milestone has one integration branch and one pull request (ADR 0026).
+The owner tests and merges the pull request before the next milestone starts.
 
 ## Milestone 0: repository
 
@@ -95,10 +95,15 @@ Same workflow, one prompt each:
   directly. Then do the same for other shells and tools (matugen, pywal).
 - [ ] GNOME fallback
 - [ ] Windows 10/11, including desktop toasts and native resource reporting
+- [ ] Windows wallpaper keyboard input (separate follow-up). First prove
+      bare-desktop focus and non-collection of keys typed in other apps
+      under [ADR 0010](adr/0010-input.md).
 - [ ] macOS, including `UNUserNotificationCenter` and native resource reporting
 - [ ] X11
 - [ ] Image/GIF import
 - [ ] Playlists (design and approve in `docs/design.md` first)
+- [ ] Automatic app updates for Linux, Windows and macOS once public releases
+      are available. Keep updates manual in the Windows integration PR.
 
 ## v2 ideas (not planned)
 

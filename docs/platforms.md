@@ -31,7 +31,7 @@ desktop has focus, keyboard input is unavailable.
 |---|---|
 | wlr-layer-shell compositors | yes, `on_demand` focus while enabled |
 | X11 | yes, while the desktop window has focus |
-| Windows | yes, while the desktop is the foreground window |
+| Windows | **deferred**: no keyboard input to wallpapers in the initial Windows backend |
 | macOS | **no** (focus can't be detected) |
 | GNOME | **no** (image fallback) |
 
@@ -86,8 +86,8 @@ See `docs/autostart.md`.
 |---|---|
 | WorkerW technique: send message `0x052C` to `Progman`, then parent our window behind the desktop icons. | not yet |
 | Windows 11 24H2 changed the desktop window hierarchy. Research how current open-source wallpaper engines handle both versions, and document it here. | not yet |
-| Mouse via raw input or a low-level hook, forwarded only while the cursor is over the desktop. | not yet |
-| Keyboard only while the desktop is the foreground window. | not yet |
+| Mouse: buttons and scroll only on the bare desktop. `everywhere` also tracks motion over apps. Never consume Explorer clicks. | [Source audit](research/windows/input-power.md); native tests pending. |
+| No wallpaper keyboard acquisition, even with an enabled config from another OS. Preserve the settings for supported backends. | [Deferred](roadmap.md) pending a safe focus mechanism. |
 | Fullscreen detection: the foreground window covers a monitor, or `SHQueryUserNotificationState`. | not yet |
 | Autostart: the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key. Tray: `tray-icon`. | not yet |
 
@@ -125,7 +125,7 @@ Copy the checklist for your desktop into a
 - [ ] On battery, the frame rate drops
 - [ ] Editing `config.toml` applies live
 - [ ] Autostart works after a re-login
-- [ ] Keyboard input: stays off by default; when enabled, works only after clicking the bare desktop, and stops as soon as an app is focused
+- [ ] On Windows, verify no keyboard input reaches wallpapers even with an opted-in script and config. On backends supporting keyboard input, verify it defaults off, requires a bare-desktop click when enabled and stops as soon as an app is focused.
 - [ ] CPU use with a `frames` wallpaper at 30 fps (write the number down)
 
 ### Extra for wlr-layer-shell compositors

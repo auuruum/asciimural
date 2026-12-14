@@ -18,9 +18,21 @@ a polished egui app that manages it, and a CLI. Performance comes first.
   macOS 13+.
 - Tier 2: GNOME 45+ (image fallback, about 1 fps).
 - Details and test checklists: `docs/platforms.md`.
-- **Every change must keep Linux, Windows and macOS building.** Platform code
-  that does not exist yet is a stub that returns a clear "not supported yet"
-  error, never a panic and never a missing module.
+- **Design, implement and test each new feature for Linux, Windows and
+  macOS in the same change.** Keep all three building. Share behavior in
+  portable code and isolate native APIs behind platform interfaces.
+- Consider native Wayland and X11 separately. For rendering and performance
+  changes, account for Vulkan, DirectX 12, Metal and the CPU fallback.
+- Existing unfinished backends are tracked in `docs/roadmap.md`. Design
+  shared features for them now; keep their entry points returning a clear
+  "not supported yet" error. Ask the owner before introducing any new gap.
+- "Unsupported" means the OS or compositor offers no way to do it, not
+  that the implementation is difficult or untested. Explain limitations,
+  permissions and required setup in the UI and documentation.
+- Run shared tests on all three OSes in CI and native tests on the relevant
+  OS. Report build, automated test and real desktop results separately.
+  List remaining checks per unverified target; never claim desktop support
+  from compilation alone. Add regression tests for reproducible crashes.
 - Check other targets locally with
   `cargo clippy --all-targets --target x86_64-pc-windows-msvc` and
   `--target aarch64-apple-darwin` (needs `rustup target add`).
@@ -62,12 +74,30 @@ Run the first three before every push. The toolchain is pinned in
 
 - Never commit to `main`. Branch from up-to-date `main`: `feat/…`, `fix/…`,
   `docs/…`, `ci/…`, then open a pull request.
-- **Only the owner merges. Agents never merge**, never force-push `main`, and
-  never change repository settings.
+- **Only the owner merges into `main`.** Agents may merge only between a
+  milestone integration branch and its own ticket branches (ADR 0026).
+  Never merge PRs, force-push `main` or change repository settings.
 - Conventional commits: `feat(wayland): …`, `fix(core): …`, `docs: …`,
   `ci: …`. The changelog will be generated from them.
 - After opening a milestone's pull request, stop and tell the owner what to
   test and how. Start the next milestone only after they say it's merged.
+
+## Agent skills
+
+### Issue tracker
+
+For specs, tickets and dependencies, use GitHub Issues and native sub-issues.
+See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+For triage and ticket readiness, use the standard labels in
+`docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Before exploring a feature, read `docs/agents/domain.md` for the shared
+vocabulary and ADR conventions.
 
 ## Picture tests
 
