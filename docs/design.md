@@ -254,7 +254,8 @@ fonts.
        GPU: "Vulkan, Metal or DirectX. Errors if unavailable"; CPU: "Shaders need a software adapter (unavailable on macOS)"
      - RESOURCES: read-only card refreshed once a second while Settings is
        open. Adapter, daemon and app CPU, RSS and video memory, then one
-       row per screen with renderer, fps, frame times and warnings. Mono
+       row per screen with renderer, fps, frame times and warnings. Show an
+       em dash for missing process measurements, not a misleading zero. Mono
        numbers, same hairlines and spacing as other settings. No new tab.
      - MOUSE · KEYBOARD: Desktop/Everywhere/Off, with a hint per choice; allow
        keyboard input

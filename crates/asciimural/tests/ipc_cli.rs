@@ -11,6 +11,93 @@ use asciimural_ipc::{
     ScreenStatus, ServerFrame, Status, WallpaperStatus,
 };
 
+#[tokio::test]
+async fn resources_distinguishes_missing_from_idle_in_text_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+    let listener = endpoint.bind().await.unwrap();
+    for (json, cpu) in [(false, None), (true, Some(0.0))] {
+        let mut cmd = command(dir.path());
+        cmd.arg("resources");
+        if json {
+            cmd.arg("--json");
+        }
+        let output = tokio::task::spawn_blocking(move || cmd.output().unwrap());
+        let stream = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut lines = Lines::new(stream);
+        let line = lines.read().await.unwrap().unwrap();
+        let request = RequestFrame::decode(&line).unwrap();
+        assert!(matches!(request.request, Request::Resources));
+        let resources = asciimural_ipc::Resources {
+            daemon: asciimural_ipc::ProcessUsage {
+                pid: 42,
+                cpu_percent: cpu,
+                memory_bytes: None,
+                video_driver_bytes: None,
+            },
+            gpu: None,
+            software: None,
+            video_bytes: 0,
+            screens: vec![],
+        };
+        lines
+            .write(&ServerFrame::new(
+                Some(request.id),
+                Message::Response {
+                    response: Response::Resources { resources },
+                },
+            ))
+            .await
+            .unwrap();
+        let output = output.await.unwrap();
+        assert!(output.status.success());
+        if json {
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["daemon"]["daemon"]["cpu_percent"], 0.0);
+            assert!(value["daemon"]["daemon"]["memory_bytes"].is_null());
+        } else {
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.contains("CPU n/a"));
+            assert!(text.contains("RAM n/a"));
+        }
+    }
+}
+
+#[test]
+fn resources_reports_an_exited_app_without_scanning_other_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+    let none = command(dir.path())
+        .args(["resources", "--json"])
+        .output()
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&none.stdout).unwrap();
+    assert_eq!(value["app_state"], "none");
+    assert_eq!(value["app"], serde_json::json!([]));
+
+    // A killed app leaves a record naming a process that is gone.
+    let lock = endpoint.try_lock_app().unwrap().unwrap();
+    lock.publish(asciimural_ipc::AppIdentity {
+        pid: u32::MAX,
+        started: Some(1),
+    })
+    .unwrap();
+    std::mem::forget(lock);
+    let json = command(dir.path())
+        .args(["resources", "--json"])
+        .output()
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["app_state"], "exited");
+    assert_eq!(value["app"], serde_json::json!([]));
+    let text = command(dir.path()).arg("resources").output().unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("exited"), "{text}");
+}
+
 fn command(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_asciimural"));
     cmd.current_dir(dir)

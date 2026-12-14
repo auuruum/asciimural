@@ -19,6 +19,7 @@ mod os;
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const APP_QUIT: &str = "app.quit";
+const APP_PROCESS: &str = "app.pid";
 type LocalStream = interprocess::local_socket::tokio::Stream;
 
 pub struct Stream(LocalStream);
@@ -104,10 +105,25 @@ impl Endpoint {
                         Err(e) => return Err(e),
                     }
                 }
-                Ok(Some(AppLock { _file: file }))
+                Ok(Some(AppLock {
+                    _file: file,
+                    directory: self.directory.clone(),
+                    published: std::cell::Cell::new(None),
+                }))
             }
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    /// The process holding the app lock, as it published itself. A record
+    /// can outlive a killed app: check the start time before trusting the
+    /// PID, because the OS reuses PIDs.
+    pub fn app_identity(&self) -> io::Result<Option<AppIdentity>> {
+        match std::fs::read_to_string(self.directory.join(APP_PROCESS)) {
+            Ok(text) => Ok(AppIdentity::parse(&text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -142,6 +158,63 @@ impl Endpoint {
 /// OS releases its lock when the handle closes, even if the app is killed.
 pub struct AppLock {
     _file: File,
+    directory: PathBuf,
+    published: std::cell::Cell<Option<AppIdentity>>,
+}
+
+impl AppLock {
+    /// Tells `asciimural resources` which process is the app, so it never
+    /// has to scan other processes' command lines. Removed on drop.
+    pub fn publish(&self, identity: AppIdentity) -> io::Result<()> {
+        let staged = self.directory.join("app.pid.new");
+        std::fs::write(&staged, identity.to_string())?;
+        std::fs::rename(&staged, self.directory.join(APP_PROCESS))?;
+        self.published.set(Some(identity));
+        Ok(())
+    }
+}
+
+impl Drop for AppLock {
+    fn drop(&mut self) {
+        let Some(mine) = self.published.get() else {
+            return;
+        };
+        let path = self.directory.join(APP_PROCESS);
+        // Only this lock's holder writes the record, but stay conservative.
+        let current = std::fs::read_to_string(&path).ok();
+        if current.as_deref().and_then(AppIdentity::parse) == Some(mine) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// A process and its OS start time (opaque, from
+/// `asciimural_platform::process::Process::started`), when known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppIdentity {
+    pub pid: u32,
+    pub started: Option<u64>,
+}
+
+impl AppIdentity {
+    fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split_whitespace();
+        let pid = parts.next()?.parse().ok()?;
+        let started = match parts.next()? {
+            "-" => None,
+            n => Some(n.parse().ok()?),
+        };
+        parts.next().is_none().then_some(Self { pid, started })
+    }
+}
+
+impl std::fmt::Display for AppIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.started {
+            Some(started) => writeln!(f, "{} {started}", self.pid),
+            None => writeln!(f, "{} -", self.pid),
+        }
+    }
 }
 
 pub struct Listener {

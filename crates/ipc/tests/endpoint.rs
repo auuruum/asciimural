@@ -86,3 +86,36 @@ async fn unix_only_reclaims_a_stale_socket_in_a_private_directory() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(endpoint.bind().await, Err(e) if e.kind() == ErrorKind::PermissionDenied));
 }
+
+#[test]
+fn the_app_lock_publishes_its_process_identity_for_its_lifetime() {
+    use asciimural_ipc::AppIdentity;
+    let scratch = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::in_directory(scratch.path().join("ipc")).unwrap();
+    assert_eq!(endpoint.app_identity().unwrap(), None);
+    let app = endpoint.try_lock_app().unwrap().unwrap();
+    let me = AppIdentity {
+        pid: std::process::id(),
+        started: Some(1234),
+    };
+    app.publish(me).unwrap();
+    assert_eq!(endpoint.app_identity().unwrap(), Some(me));
+    drop(app);
+    assert_eq!(endpoint.app_identity().unwrap(), None);
+
+    // A killed app leaves its record; the next holder replaces it.
+    let app = endpoint.try_lock_app().unwrap().unwrap();
+    app.publish(AppIdentity {
+        pid: 7,
+        started: None,
+    })
+    .unwrap();
+    std::mem::forget(app);
+    assert_eq!(
+        endpoint.app_identity().unwrap(),
+        Some(AppIdentity {
+            pid: 7,
+            started: None
+        })
+    );
+}

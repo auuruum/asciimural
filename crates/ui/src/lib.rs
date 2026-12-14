@@ -30,11 +30,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     else {
         return Ok(());
     };
-
     let env = env_logger::Env::default().default_filter_or("warn");
     let _ = env_logger::Builder::from_env(env)
         .format_target(false)
         .try_init();
+    // `asciimural resources` finds the app by this record, not by scanning
+    // processes. Measurements are optional; the window is not.
+    let me = asciimural_platform::process::own_pid();
+    let started = asciimural_platform::process::process(me).map(|p| p.started);
+    if let Err(e) = _app_lock.publish(asciimural_ipc::AppIdentity { pid: me, started }) {
+        log::warn!("can't publish the app's process identity: {e}");
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("asciimural")

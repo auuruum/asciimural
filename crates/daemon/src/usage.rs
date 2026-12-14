@@ -12,6 +12,10 @@ pub struct ProcessMeter {
 }
 
 impl ProcessMeter {
+    pub(crate) fn clear(&mut self) {
+        self.samples.clear();
+    }
+
     pub(crate) fn record(&mut self, now: Instant, cpu: Duration) {
         self.samples.push_back((now, cpu));
         while self.samples.len() > 2
@@ -21,25 +25,27 @@ impl ProcessMeter {
         }
     }
 
-    pub(crate) fn percent(&self, now: Instant, cpu: Duration) -> f64 {
-        let Some(&(start, before)) = self.samples.front() else {
-            return 0.0;
-        };
+    pub(crate) fn percent(&self, now: Instant, cpu: Duration) -> Option<f64> {
+        let &(start, before) = self.samples.front()?;
         let secs = now.saturating_duration_since(start).as_secs_f64();
-        if secs == 0.0 {
-            return 0.0;
+        if secs == 0.0 || cpu < before {
+            return None;
         }
-        cpu.saturating_sub(before).as_secs_f64() / secs * 100.0
+        Some((cpu - before).as_secs_f64() / secs * 100.0)
     }
 
     /// First sample establishes a baseline. Each meter follows one PID.
     pub fn sample(&mut self, p: &Process) -> ProcessUsage {
-        let now = Instant::now();
+        self.sample_at(p, Instant::now())
+    }
+
+    /// Sample at a supplied monotonic time.
+    pub fn sample_at(&mut self, p: &Process, now: Instant) -> ProcessUsage {
         self.record(now, p.cpu);
         ProcessUsage {
             pid: p.pid,
             cpu_percent: self.percent(now, p.cpu),
-            memory_bytes: p.memory,
+            memory_bytes: Some(p.memory),
             video_driver_bytes: process::video_memory(p.pid),
         }
     }
@@ -62,7 +68,7 @@ mod tests {
         }
         assert_eq!(
             meter.percent(start + Duration::from_secs(11), Duration::from_millis(610)),
-            1.0
+            Some(1.0)
         );
     }
 }

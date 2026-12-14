@@ -1,4 +1,4 @@
-# Local IPC protocol (version 2)
+# Local IPC protocol (version 3)
 
 The CLI and app use `asciimural-ipc`. The daemon owns the screens and
 writes settings; closing a client never stops the wallpaper.
@@ -38,10 +38,10 @@ writes settings; closing a client never stops the wallpaper.
   times out, check the current state before retrying: it may have committed.
 
 ```jsonl
-{"version":2,"id":1,"request":"set","wallpaper":"moon","screen":"DP-1"}
-{"version":2,"id":1,"message":"response","response":{"kind":"ok"}}
-{"version":2,"id":2,"request":"set","wallpaper":"moon","screen":"DP-99"}
-{"version":2,"id":2,"message":"error","error":{"code":"unknown_screen","detail":"no connected screen named \"DP-99\"; use `asciimural status`"}}
+{"version":3,"id":1,"request":"set","wallpaper":"moon","screen":"DP-1"}
+{"version":3,"id":1,"message":"response","response":{"kind":"ok"}}
+{"version":3,"id":2,"request":"set","wallpaper":"moon","screen":"DP-99"}
+{"version":3,"id":2,"message":"error","error":{"code":"unknown_screen","detail":"no connected screen named \"DP-99\"; use `asciimural status`"}}
 ```
 
 Application errors don't close the request connection. Invalid framing,
@@ -99,14 +99,18 @@ even if the title and other public fields are unchanged; refresh the preview.
 ## Resources
 
 ```jsonl
-{"version":2,"id":3,"request":"resources"}
+{"version":3,"id":3,"request":"resources"}
 ```
 
 The `response.resources` object contains:
 
 - `daemon`: `{pid, cpu_percent, memory_bytes, video_driver_bytes}`. CPU is a
   percentage of **one core** over roughly ten seconds (shorter at startup).
-  Memory is RSS. Driver-reported video memory is nullable.
+  CPU is null until a usable delta exists or when sampling fails; zero means
+  measured idle. Memory is RSS (working set on Windows), or null when the
+  OS does not provide it. Driver-reported video memory is nullable.
+  Version 3 changes CPU and memory from numbers to nullable values; version 2
+  clients and daemons must be upgraded together.
 - `gpu`, `software`: adapter names, null when not open. `video_bytes`: the
   renderer's own estimate, including shared buffers. Do not add it to the
   driver measurement.
@@ -120,12 +124,22 @@ The `response.resources` object contains:
   They cover only drawing since the screen last stopped (paused, or nothing
   moving); a screen that isn't drawing reports no CPU.
 
-The CLI's separate `resources --json` format has `resources: 1`,
+The CLI's separate `resources --json` format has `resources: 2` (version 1
+used non-null process CPU and memory),
 `daemon_running`, `daemon` (the IPC resources object), `app` (array of
 process measurements), and `total` (`cpu_percent`, `memory_bytes`,
 `video_bytes`, `video_partial`). With no daemon, `daemon` and `total` are
 null and the command exits 1. In snapshot mode a running app adds a ten
-second CPU sample; `--watch` instead builds a rolling average.
+second CPU sample; `--watch` instead builds a rolling average. Total CPU or
+memory is null if any included process lacks that sample.
+
+The app is found through the identity it publishes while holding the app
+lock (`app.pid` in the runtime directory: PID and OS start time), never by
+scanning other processes. `app_state` is `none` (no app), `running`,
+`exited` (the recorded process is gone, or its PID now belongs to another
+process) or `unavailable` (it exists but the OS won't report it; `app` then
+holds one entry with null CPU and memory). `app_pid` is the recorded PID or
+null. An exited app is absent from `app` rather than reported as idle.
 
 ## Subscription
 
@@ -134,7 +148,7 @@ with a status snapshot from the same point as the event subscription. Use a
 separate connection to send further requests. Every event looks like:
 
 ```jsonl
-{"version":2,"id":null,"message":"event","event":{"kind":"fps","id":1,"fps":12.0}}
+{"version":3,"id":null,"message":"event","event":{"kind":"fps","id":1,"fps":12.0}}
 ```
 
 | `event.kind` | Other fields |

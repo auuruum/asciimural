@@ -354,10 +354,7 @@ fn sample_process_cpu(live: std::sync::Weak<Live>) {
         .name("cpu-sample".into())
         .spawn(move || {
             while let Some(live) = live.upgrade() {
-                let Some(cpu) = process::cpu_time() else {
-                    return;
-                };
-                live.process_cpu(Instant::now(), cpu);
+                live.process_cpu(Instant::now(), process::cpu_time());
                 drop(live);
                 thread::sleep(cost::WINDOW);
             }
