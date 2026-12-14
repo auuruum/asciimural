@@ -255,8 +255,13 @@ impl Live {
         self.state.lock().unwrap().adapters = adapters;
     }
 
-    pub fn process_cpu(&self, now: Instant, cpu: Duration) {
-        self.state.lock().unwrap().cpu.record(now, cpu);
+    pub fn process_cpu(&self, now: Instant, cpu: Option<Duration>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(cpu) = cpu {
+            state.cpu.record(now, cpu);
+        } else {
+            state.cpu.clear();
+        }
     }
 
     /// Keep driver and /proc queries outside the lock used by the compositor.
@@ -266,7 +271,7 @@ impl Live {
         let video_driver_bytes = process::video_memory(pid);
         let state = self.state.lock().unwrap();
         let now = Instant::now();
-        let cpu_percent = process::cpu_time().map_or(0.0, |cpu| state.cpu.percent(now, cpu));
+        let cpu_percent = process::cpu_time().and_then(|cpu| state.cpu.percent(now, cpu));
         let screens: Vec<ScreenUsage> = state
             .screens
             .values()
@@ -296,7 +301,7 @@ impl Live {
             daemon: ProcessUsage {
                 pid,
                 cpu_percent,
-                memory_bytes: me.map_or(0, |p| p.memory),
+                memory_bytes: me.map(|p| p.memory),
                 video_driver_bytes,
             },
             gpu: state.adapters.gpu.clone(),

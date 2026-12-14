@@ -57,7 +57,7 @@ fn resources_without_a_daemon_still_emits_json() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["resources"], 1);
+    assert_eq!(report["resources"], 2);
     assert_eq!(report["daemon_running"], false);
     assert!(report["daemon"].is_null());
     assert!(report["app"].is_array());

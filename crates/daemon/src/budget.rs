@@ -2,7 +2,7 @@
 //! (ADR 0024, ADR 0025): one frame of a wallpaper at 1920 × 1080 and 12 px,
 //! at its own frame rate, against the budget.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use asciimural_core::asc::Content;
 use asciimural_core::{Placement, Wallpaper};
@@ -133,11 +133,15 @@ pub fn measure(wallpaper: &Wallpaper, frames: u32) -> Result<Cost, String> {
             match shader::Gpu::open(shader::AdapterChoice::Software) {
                 Ok(mut gpu) => {
                     let (_, share) = run(&mut gpu, &program, size, &params, frames, fps)?;
-                    cost.software_percent = Some(Measure {
-                        on: gpu.info().name.clone(),
-                        value: share * 100.0,
-                        budget: SOFTWARE_BUDGET * 100.0,
-                    });
+                    if let Some(share) = share {
+                        cost.software_percent = Some(Measure {
+                            on: gpu.info().name.clone(),
+                            value: share * 100.0,
+                            budget: SOFTWARE_BUDGET * 100.0,
+                        });
+                    } else {
+                        cost.notes.push("software CPU time unavailable".into());
+                    }
                 }
                 Err(e) => cost.notes.push(format!("not measured on the CPU: {e}")),
             }
@@ -159,18 +163,20 @@ pub fn measure(wallpaper: &Wallpaper, frames: u32) -> Result<Cost, String> {
                 .map_err(|e| e.to_string())?;
             instance.frame(0.0).map_err(|e| e.to_string())?;
             let started = process::cpu_time();
-            let wall = Instant::now();
             for i in 0..frames {
                 instance
                     .frame(f64::from(i + 1) / step_rate(fps))
                     .map_err(|e| e.to_string())?;
             }
-            let spent = spent(started).unwrap_or_else(|| wall.elapsed());
-            cost.script_percent = Some(Measure {
-                on: "WebAssembly".into(),
-                value: spent.as_secs_f64() / f64::from(frames) * f64::from(fps) * 100.0,
-                budget: SCRIPT_BUDGET * 100.0,
-            });
+            if let Some(share) = core_share(started, process::cpu_time(), frames, fps) {
+                cost.script_percent = Some(Measure {
+                    on: "WebAssembly".into(),
+                    value: share * 100.0,
+                    budget: SCRIPT_BUDGET * 100.0,
+                });
+            } else {
+                return Err("script CPU time unavailable".into());
+            }
         }
         Content::Static(_) | Content::Frames(_) => {}
     }
@@ -186,7 +192,7 @@ fn run(
     params: &[asciimural_core::asc::ParamValue],
     frames: u32,
     fps: f32,
-) -> Result<(Duration, f64), String> {
+) -> Result<(Duration, Option<f64>), String> {
     let mut runner = shader::Runner::new();
     let input = |i: u32| shader::Input {
         scene: 0,
@@ -200,17 +206,13 @@ fn run(
         gpu.run(&mut runner, program, size, &input(i))?;
     }
     let started = process::cpu_time();
-    let wall = Instant::now();
     let mut gpu_time = Duration::ZERO;
     for i in 0..frames {
         let (_, t) = gpu.run_timed(&mut runner, program, size, &input(i + 3))?;
         gpu_time += t.gpu.unwrap_or(t.wall);
     }
-    let cpu = spent(started).unwrap_or_else(|| wall.elapsed());
-    Ok((
-        gpu_time / frames,
-        cpu.as_secs_f64() / f64::from(frames) * f64::from(fps),
-    ))
+    let cpu = core_share(started, process::cpu_time(), frames, fps);
+    Ok((gpu_time / frames, cpu))
 }
 
 /// Frames per second the measured frames are spaced at: the wallpaper's
@@ -224,6 +226,46 @@ fn step_rate(fps: f32) -> f64 {
     }
 }
 
-fn spent(before: Option<Duration>) -> Option<Duration> {
-    Some(process::cpu_time()?.saturating_sub(before?))
+/// Share of one core the measured frames would use at `fps`, from process
+/// CPU time (all threads, so software rendering workers count). `None`
+/// when either sample is missing or time went backwards: never a false
+/// zero or a wall-clock stand-in.
+fn core_share(
+    before: Option<Duration>,
+    after: Option<Duration>,
+    frames: u32,
+    fps: f32,
+) -> Option<f64> {
+    let spent = after?.checked_sub(before?)?;
+    (frames > 0).then(|| spent.as_secs_f64() / f64::from(frames) * f64::from(fps))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::core_share;
+
+    #[test]
+    fn known_cpu_delta_is_a_share_of_one_core() {
+        let s = Duration::from_secs;
+        // 0.5 s over 10 frames at 20 fps: one full core.
+        let share = core_share(
+            Some(s(2)),
+            Some(s(2) + Duration::from_millis(500)),
+            10,
+            20.0,
+        );
+        assert_eq!(share, Some(1.0));
+        assert_eq!(core_share(Some(s(2)), Some(s(2)), 10, 20.0), Some(0.0));
+    }
+
+    #[test]
+    fn missing_or_backwards_samples_are_unavailable_not_zero() {
+        let s = Duration::from_secs;
+        assert_eq!(core_share(None, Some(s(1)), 10, 20.0), None);
+        assert_eq!(core_share(Some(s(1)), None, 10, 20.0), None);
+        assert_eq!(core_share(Some(s(2)), Some(s(1)), 10, 20.0), None);
+        assert_eq!(core_share(Some(s(1)), Some(s(2)), 0, 20.0), None);
+    }
 }

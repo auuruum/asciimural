@@ -45,7 +45,13 @@ channel (GPU rounding). On this machine lavapipe matched exactly.
 Run `asciimural resources` for current measurements, `--watch` to refresh
 once per second, or `--json` for the [machine format](ipc.md#resources).
 Screen CPU is process time during drawing, including software workers;
-the daemon total also includes work outside frames. Per-screen video
+the daemon total also includes work outside frames. Windows process CPU is
+kernel plus user time across all threads; RAM is working set. It uses only
+`OpenProcess` (limited query access), `GetProcessTimes` and
+`GetProcessMemoryInfo`; no process enumeration, command lines or WMI. Missing or
+initial CPU samples are unavailable rather than zero. Offline cost checks
+use process CPU time rather than elapsed wall time and report failures.
+Per-screen video
 memory estimates include up to three presentation images, buffers and
 shader memory. Driver totals come from Linux DRM fdinfo or dynamically
 loaded NVML when available. They overlap the estimates; don't sum them.

@@ -6,12 +6,12 @@ mod endpoint;
 mod lines;
 
 pub use client::{Client, ClientError, Subscription};
-pub use endpoint::{AppLock, Endpoint, Listener, Stream};
+pub use endpoint::{AppIdentity, AppLock, Endpoint, Listener, Stream};
 pub use lines::{FrameError, Lines, MAX_LINE_BYTES};
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RequestFrame {
@@ -241,9 +241,9 @@ pub struct ScreenStatus {
 pub struct ProcessUsage {
     pub pid: u32,
     /// Share of one core, in percent, averaged over the last 10 seconds.
-    pub cpu_percent: f64,
-    /// Resident memory in bytes.
-    pub memory_bytes: u64,
+    pub cpu_percent: Option<f64>,
+    /// Resident memory in bytes, or unavailable.
+    pub memory_bytes: Option<u64>,
     /// Video memory the driver reports for the process, when it does.
     pub video_driver_bytes: Option<u64>,
 }

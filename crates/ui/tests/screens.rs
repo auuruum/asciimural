@@ -67,14 +67,14 @@ fn app() -> App {
     let mut remote = Remote::fixed(status, &settings, library);
     let daemon = asciimural_ipc::ProcessUsage {
         pid: 42,
-        cpu_percent: 1.2,
-        memory_bytes: 168 << 20,
+        cpu_percent: Some(1.2),
+        memory_bytes: Some(168 << 20),
         video_driver_bytes: Some(76 << 20),
     };
     remote.app_usage = Some(asciimural_ipc::ProcessUsage {
         pid: 43,
-        cpu_percent: 2.0,
-        memory_bytes: 128 << 20,
+        cpu_percent: Some(2.0),
+        memory_bytes: Some(128 << 20),
         video_driver_bytes: Some(32 << 20),
     });
     remote.resources = Some(asciimural_ipc::Resources {

@@ -7,7 +7,7 @@ use asciimural_daemon::ProcessMeter;
 use std::time::{Duration, Instant};
 
 use asciimural_ipc::{Client, Endpoint, ProcessUsage, Renderer, Request, Resources, Response};
-use asciimural_platform::process;
+use asciimural_platform::process::{self, Lookup};
 use serde_json::json;
 
 use crate::BoxError;
@@ -15,20 +15,71 @@ use crate::BoxError;
 const MIB: f64 = 1024.0 * 1024.0;
 const BAR: usize = 16;
 
-/// The app is the same executable without a subcommand.
-fn apps(meters: &mut BTreeMap<u32, ProcessMeter>) -> Vec<ProcessUsage> {
-    let found = process::find("asciimural");
-    meters.retain(|pid, _| found.iter().any(|p| p.pid == *pid));
-    found
-        .into_iter()
-        .filter(|p| p.pid != process::own_pid() && p.args.len() == 1)
-        .map(|p| meters.entry(p.pid).or_default().sample(&p))
-        .collect()
+/// The app window, found through the identity it publishes while it holds
+/// the app lock: no process scan, and a reused PID reads as exited.
+struct App {
+    state: &'static str,
+    usage: Option<ProcessUsage>,
+    pid: Option<u32>,
 }
 
-fn totals(r: &Resources, apps: &[ProcessUsage]) -> (f64, u64, u64, bool) {
-    let cpu = r.daemon.cpu_percent + apps.iter().map(|p| p.cpu_percent).sum::<f64>();
-    let ram = r.daemon.memory_bytes + apps.iter().map(|p| p.memory_bytes).sum::<u64>();
+fn app(endpoint: Option<&Endpoint>, meters: &mut BTreeMap<u32, ProcessMeter>) -> App {
+    let identity = match endpoint.map(Endpoint::app_identity) {
+        Some(Ok(Some(identity))) => identity,
+        Some(Ok(None)) => {
+            meters.clear();
+            return App {
+                state: "none",
+                usage: None,
+                pid: None,
+            };
+        }
+        _ => {
+            return App {
+                state: "unavailable",
+                usage: None,
+                pid: None,
+            };
+        }
+    };
+    let pid = Some(identity.pid);
+    meters.retain(|p, _| *p == identity.pid);
+    match process::lookup(identity.pid, identity.started) {
+        Lookup::Found(p) => App {
+            state: "running",
+            usage: Some(meters.entry(p.pid).or_default().sample(&p)),
+            pid,
+        },
+        Lookup::Exited => {
+            meters.clear();
+            App {
+                state: "exited",
+                usage: None,
+                pid,
+            }
+        }
+        Lookup::Unavailable => App {
+            state: "unavailable",
+            usage: Some(ProcessUsage {
+                pid: identity.pid,
+                cpu_percent: None,
+                memory_bytes: None,
+                video_driver_bytes: None,
+            }),
+            pid,
+        },
+    }
+}
+
+fn totals(r: &Resources, apps: &[ProcessUsage]) -> (Option<f64>, Option<u64>, u64, bool) {
+    let cpu = r.daemon.cpu_percent.and_then(|start| {
+        apps.iter()
+            .try_fold(start, |sum, p| Some(sum + p.cpu_percent?))
+    });
+    let ram = r.daemon.memory_bytes.and_then(|start| {
+        apps.iter()
+            .try_fold(start, |sum, p| Some(sum + p.memory_bytes?))
+    });
     let vram = r.daemon.video_driver_bytes.unwrap_or(r.video_bytes)
         + apps
             .iter()
@@ -39,11 +90,14 @@ fn totals(r: &Resources, apps: &[ProcessUsage]) -> (f64, u64, u64, bool) {
     (cpu, ram, vram, partial)
 }
 
-fn fetch(runtime: &tokio::runtime::Runtime) -> Result<Resources, String> {
-    let endpoint = Endpoint::current().map_err(|e| e.to_string())?;
+fn fetch(
+    runtime: &tokio::runtime::Runtime,
+    endpoint: Result<&Endpoint, &String>,
+) -> Result<Resources, String> {
+    let endpoint = endpoint.map_err(Clone::clone)?;
     let response = runtime
         .block_on(async {
-            Client::connect(&endpoint)
+            Client::connect(endpoint)
                 .await?
                 .request(Request::Resources)
                 .await
@@ -59,16 +113,18 @@ pub fn run(watch: bool, json: bool) -> Result<(), BoxError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let endpoint = Endpoint::current().map_err(|e| e.to_string());
     let mut meters = BTreeMap::new();
-    if !watch && !apps(&mut meters).is_empty() {
+    if !watch && app(endpoint.as_ref().ok(), &mut meters).state == "running" {
         // The daemon already keeps ten seconds of history. An app has to
         // be sampled here, without asking it to wake a hidden window.
         std::thread::sleep(Duration::from_secs(10));
     }
     loop {
         let start = Instant::now();
-        let resources = fetch(&runtime);
-        let apps = apps(&mut meters);
+        let resources = fetch(&runtime, endpoint.as_ref());
+        let app = app(endpoint.as_ref().ok(), &mut meters);
+        let apps: Vec<ProcessUsage> = app.usage.iter().cloned().collect();
         if json {
             let total = resources.as_ref().ok().map(|r| {
                 let (cpu, ram, video, partial) = totals(r, &apps);
@@ -77,10 +133,12 @@ pub fn run(watch: bool, json: bool) -> Result<(), BoxError> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
-                    "resources": 1,
+                    "resources": 2,
                     "daemon_running": resources.is_ok(),
                     "daemon": resources.as_ref().ok(),
                     "app": apps,
+                    "app_state": app.state,
+                    "app_pid": app.pid,
                     "total": total,
                 }))?
             );
@@ -89,7 +147,7 @@ pub fn run(watch: bool, json: bool) -> Result<(), BoxError> {
             if watch {
                 write!(out, "\x1b[2J\x1b[H")?;
             }
-            write!(out, "{}", report(resources.as_ref(), &apps, watch))?;
+            write!(out, "{}", report(resources.as_ref(), &app, &apps, watch))?;
             if watch && resources.is_ok() {
                 writeln!(out, "\nCtrl+C to stop")?;
             }
@@ -132,18 +190,21 @@ fn mib(bytes: u64) -> String {
     format!("{:.0} MiB", bytes as f64 / MIB)
 }
 
-fn report(resources: Result<&Resources, &String>, apps: &[ProcessUsage], color: bool) -> String {
+fn report(
+    resources: Result<&Resources, &String>,
+    app: &App,
+    apps: &[ProcessUsage],
+    color: bool,
+) -> String {
     use std::fmt::Write as _;
     let mut s = String::new();
     let process_line = |s: &mut String, what: &str, p: &ProcessUsage| {
-        let _ = write!(
-            s,
-            "{what:<7} pid {:<8} CPU {:>5.1}% {}  RAM {:>8}",
-            p.pid,
-            p.cpu_percent,
-            bar(p.cpu_percent, color),
-            mib(p.memory_bytes)
+        let cpu = p.cpu_percent.map_or_else(
+            || "n/a".to_owned(),
+            |cpu| format!("{cpu:.1}% {}", bar(cpu, color)),
         );
+        let ram = p.memory_bytes.map_or_else(|| "n/a".to_owned(), mib);
+        let _ = write!(s, "{what:<7} pid {:<8} CPU {cpu}  RAM {ram}", p.pid);
         if let Some(v) = p.video_driver_bytes {
             let _ = write!(s, "  VRAM {} (driver)", mib(v));
         } else {
@@ -155,16 +216,12 @@ fn report(resources: Result<&Resources, &String>, apps: &[ProcessUsage], color: 
         Ok(r) => r,
         Err(e) => {
             let _ = writeln!(s, "daemon  not running ({e})");
-            for a in apps {
-                process_line(&mut s, "app", a);
-            }
+            app_lines(&mut s, app, apps, process_line);
             return s;
         }
     };
     process_line(&mut s, "daemon", &r.daemon);
-    for a in apps {
-        process_line(&mut s, "app", a);
-    }
+    app_lines(&mut s, app, apps, process_line);
     let _ = writeln!(
         s,
         "GPU     {}",
@@ -227,8 +284,9 @@ fn report(resources: Result<&Resources, &String>, apps: &[ProcessUsage], color: 
     let (cpu, ram, vram, partial) = totals(r, apps);
     let _ = writeln!(
         s,
-        "\ntotal: {cpu:.1}% CPU · {} RAM · {} VRAM{}",
-        mib(ram),
+        "\ntotal: {} CPU · {} RAM · {} VRAM{}",
+        cpu.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.1}%")),
+        ram.map_or_else(|| "n/a".to_owned(), mib),
         mib(vram),
         if !partial {
             ""
@@ -237,4 +295,26 @@ fn report(resources: Result<&Resources, &String>, apps: &[ProcessUsage], color: 
         }
     );
     s
+}
+
+fn app_lines(
+    s: &mut String,
+    app: &App,
+    apps: &[ProcessUsage],
+    process_line: impl Fn(&mut String, &str, &ProcessUsage),
+) {
+    use std::fmt::Write as _;
+    match (app.state, app.pid) {
+        ("exited", Some(pid)) => {
+            let _ = writeln!(s, "{:<7} pid {pid:<8} exited", "app");
+        }
+        ("unavailable", None) => {
+            let _ = writeln!(s, "{:<7} unavailable (runtime directory unreadable)", "app");
+        }
+        _ => {
+            for a in apps {
+                process_line(s, "app", a);
+            }
+        }
+    }
 }

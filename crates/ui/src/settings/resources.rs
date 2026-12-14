@@ -18,9 +18,10 @@ fn process(p: &ProcessUsage, tracked: Option<u64>) -> String {
         _ => "— VRAM".into(),
     };
     format!(
-        "{:.1}% CPU · {} RAM · {vram}",
-        p.cpu_percent,
-        mib(p.memory_bytes)
+        "{} CPU · {} RAM · {vram}",
+        p.cpu_percent
+            .map_or_else(|| "—".to_owned(), |cpu| format!("{cpu:.1}%")),
+        p.memory_bytes.map_or_else(|| "—".to_owned(), mib)
     )
 }
 
