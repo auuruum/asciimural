@@ -8,6 +8,39 @@
 
 use std::time::Duration;
 
+/// Releases only a console allocated for this manager, never a shell's
+/// shared console. Older Windows allocates one before our entry point;
+/// newer Windows honors the executable's detached-allocation manifest.
+/// Call only for the manager, not for synchronous CLI commands or a daemon
+/// explicitly launched in a terminal.
+pub fn release_manager_console() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+        let mut processes = [0u32; 2];
+        // SAFETY: the buffer has room for exactly the supplied count. A return
+        // greater than one means other attached processes (including shells);
+        // zero is a failure or no console, neither of which we detach.
+        let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 2) };
+        if count == 1 && processes[0] == std::process::id() {
+            // SAFETY: detaches only this process from its own console.
+            unsafe { FreeConsole() };
+        }
+    }
+}
+
+/// Suppresses a new console for a GUI-launched child on all Windows versions.
+/// Does not redirect streams or change shell-launched CLI behavior.
+pub fn without_console(command: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// CPU time (user + system) this process has used, all threads.
 pub fn cpu_time() -> Option<Duration> {
     #[cfg(unix)]

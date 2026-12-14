@@ -249,7 +249,10 @@ impl FromStr for Size {
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        None => asciimural_ui::run(),
+        None => {
+            asciimural_platform::process::release_manager_console();
+            asciimural_ui::run()
+        }
         Some(Command::Daemon { config }) => {
             asciimural_daemon::run(asciimural_daemon::Options { config })
         }

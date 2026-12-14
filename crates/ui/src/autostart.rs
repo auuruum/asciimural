@@ -211,12 +211,14 @@ mod imp {
     }
 
     pub fn start_daemon() -> io::Result<()> {
-        let mut child = Command::new(std::env::current_exe()?)
-            .arg("daemon")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let mut child = asciimural_platform::process::without_console(
+            Command::new(std::env::current_exe()?)
+                .arg("daemon")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .spawn()?;
         std::thread::spawn(move || child.wait());
         Ok(())
     }
