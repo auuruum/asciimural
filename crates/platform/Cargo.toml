@@ -17,6 +17,9 @@ asciimural-sdk.workspace = true
 asciimural-shader.workspace = true
 log.workspace = true
 
+[dev-dependencies]
+asciimural-render-cpu.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 asciimural-render-cpu.workspace = true
 windows-sys = { version = "0.61", features = [

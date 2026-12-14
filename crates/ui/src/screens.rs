@@ -98,7 +98,11 @@ fn diagram(app: &mut App, ui: &mut Ui, width: f32) {
     ui.painter().rect_filled(panel, 10, theme::WELL);
     let caption = widgets::galley(
         ui,
-        "ARRANGED AS IN YOUR COMPOSITOR \u{b7} CLICK A SCREEN",
+        if screens.is_empty() {
+            ""
+        } else {
+            "ARRANGED AS IN YOUR COMPOSITOR \u{b7} CLICK A SCREEN"
+        },
         theme::mono(11.0),
         theme::TEXT_3,
         widgets::em(11.0, 0.08),

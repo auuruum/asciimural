@@ -1,14 +1,17 @@
 //! Keep cross-process window operations off the Host thread. Even creating a
 //! child can wait on Explorer. There is at most one canvas in flight.
 
+#[cfg(windows)]
 mod shell;
+#[cfg(test)]
+mod tests;
 
 use std::sync::mpsc::{self, RecvTimeoutError};
+#[cfg(windows)]
 use std::thread;
 use std::time::{Duration, Instant};
 
 use asciimural_render_cpu::{Canvas, Font, PixelFormat, Renderer};
-use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
 
 use crate::{
     ActiveRenderer, Drawn, Error, Host, Picture, RendererMode, Screen, ScreenId, Waker, process,
@@ -18,40 +21,51 @@ const PRIMARY: ScreenId = 1;
 
 enum Event {
     Wake,
-    Attached(Screen, u32, mpsc::Sender<Option<Canvas>>),
+    Attached(Screen, Pump),
     Invalidate,
     Presented(Canvas),
     Failed(&'static str),
+    #[cfg(windows)]
     Quit,
 }
 
-struct Desktop {
-    thread_id: u32,
+struct Pump {
     frames: mpsc::Sender<Option<Canvas>>,
+    wake: Box<dyn Fn() -> bool + Send>,
+}
+
+impl Pump {
+    fn send(&self, frame: Option<Canvas>) -> Result<(), &'static str> {
+        if self.frames.send(frame).is_ok() && (self.wake)() {
+            Ok(())
+        } else {
+            Err("Lost the wallpaper window. Restart Explorer and the daemon.")
+        }
+    }
+}
+
+struct Desktop {
+    pump: Pump,
     renderer: Renderer,
     canvas: Option<Canvas>,
     started: Option<Duration>,
 }
 
-impl Drop for Desktop {
+impl Drop for Pump {
     fn drop(&mut self) {
-        // SAFETY: ask the pump to destroy its own child, even if it is idle.
-        // A disconnected receiver means the worker has already stopped.
-        if self.frames.send(None).is_ok() {
-            unsafe { PostThreadMessageW(self.thread_id, WM_APP, 0, 0) };
-        }
+        let _ = self.send(None);
     }
 }
 
 impl Desktop {
     fn draw(&mut self, host: &mut dyn Host, now: Instant) -> Result<(), &'static str> {
         if host.renderer_mode(PRIMARY) == RendererMode::Gpu {
-            return Err(
-                "Windows playback needs CPU or Auto. Change renderer and restart the daemon.",
+            host.wallpaper_failed(
+                PRIMARY,
+                "Windows playback needs CPU or Auto. Change the renderer setting.",
             );
-        }
-        if host.shows_shader(PRIMARY) {
-            host.shader_failed(
+        } else if host.shows_shader(PRIMARY) {
+            host.wallpaper_failed(
                 PRIMARY,
                 "Windows shader playback isn't available yet. Choose a static wallpaper.",
             );
@@ -61,7 +75,9 @@ impl Desktop {
             return Ok(());
         };
         let Picture::Grid(grid) = frame.picture else {
-            return Err("Choose a static wallpaper and restart the daemon.");
+            host.wallpaper_failed(PRIMARY, "Choose a static wallpaper for Windows playback.");
+            host.redraw(PRIMARY);
+            return Ok(());
         };
         let mut canvas = self
             .canvas
@@ -69,16 +85,11 @@ impl Desktop {
             .expect("only draw with a returned canvas");
         self.renderer
             .draw(grid, &frame.placement, frame.background, &mut canvas);
-        self.frames.send(Some(canvas)).map_err(|_| shell::LOST)?;
-        // SAFETY: the worker created its message queue before Attached. No
-        // pointers or resources are passed through the OS message queue.
-        if unsafe { PostThreadMessageW(self.thread_id, WM_APP, 0, 0) } == 0 {
-            return Err(shell::LOST);
-        }
-        Ok(())
+        self.pump.send(Some(canvas))
     }
 }
 
+#[cfg(windows)]
 pub fn run(mut host: Box<dyn Host>) -> Result<(), Error> {
     let (send, events) = mpsc::channel();
     let wake = send.clone();
@@ -97,6 +108,16 @@ pub fn run(mut host: Box<dyn Host>) -> Result<(), Error> {
             });
         })
         .map_err(|e| Error::Failed(format!("can't start desktop thread: {e}")))?;
+    serve(&mut *host, events);
+    // Never hold shutdown hostage to a hung shell. Windows destroys the
+    // thread's windows on process exit even if it can't pump messages.
+    if stopped.recv_timeout(Duration::from_millis(250)).is_ok() {
+        let _ = worker.join();
+    }
+    Ok(())
+}
+
+fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
     let mut desktop: Option<Desktop> = None;
     let mut probe_deadline = Some(Instant::now() + Duration::from_secs(3));
     while !host.should_quit() {
@@ -119,7 +140,7 @@ pub fn run(mut host: Box<dyn Host>) -> Result<(), Error> {
                         probe_deadline = None;
                         continue;
                     };
-                    if let Err(message) = d.draw(&mut *host, Instant::now()) {
+                    if let Err(message) = d.draw(host, Instant::now()) {
                         Some(Event::Failed(message))
                     } else {
                         continue;
@@ -129,13 +150,12 @@ pub fn run(mut host: Box<dyn Host>) -> Result<(), Error> {
         };
         match event {
             Some(Event::Wake) => host.woken(),
-            Some(Event::Attached(screen, thread_id, frames)) => {
+            Some(Event::Attached(screen, pump)) => {
                 probe_deadline = None;
                 host.screen(&screen);
                 host.renderer_changed(PRIMARY, Some(ActiveRenderer::Cpu));
                 desktop = Some(Desktop {
-                    thread_id,
-                    frames,
+                    pump,
                     renderer: Renderer::new(Font::bundled()),
                     canvas: Some(Canvas::new(screen.width, screen.height, PixelFormat::Bgra)),
                     started: None,
@@ -174,15 +194,10 @@ pub fn run(mut host: Box<dyn Host>) -> Result<(), Error> {
                 }
                 break;
             }
-            Some(Event::Quit) | None => break,
+            #[cfg(windows)]
+            Some(Event::Quit) => break,
+            None => break,
             _ => {}
         }
     }
-    drop(desktop);
-    // Never hold shutdown hostage to a hung shell. Windows destroys the
-    // thread's windows on process exit even if it can't pump messages.
-    if stopped.recv_timeout(Duration::from_millis(250)).is_ok() {
-        let _ = worker.join();
-    }
-    Ok(())
 }

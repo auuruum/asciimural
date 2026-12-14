@@ -585,7 +585,7 @@ impl State {
             Err(ShaderError::Shader(e)) => {
                 drop(texture);
                 log::error!("{}: {e}", v.name);
-                self.host.shader_failed(id, &e);
+                self.host.wallpaper_failed(id, &e);
                 self.host.redraw(id);
                 // No frame callback will arrive for the discarded texture.
                 v.retry_at = Some(now);
@@ -663,7 +663,7 @@ impl State {
                     Err(e) => {
                         let name = v.name.clone();
                         log::error!("{name}: {e}");
-                        self.host.shader_failed(id, &e);
+                        self.host.wallpaper_failed(id, &e);
                         self.host.redraw(id);
                         v.retry_at = Some(now);
                         return Ok(());

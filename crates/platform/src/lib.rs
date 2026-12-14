@@ -227,9 +227,8 @@ pub trait Host {
     /// The screen shows a shader wallpaper: with `auto` it starts on the
     /// GPU, and on the CPU it runs on the software adapter.
     fn shows_shader(&self, id: ScreenId) -> bool;
-    /// The shader can't run on this screen (no software adapter, or the GPU
-    /// rejected it); show `message` instead.
-    fn shader_failed(&mut self, id: ScreenId, message: &str);
+    /// The wallpaper cannot run on this screen. Show `message` instead.
+    fn wallpaper_failed(&mut self, id: ScreenId, message: &str);
     /// A presentation path was selected, or cleared while it is being replaced.
     fn renderer_changed(&mut self, id: ScreenId, renderer: Option<ActiveRenderer>);
     /// Request a fresh frame, e.g. after changing the presentation path.

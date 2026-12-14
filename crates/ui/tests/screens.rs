@@ -150,6 +150,18 @@ fn library() {
 }
 
 #[test]
+fn desktop_error() {
+    let _gpu = gpu();
+    let mut a = app();
+    a.tab = Tab::Screens;
+    a.remote.status.screens.clear();
+    a.remote.status.desktop_error = Some(
+        "No safe Explorer desktop. Use the standard Windows shell and restart the daemon.".into(),
+    );
+    snapshot(&mut harness(a), "desktop_error");
+}
+
+#[test]
 fn screens() {
     let _gpu = gpu();
     let mut a = app();

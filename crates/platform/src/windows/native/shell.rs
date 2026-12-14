@@ -16,13 +16,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
 use super::super::layout::{self, Kind, Slot, Window};
-use super::{Event, PRIMARY, Screen};
+use super::{Event, PRIMARY, Pump, Screen};
 
-pub(super) const LOST: &str = "Can't verify desktop stacking. Restart Explorer and the daemon.";
+const LOST: &str = "Can't verify desktop stacking. Restart Explorer and the daemon.";
 const UNSUPPORTED: &str =
     "No safe Explorer desktop. Use the standard Windows shell and restart the daemon.";
 const PAINT_FAILED: &str =
     "Can't draw the wallpaper. Check display settings and restart the daemon.";
+// Explorer's undocumented request to prepare a separate wallpaper host.
+const SPAWN_WORKER: u32 = 0x052C;
 const CLASS: *const u16 = w!("asciimural.Wallpaper");
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -80,7 +82,7 @@ impl Explorer {
             }
             if SendMessageTimeoutW(
                 progman,
-                0x052C,
+                SPAWN_WORKER,
                 0xD,
                 1,
                 SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
@@ -251,10 +253,15 @@ impl Surface {
         }
     }
 
+    fn owned(&self) -> bool {
+        // SAFETY: compare IDs without dereferencing a potentially stale handle.
+        unsafe { GetWindowThreadProcessId(self.hwnd, null_mut()) == GetCurrentThreadId() }
+    }
+
     fn verify(&self) -> Result<()> {
         // SAFETY: reject destroyed or recycled windows before presentation.
         unsafe {
-            if GetWindowThreadProcessId(self.hwnd, null_mut()) != GetCurrentThreadId()
+            if !self.owned()
                 || GetAncestor(self.hwnd, GA_PARENT) != self.slot.parent as HWND
                 || (self.visible && IsWindowVisible(self.hwnd) == 0)
                 || !self
@@ -333,7 +340,7 @@ impl Drop for Surface {
     fn drop(&mut self) {
         // SAFETY: only touch our own child, not a recycled foreign handle.
         unsafe {
-            if GetWindowThreadProcessId(self.hwnd, null_mut()) == GetCurrentThreadId() {
+            if self.owned() {
                 ShowWindow(self.hwnd, SW_HIDE);
                 DestroyWindow(self.hwnd);
             }
@@ -367,8 +374,13 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
     };
     let mut surface = Surface::attach(&screen)?;
     let (send, frames) = mpsc::channel();
+    let pump = Pump {
+        frames: send,
+        // SAFETY: this thread already has a queue. Only a wake-up, no pointers.
+        wake: Box::new(move || unsafe { PostThreadMessageW(thread_id, WM_APP, 0, 0) != 0 }),
+    };
     events
-        .send(Event::Attached(screen, thread_id, send))
+        .send(Event::Attached(screen, pump))
         .map_err(|_| LOST)?;
     let mut checked = Instant::now();
     loop {

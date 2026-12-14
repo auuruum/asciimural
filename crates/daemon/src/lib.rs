@@ -511,7 +511,7 @@ impl Host for Daemon {
             .is_some_and(|v| v.shader_cells().is_some())
     }
 
-    fn shader_failed(&mut self, id: ScreenId, message: &str) {
+    fn wallpaper_failed(&mut self, id: ScreenId, message: &str) {
         let Some(view) = self.view_mut(id) else {
             return;
         };
