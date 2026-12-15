@@ -20,6 +20,7 @@ pub use asciimural_shader::ShaderFrame;
 pub mod gnome;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod hyprland;
+pub mod login;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod notify;
