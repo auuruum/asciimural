@@ -35,6 +35,15 @@ fn exercise(shell: &str, script: &str, args: &[&str], bom: bool) {
         .current_dir(&dir)
         .env("MURAL_EXE", &exe)
         .env("PROJECT", "waves café 日本")
+        // macOS has Metal hardware, not a software compute adapter.
+        .env(
+            "CHECK_ADAPTER",
+            if cfg!(target_os = "macos") {
+                "any"
+            } else {
+                "software"
+            },
+        )
         .env("ASCIIMURAL_RUNTIME_DIR", dir.join("ipc"))
         .stdout(log.try_clone().unwrap())
         .stderr(log)
@@ -60,7 +69,13 @@ fn exercise(shell: &str, script: &str, args: &[&str], bom: bool) {
     let report: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
     assert_eq!(report["check"], 1);
-    assert_ne!(report["verdict"], "invalid", "{report}");
+    assert!(
+        matches!(report["verdict"].as_str(), Some("ok" | "over budget")),
+        "{report}"
+    );
+    assert_eq!(report["kind"], "shader");
+    assert_eq!(report["name"], "waves café 日本");
+    assert!(report["cost"].is_object(), "{report}");
     let frames = report["frames"].as_array().unwrap();
     assert_eq!(frames.len(), 5);
     for frame in frames {
@@ -100,7 +115,7 @@ test -f "$PROJECT.asc"
 cd ..
 "$MURAL_EXE" --version | grep '^asciimural ' > version.txt
 code=0
-"$MURAL_EXE" check "$PROJECT/$PROJECT.asc" --adapter software --json --out frames > report.json 2> check.err || code=$?
+"$MURAL_EXE" check "$PROJECT/$PROJECT.asc" --adapter "$CHECK_ADAPTER" --json --out frames > report.json 2> check.err || code=$?
 test "$code" -eq 0 -o "$code" -eq 2
 code=0
 "$MURAL_EXE" check broken.asc --json > invalid.json 2> invalid.err || code=$?
@@ -117,7 +132,6 @@ test "$code" -eq 1
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn watch_rechecks_after_a_save_and_exits_on_interrupt() {
     struct Watch(std::process::Child);
@@ -127,21 +141,81 @@ fn watch_rechecks_after_a_save_and_exits_on_interrupt() {
             let _ = self.0.wait();
         }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+        // Control events require a shared console. Isolate that console in
+        // a driver process, never detach or signal the test runner's console.
+        if std::env::var_os("ASCIIMURAL_WATCH_CONSOLE_DRIVER").is_none() {
+            let scratch = tempfile::tempdir().unwrap();
+            let path = scratch.path().join("driver.log");
+            let log = std::fs::File::create(&path).unwrap();
+            let mut driver = Watch(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "watch_rechecks_after_a_save_and_exits_on_interrupt",
+                        "--nocapture",
+                    ])
+                    .env("ASCIIMURAL_WATCH_CONSOLE_DRIVER", "1")
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .stdout(log.try_clone().unwrap())
+                    .stderr(log)
+                    .spawn()
+                    .unwrap(),
+            );
+            let deadline = Instant::now() + Duration::from_secs(180);
+            loop {
+                if let Some(status) = driver.0.try_wait().unwrap() {
+                    assert!(
+                        status.success(),
+                        "{}",
+                        std::fs::read_to_string(path).unwrap()
+                    );
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Windows watch console driver timed out"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
     let scratch = tempfile::tempdir().unwrap();
-    let file = scratch.path().join("watch café.asc");
-    let report = scratch.path().join("report.json");
-    std::fs::write(&file, "invalid first save").unwrap();
-    let mut watch = Watch(
+    let project = "watch café 日本";
+    assert!(
         Command::new(env!("CARGO_BIN_EXE_asciimural"))
-            .args(["check", file.to_str().unwrap(), "--watch", "--json"])
+            .current_dir(scratch.path())
             .env("ASCIIMURAL_RUNTIME_DIR", scratch.path().join("ipc"))
-            .stdout(std::fs::File::create(&report).unwrap())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
+            .args(["new", project])
+            .output()
+            .unwrap()
+            .status
+            .success()
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    for count in 1..=2 {
+    let file = scratch.path().join(project).join(format!("{project}.asc"));
+    let original = std::fs::read_to_string(&file).unwrap();
+    let report = scratch.path().join("report.json");
+    let errors = scratch.path().join("watch.err");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_asciimural"));
+    command
+        .arg("check")
+        .arg(&file)
+        .args(["--watch", "--json", "--adapter", "any", "--out"])
+        .arg(scratch.path().join("frames"))
+        .env("ASCIIMURAL_RUNTIME_DIR", scratch.path().join("ipc"))
+        .stdout(std::fs::File::create(&report).unwrap())
+        .stderr(std::fs::File::create(&errors).unwrap());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+    }
+    let mut watch = Watch(command.spawn().unwrap());
+    for count in 1..=3 {
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let text = std::fs::read_to_string(&report).unwrap();
             let reports: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&text)
@@ -149,7 +223,20 @@ fn watch_rechecks_after_a_save_and_exits_on_interrupt() {
                 .filter_map(Result::ok)
                 .collect();
             if reports.len() >= count {
-                assert_eq!(reports[count - 1]["verdict"], "invalid");
+                let checked = &reports[count - 1];
+                if count == 2 {
+                    assert_eq!(checked["verdict"], "invalid", "{checked}");
+                    assert!(checked["errors"][0].as_str().unwrap().contains("unknown"));
+                    assert_eq!(checked["frames"], serde_json::json!([]));
+                } else {
+                    assert!(
+                        matches!(checked["verdict"].as_str(), Some("ok" | "over budget")),
+                        "{checked}"
+                    );
+                    assert_eq!(checked["kind"], "shader");
+                    assert_eq!(checked["frames"].as_array().unwrap().len(), 5);
+                    assert!(checked["cost"].is_object());
+                }
                 break;
             }
             assert!(watch.0.try_wait().unwrap().is_none());
@@ -160,9 +247,12 @@ fn watch_rechecks_after_a_save_and_exits_on_interrupt() {
             std::thread::sleep(Duration::from_millis(20));
         }
         if count == 1 {
-            std::fs::write(&file, "invalid second save with different content").unwrap();
+            std::fs::write(&file, original.replace("return draw(", "return unknown(")).unwrap();
+        } else if count == 2 {
+            std::fs::write(&file, format!("{original}\n// restored save\n")).unwrap();
         }
     }
+    #[cfg(unix)]
     assert!(
         Command::new("kill")
             .args(["-INT", &watch.0.id().to_string()])
@@ -170,12 +260,29 @@ fn watch_rechecks_after_a_save_and_exits_on_interrupt() {
             .unwrap()
             .success()
     );
+    #[cfg(windows)]
+    // SAFETY: the live child was created as a new process group in this
+    // driver's console. CTRL_BREAK targets only that group, not the runner.
+    // https://learn.microsoft.com/windows/console/generateconsolectrlevent
+    assert_ne!(
+        unsafe {
+            windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent(
+                windows_sys::Win32::System::Console::CTRL_BREAK_EVENT,
+                watch.0.id(),
+            )
+        },
+        0
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = watch.0.try_wait().unwrap() {
             assert!(!status.success());
             break;
         }
-        assert!(Instant::now() < deadline, "watch ignored SIGINT");
+        assert!(
+            Instant::now() < deadline,
+            "watch ignored console interruption"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -194,7 +301,7 @@ if not exist "%PROJECT%.asc" exit /b 11
 cd ..
 "%MURAL_EXE%" --version | findstr /b asciimural > version.txt
 if errorlevel 1 exit /b 12
-"%MURAL_EXE%" check "%PROJECT%/%PROJECT%.asc" --adapter software --json --out frames > report.json 2> check.err
+"%MURAL_EXE%" check "%PROJECT%/%PROJECT%.asc" --adapter "%CHECK_ADAPTER%" --json --out frames > report.json 2> check.err
 if errorlevel 3 exit /b 13
 if errorlevel 2 goto valid
 if errorlevel 1 exit /b 14
@@ -232,7 +339,7 @@ $version = & $env:MURAL_EXE --version | Select-String '^asciimural '
 if (-not $version) { exit 12 }
 # PowerShell 5.1 transcodes > to UTF-16. Read its redirected JSON through
 # the shell and export UTF-8 for the cross-platform contract assertions.
-& $env:MURAL_EXE check "${env:PROJECT}/${env:PROJECT}.asc" --adapter software --json --out frames 2> check.err | Set-Content -Encoding UTF8 ps-report.json
+& $env:MURAL_EXE check "${env:PROJECT}/${env:PROJECT}.asc" --adapter $env:CHECK_ADAPTER --json --out frames 2> check.err | Set-Content -Encoding UTF8 ps-report.json
 if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { exit 13 }
 $report = Get-Content -Raw ps-report.json | ConvertFrom-Json
 [IO.File]::WriteAllText((Join-Path $PWD 'report.json'), ($report | ConvertTo-Json -Depth 20), $utf8)

@@ -6,9 +6,11 @@ use std::process::Command;
 #[test]
 fn build_and_render_without_shipping_the_source() {
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("hello.rs");
-    let packed = dir.path().join("hello.asc");
-    let png = dir.path().join("hello.png");
+    let work = dir.path().join("author café 日本");
+    fs::create_dir(&work).unwrap();
+    let script = work.join("hello café 日本.rs");
+    let packed = work.join("hello café 日本.asc");
+    let png = work.join("hello café 日本.png");
     fs::write(
         &script,
         r#"
@@ -28,24 +30,70 @@ wallpaper!(Hello);
 
     let status = Command::new(env!("CARGO_BIN_EXE_asciimural"))
         .arg("build")
-        .arg(script)
+        .env("ASCIIMURAL_RUNTIME_DIR", work.join("ipc"))
+        .arg(&script)
         .arg("--no-source")
         .status()
         .unwrap();
     assert!(status.success());
     let text = fs::read_to_string(&packed).unwrap();
-    assert!(text.contains("name = \"hello\""));
+    assert!(text.contains("name = \"hello café 日本\""));
     assert!(text.contains("@wasm\n"));
     assert!(!text.contains("@source"));
 
     let status = Command::new(env!("CARGO_BIN_EXE_asciimural"))
         .arg("render")
-        .arg(packed)
+        .env("ASCIIMURAL_RUNTIME_DIR", work.join("ipc"))
+        .arg(&packed)
         .arg("--out")
         .arg(&png)
         .args(["--size", "128x72"])
         .status()
         .unwrap();
     assert!(status.success());
-    assert!(fs::read(png).unwrap().starts_with(b"\x89PNG"));
+    let decoder = png::Decoder::new(std::io::BufReader::new(fs::File::open(&png).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    assert_eq!((reader.info().width, reader.info().height), (128, 72));
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut pixels).unwrap();
+
+    let sources = work.join("with sources café 日本.asc");
+    let output = Command::new(env!("CARGO_BIN_EXE_asciimural"))
+        .env("ASCIIMURAL_RUNTIME_DIR", work.join("ipc"))
+        .arg("build")
+        .arg(&script)
+        .arg("--out")
+        .arg(&sources)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = fs::read_to_string(&sources).unwrap();
+    assert!(text.contains("@source Cargo.toml\n"));
+    assert!(text.contains("@source src/lib.rs\n"));
+    assert!(text.contains("wallpaper!(Hello)"));
+    // Both modules remain usable after the author's source has gone away.
+    fs::remove_file(script).unwrap();
+    for file in [packed, sources] {
+        let output = Command::new(env!("CARGO_BIN_EXE_asciimural"))
+            .env("ASCIIMURAL_RUNTIME_DIR", work.join("ipc"))
+            .arg("check")
+            .arg(file)
+            .args(["--json", "--out"])
+            .arg(work.join("previews"))
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(matches!(output.status.code(), Some(0 | 2)), "{report}");
+        assert_eq!(report["kind"], "script");
+        assert_eq!(report["frames"].as_array().unwrap().len(), 5);
+        assert!(
+            report["cost"]["script_percent_of_core"]["value"].is_number(),
+            "{report}"
+        );
+    }
+    assert!(!work.join("ipc").exists());
 }

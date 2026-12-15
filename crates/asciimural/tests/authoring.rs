@@ -1,4 +1,5 @@
-//! Public CLI contracts that don't need a running desktop or adapter.
+//! Offline public CLI contracts. Shader authoring needs a compute adapter,
+//! but never a running daemon or desktop.
 
 use std::process::Command;
 
@@ -24,8 +25,135 @@ fn new_check_and_install_work_offline() {
         std::fs::read(tmp.path().join("skills").join(skill)).unwrap(),
         run(&["skill", "install", "--print"]).stdout
     );
+    let agents = std::fs::read_to_string(tmp.path().join("waves/AGENTS.md")).unwrap();
+    assert!(
+        agents.contains("asciimural check waves.asc --json"),
+        "{agents}"
+    );
+    assert!(!agents.contains("{{"), "unexpanded project instructions");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("waves/CLAUDE.md")).unwrap(),
+        "@AGENTS.md\n"
+    );
+    for asset in [
+        "SKILL.md",
+        "references/shader-api.md",
+        "references/asc-format.md",
+        "references/script-abi.md",
+        "references/performance.md",
+        "gallery/plasma.asc",
+        "gallery/rain.asc",
+        "gallery/stars.asc",
+        "gallery/tunnel.asc",
+        "gallery/fire.asc",
+        "gallery/planet.asc",
+        "gallery/life.asc",
+        "gallery/ripples.asc",
+    ] {
+        let installed =
+            std::fs::read(tmp.path().join("skills/asciimural-wallpaper").join(asset)).unwrap();
+        assert!(!installed.is_empty(), "{asset}");
+        for local in [".agents", ".claude"] {
+            assert_eq!(
+                std::fs::read(
+                    tmp.path()
+                        .join("waves")
+                        .join(local)
+                        .join("skills/asciimural-wallpaper")
+                        .join(asset)
+                )
+                .unwrap(),
+                installed,
+                "local skill differs from installed skill: {asset}",
+            );
+        }
+    }
     let path = tmp.path().join("waves/waves.asc");
     let text = std::fs::read_to_string(&path).unwrap();
+    // Check exactly what `new` produced, before making any authoring edits.
+    let ok = run(&[
+        "check",
+        "waves/waves.asc",
+        "--adapter",
+        "any",
+        "--json",
+        "--out",
+        "photos",
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert!(matches!(ok.status.code(), Some(0 | 2)), "{report}");
+    assert_eq!(report["kind"], "shader");
+    assert_eq!(report["name"], "waves");
+    assert_eq!(report["errors"], serde_json::json!([]));
+    assert_eq!(report["warnings"], serde_json::json!([]));
+    assert_eq!(report["cost"]["screen"], serde_json::json!([1920, 1080]));
+    assert_eq!(report["cost"]["character_size"], 12.0);
+    assert_eq!(report["cost"]["fps"], 30.0);
+    // ADR 0024: 2 ms on hardware, 5% of one core on software.
+    let measured: Vec<_> = [("gpu_ms_per_frame", 2.0), ("software_percent_of_core", 5.0)]
+        .into_iter()
+        .filter_map(|(key, budget)| report["cost"][key].as_object().map(|m| (m, budget)))
+        .collect();
+    assert!(!measured.is_empty(), "no adapter measured: {report}");
+    for (measure, budget) in &measured {
+        assert!(!measure["on"].as_str().unwrap().is_empty());
+        let value = measure["value"].as_f64().unwrap();
+        assert!(value >= 0.0);
+        assert_eq!(measure["budget"], *budget);
+        assert_eq!(measure["ok"], value <= *budget);
+    }
+    let within_budget = measured
+        .iter()
+        .all(|(m, budget)| m["value"].as_f64().unwrap() <= *budget);
+    assert_eq!(ok.status.code(), Some(if within_budget { 0 } else { 2 }));
+    assert_eq!(
+        report["verdict"],
+        if within_budget { "ok" } else { "over budget" }
+    );
+    assert_eq!(report["ok"], within_budget);
+    let frames = report["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 5);
+    for (frame, (name, time)) in frames.iter().zip([
+        ("t0", 0.0),
+        ("t2", 2.0),
+        ("t5", 5.0),
+        ("mouse", 2.0),
+        ("click", 2.3),
+    ]) {
+        assert_eq!(frame["time"], time);
+        assert_eq!(
+            frame["path"],
+            format!("photos/{name}.png").replace('/', std::path::MAIN_SEPARATOR_STR)
+        );
+        assert_png(
+            &tmp.path().join(frame["path"].as_str().unwrap()),
+            (1280, 720),
+        );
+    }
+    assert!(frames[0]["cursor"].is_null());
+    assert_eq!(frames[3]["cursor"], serde_json::json!([640.0, 360.0]));
+    assert!(frames[4]["click_age"].as_f64().unwrap() > 0.0);
+    let render = run(&[
+        "render",
+        "waves/waves.asc",
+        "--adapter",
+        "any",
+        "--out",
+        "still.png",
+        "--size",
+        "320x180",
+        "--time",
+        "2",
+        "--cursor",
+        "160,90",
+    ]);
+    assert!(
+        render.status.success(),
+        "{}",
+        String::from_utf8_lossy(&render.stderr)
+    );
+    assert_png(&tmp.path().join("still.png"), (320, 180));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     std::fs::write(&path, text.replace("return draw(", "return unknown(")).unwrap();
     let bad = run(&["check", "waves/waves.asc", "--json"]);
     assert_eq!(bad.status.code(), Some(1));
@@ -35,16 +163,25 @@ fn new_check_and_install_work_offline() {
     assert!(report["errors"][0].as_str().unwrap().contains("unknown"));
     assert_eq!(report["frames"], serde_json::json!([]));
 
-    std::fs::write(&path, include_str!("../../../examples/moon.asc")).unwrap();
-    let ok = run(&["check", "waves/waves.asc", "--json", "--out", "photos"]);
-    assert!(ok.status.success());
-    let report: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
-    assert_eq!(report["verdict"], "ok");
-    let frames = report["frames"].as_array().unwrap();
-    assert_eq!(frames.len(), 5);
-    for frame in frames {
-        assert!(tmp.path().join(frame["path"].as_str().unwrap()).is_file());
-    }
+    assert!(
+        !tmp.path().join("ipc").exists(),
+        "offline authoring must not bind IPC"
+    );
+}
+
+fn assert_png(path: &std::path::Path, size: (u32, u32)) {
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    assert_eq!((reader.info().width, reader.info().height), size);
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let output = reader.next_frame(&mut pixels).unwrap();
+    let pixel_bytes = output.line_size / size.0 as usize;
+    assert!(
+        pixels[..output.buffer_size()]
+            .chunks_exact(pixel_bytes)
+            .any(|pixel| pixel != &pixels[..pixel_bytes]),
+        "uniform preview"
+    );
 }
 
 #[test]
