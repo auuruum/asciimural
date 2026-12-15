@@ -97,6 +97,15 @@ submissions over a trailing two-second window, sampled in 250 ms buckets;
 skipped duplicate frames don't count. FPS reads zero while drawing is
 paused and drops to zero when a static/idle screen stops presenting.
 
+Two additive screen fields in v3 also travel in screen events. `primary`
+(default false) designates the OS primary screen, first in a snapshot.
+Clients following events should prefer it over insertion order. If absent
+on all screens, use the first connected screen. An `assignment_warning`
+string (default absent) means `name` is a temporary label, not a settings
+key. Use defaults, show the warning, and do not target the label with
+`set` (returns `unknown_screen`). Global `set` and `next` retain disconnected
+Windows output assignments, including those hidden by mirroring.
+
 Version 2 adds `wallpaper.kind` (`static`, `frames`, `script`, `shader`, or
 `null` on error), `wallpaper.warning` (diagnostic string or `null`), and
 `screen.heavy` (`null` or `{reason, detail}`). Reasons: `software_no_gpu`,

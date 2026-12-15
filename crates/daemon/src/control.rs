@@ -148,7 +148,7 @@ impl Control {
     }
 
     fn prepare(&mut self, screen: Screen) -> View {
-        let settings = self.settings.config.screen(&screen.name);
+        let settings = self.settings.config.screen(screen.settings_key());
         let spec = &settings.wallpaper;
         let loaded = match self.cache.get(spec) {
             Some(loaded) => loaded.clone(),
@@ -241,7 +241,7 @@ impl Control {
         let screens: Vec<_> = self
             .screens
             .values()
-            .filter(|screen| pick(screen, &config.screen(&screen.name).wallpaper))
+            .filter(|screen| pick(screen, &config.screen(screen.settings_key()).wallpaper))
             .cloned()
             .collect();
         screens
@@ -257,7 +257,7 @@ impl Control {
         let selected: BTreeSet<String> = self
             .screens
             .values()
-            .map(|s| config.screen(&s.name).wallpaper)
+            .map(|s| config.screen(s.settings_key()).wallpaper)
             .collect();
         self.good.retain(|spec, _| selected.contains(spec));
         self.held.retain(|spec, _| selected.contains(spec));
@@ -283,7 +283,7 @@ impl Control {
         let specs: BTreeSet<String> = self
             .screens
             .values()
-            .map(|s| config.screen(&s.name).wallpaper)
+            .map(|s| config.screen(s.settings_key()).wallpaper)
             .filter(|spec| {
                 settings::wallpaper_path(spec)
                     .ok()
@@ -409,13 +409,20 @@ impl Control {
         screen: Option<&str>,
         checked: Option<&str>,
     ) -> Result<bool, Failure> {
-        if let Some(name) = screen
-            && (name == "default" || !self.screens.values().any(|screen| screen.name == name))
-        {
-            return Err(Failure::new(
-                ErrorCode::UnknownScreen,
-                format!("no connected screen named {name:?}; use `asciimural status`"),
-            ));
+        if let Some(name) = screen {
+            let Some(output) = self
+                .screens
+                .values()
+                .find(|s| s.name == name && name != "default")
+            else {
+                return Err(Failure::new(
+                    ErrorCode::UnknownScreen,
+                    format!("no connected screen named {name:?}; use `asciimural status`"),
+                ));
+            };
+            if let Some(reason) = &output.assignment_warning {
+                return Err(Failure::new(ErrorCode::UnknownScreen, reason.clone()));
+            }
         }
         let before = self.settings.editable()?;
         let only_target = before == self.settings.text && self.settings.disk_error.is_none();
@@ -459,8 +466,12 @@ impl Control {
         let loaded = Arc::new(loaded);
         self.good.insert(spec.clone(), loaded.clone());
         self.held.remove(&spec);
-        self.settings
-            .save(before, settings::set_wallpaper(before, &spec, screen)?)?;
+        self.settings.save(
+            before,
+            settings::set_wallpaper(before, &spec, screen, |name| {
+                self.screens.values().any(|s| s.name == name)
+            })?,
+        )?;
         self.cache.clear();
         self.cache.insert(spec, Ok(loaded));
         Ok(())

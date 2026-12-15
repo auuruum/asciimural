@@ -124,7 +124,7 @@ fn run_in(profile: Profile, request: Request) -> Result<(), BoxError> {
                 if let Some(h) = screen.heavy {
                     println!("  heavy: {}", h.detail.escape_debug());
                 }
-                if let Some(w) = warning {
+                for w in screen.assignment_warning.into_iter().chain(warning) {
                     println!("  warning: {}", w.escape_debug());
                 }
             }

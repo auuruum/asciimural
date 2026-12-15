@@ -218,6 +218,12 @@ pub struct ScreenArea {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ScreenStatus {
+    /// Set only when the desktop designates a primary display.
+    #[serde(default)]
+    pub primary: bool,
+    /// A temporary label, not a settings key. Only defaults can be used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_warning: Option<String>,
     pub id: u32,
     pub name: String,
     pub description: String,

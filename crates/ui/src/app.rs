@@ -92,9 +92,13 @@ impl App {
         self.remote.entry(spec)
     }
 
-    /// The first screen, which counts as the primary one.
+    /// A primary change can arrive via screen events in any order.
     pub fn primary(&self) -> Option<&ScreenStatus> {
-        self.remote.status.screens.first()
+        let screens = &self.remote.status.screens;
+        screens
+            .iter()
+            .find(|s| s.primary)
+            .or_else(|| screens.first())
     }
 
     pub fn screen_named(&self, name: &str) -> Option<&ScreenStatus> {
@@ -104,7 +108,7 @@ impl App {
     /// Follow the assignment, not the last presented frame. While this app
     /// is fullscreen, the desktop behind it may never get another frame.
     pub fn showing(&self, screen: &ScreenStatus) -> String {
-        self.remote.config.screen(&screen.name).wallpaper
+        self.remote.look(screen).wallpaper
     }
 
     /// Names of the screens assigned `spec`.
@@ -163,7 +167,7 @@ impl App {
             .as_ref()
             .is_none_or(|n| !screens.iter().any(|s| &s.name == n))
         {
-            self.screen = screens.first().map(|s| s.name.clone());
+            self.screen = self.primary().map(|s| s.name.clone());
         }
     }
 

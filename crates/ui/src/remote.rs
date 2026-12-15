@@ -111,13 +111,15 @@ impl Command {
         matches!(self, Self::Edit(_) | Self::Request(Request::Set { .. }))
     }
 
-    fn patch(&self, text: &str) -> Result<String, String> {
+    fn patch(&self, text: &str, status: &Status) -> Result<String, String> {
         match self {
             Self::Edit(e) => edit::apply(text, e),
             Self::Request(Request::Set {
                 wallpaper, screen, ..
-            }) => asciimural_daemon::set_wallpaper(text, wallpaper, screen.as_deref())
-                .map_err(|e| e.to_string()),
+            }) => asciimural_daemon::set_wallpaper(text, wallpaper, screen.as_deref(), |name| {
+                status.screens.iter().any(|s| s.name == name)
+            })
+            .map_err(|e| e.to_string()),
             _ => unreachable!("only settings edits are queued for replay"),
         }
     }
@@ -308,12 +310,23 @@ impl Remote {
         })
     }
 
+    pub(crate) fn look(
+        &self,
+        screen: &asciimural_ipc::ScreenStatus,
+    ) -> asciimural_core::config::ScreenConfig {
+        if screen.assignment_warning.is_some() {
+            self.config.default_screen.clone()
+        } else {
+            self.config.screen(&screen.name)
+        }
+    }
+
     fn sync_previews(&mut self) {
         let assigned: HashSet<_> = self
             .status
             .screens
             .iter()
-            .map(|s| self.config.screen(&s.name).wallpaper)
+            .map(|s| self.look(s).wallpaper)
             .collect();
         let presented = |spec: &str| {
             self.status
@@ -351,7 +364,7 @@ impl Remote {
     fn replay(&mut self) {
         let mut text = self.confirmed.clone();
         for edit in &self.pending {
-            if let Ok(next) = edit.patch(&text) {
+            if let Ok(next) = edit.patch(&text, &self.status) {
                 text = next;
             }
         }
@@ -371,7 +384,7 @@ impl Remote {
         };
         match result {
             Ok(()) => {
-                if let Ok(text) = edit.patch(&self.confirmed) {
+                if let Ok(text) = edit.patch(&self.confirmed, &self.status) {
                     self.confirmed = text;
                 }
             }
@@ -418,7 +431,7 @@ impl Remote {
     pub fn send(&mut self, command: Command) {
         self.notice = None;
         let patch = if command.edits_settings() {
-            match command.patch(&self.settings) {
+            match command.patch(&self.settings, &self.status) {
                 Ok(text) => Some(text),
                 Err(message) => {
                     self.notice = Some(message);
@@ -602,7 +615,8 @@ fn worker(
                     // A host probe can finish after we subscribed, without
                     // ever producing a screen event. Refresh only while pending.
                     let mut probe = tokio::time::interval(RETRY);
-                    let mut probing = cfg!(windows) && status.screens.is_empty() && status.desktop_error.is_none();
+                    let mut connected = status.screens.len();
+                    let mut probing = cfg!(windows) && connected == 0 && status.desktop_error.is_none();
                     notify.send(Update::Status(status.clone()));
                     for w in status.screens.into_iter().filter_map(|s| s.wallpaper) {
                         active(endpoint, &loader, w).await;
@@ -629,8 +643,14 @@ fn worker(
                                 }
                                 Ok(event) => {
                                     match &event {
-                                        Event::ScreenAdded { .. } => probing = false,
-                                        Event::ScreenRemoved { .. } if cfg!(windows) => probing = true,
+                                        Event::ScreenAdded { .. } => {
+                                            connected += 1;
+                                            probing = false;
+                                        }
+                                        Event::ScreenRemoved { .. } => {
+                                            connected = connected.saturating_sub(1);
+                                            probing = cfg!(windows) && connected == 0;
+                                        }
                                         _ => {}
                                     }
                                     if matches!(event, Event::SettingsChanged { .. }) {
@@ -1043,6 +1063,8 @@ mod tests {
         remote.link = Link::Up;
         remote.status.paused = true;
         remote.status.screens.push(asciimural_ipc::ScreenStatus {
+            primary: false,
+            assignment_warning: None,
             id: 1,
             name: "DP-1".into(),
             description: String::new(),
@@ -1061,7 +1083,8 @@ mod tests {
         let (commands, mut queue) = tokio_mpsc::unbounded_channel();
         remote.tx = Some(commands);
         let assign = |spec: &str| {
-            let toml = asciimural_daemon::set_wallpaper(Config::STARTER, spec, Some("DP-1"));
+            let toml =
+                asciimural_daemon::set_wallpaper(Config::STARTER, spec, Some("DP-1"), |_| true);
             tx.send(Update::Settings {
                 toml: toml.unwrap(),
                 disk_error: None,

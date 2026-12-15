@@ -270,7 +270,7 @@ impl Daemon {
         let Some(output) = self.outputs.get_mut(&id) else {
             return;
         };
-        let mode = self.config.renderer_for(&output.screen.name);
+        let mode = self.config.renderer_for(output.screen.settings_key());
         if let Some(view) = output.view.as_mut()
             && let Some(cells) = view.shader_cells()
             && !view.wallpaper.is_error()
@@ -517,7 +517,7 @@ impl Host for Daemon {
 
     fn renderer_mode(&self, id: ScreenId) -> RendererMode {
         match self.outputs.get(&id) {
-            Some(o) => self.config.renderer_for(&o.screen.name),
+            Some(o) => self.config.renderer_for(o.screen.settings_key()),
             None => self.config.renderer,
         }
     }

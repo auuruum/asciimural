@@ -755,6 +755,8 @@ mod tests {
 
     fn screen() -> Screen {
         Screen {
+            primary: false,
+            assignment_warning: None,
             id: 1,
             name: "DP-1".into(),
             description: String::new(),
