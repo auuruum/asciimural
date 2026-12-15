@@ -112,7 +112,10 @@ impl Desktop {
 impl Drop for Desktop {
     fn drop(&mut self) {
         let _ = self.send.send(DesktopEvent::Quit);
-        self.thread.take().unwrap().join().unwrap();
+        let joined = self.thread.take().unwrap().join();
+        if !thread::panicking() {
+            joined.unwrap();
+        }
         self.server.take();
     }
 }
@@ -662,7 +665,7 @@ async fn static_cpu_screen_sleeps_until_invalidated() {
     });
     desktop.draw(1, 1).await;
     desktop.call(|host| {
-        let now = Instant::now();
+        let now = Instant::now() + Duration::from_secs(1);
         assert_eq!(host.next_frame(1, now), None);
         host.redraw(1);
         assert_eq!(host.next_frame(1, now), Some(now));
@@ -678,7 +681,132 @@ async fn static_cpu_screen_sleeps_until_invalidated() {
                 ..Default::default()
             },
         );
-        assert_eq!(host.next_frame(1, now + Duration::from_secs(60)), None);
+        let moved = now + Duration::from_secs(1);
+        host.pointer(1, PointerEvent::Moved { x: 100.0, y: 80.0 }, moved);
+        assert_eq!(host.next_frame(1, moved), Some(moved));
+        host.frame(1, moved + Duration::from_secs(1)).unwrap();
+        let left = moved + Duration::from_secs(2);
+        host.pointer(1, PointerEvent::Left, left);
+        let settled = left + Duration::from_secs(2);
+        host.frame(1, settled).unwrap();
+        assert_eq!(host.next_frame(1, settled), None);
+    });
+}
+
+#[tokio::test]
+async fn cpu_playback_matches_frame_goldens() {
+    use asciimural_render_cpu::{Canvas, PixelFormat, Renderer};
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        "renderer = 'cpu'\n[screens.default]\nwallpaper = 'fire'\nfit = 'fit'\neffects = []\n",
+    )
+    .unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| {
+        host.screen(&Screen {
+            width: 640,
+            height: 360,
+            ..screen(1)
+        })
+    });
+    desktop.draw(1, 1).await;
+    desktop.call(|host| {
+        let mut renderer = Renderer::new(Font::bundled());
+        let mut canvas = Canvas::new(640, 360, PixelFormat::Bgra);
+        for (elapsed, reference) in [
+            (
+                Duration::ZERO,
+                &include_bytes!("../../render-cpu/tests/golden/fire-t0.png")[..],
+            ),
+            (
+                Duration::from_millis(1300),
+                &include_bytes!("../../render-cpu/tests/golden/fire-t1.3.png")[..],
+            ),
+        ] {
+            let frame = host.frame(1, host.start + elapsed).unwrap();
+            let asciimural_platform::Picture::Grid(grid) = frame.picture else {
+                panic!("expected a CPU grid")
+            };
+            renderer.draw(grid, &frame.placement, frame.background, &mut canvas);
+            let mut reader = png::Decoder::new(std::io::Cursor::new(reference))
+                .read_info()
+                .unwrap();
+            let mut expected = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut expected).unwrap();
+            assert_eq!(
+                (info.width, info.height, info.color_type),
+                (640, 360, png::ColorType::Rgba)
+            );
+            let actual = canvas.to_rgba();
+            let bad = actual
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(expected.as_chunks::<4>().0)
+                .filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 2))
+                .count();
+            assert!(
+                bad as f64 / (640.0 * 360.0) <= 0.002,
+                "{bad} pixels differ from the CPU reference at {elapsed:?}"
+            );
+        }
+    });
+}
+
+#[tokio::test]
+async fn resuming_playback_keeps_coverage_and_caps_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        "renderer = 'cpu'\n[playback]\nfps_cap = 8\n[screens.default]\nwallpaper = 'fire'\nfps = 60\neffects = []\n[screens.DP-2]\nfps = 2\n",
+    )
+    .unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| {
+        host.screen(&screen(1));
+        host.screen(&screen(2));
+    });
+    desktop.draw(1, 1).await;
+    desktop.draw(2, 1).await;
+    let at = desktop.call(|host| {
+        let at = host.start + Duration::from_secs(1);
+        for id in [1, 2] {
+            host.frame(id, at).unwrap();
+        }
+        assert_eq!(
+            host.next_frame(1, at),
+            Some(at + Duration::from_millis(125))
+        );
+        assert_eq!(
+            host.next_frame(2, at),
+            Some(at + Duration::from_millis(500))
+        );
+        host.covered(2, true);
+        at
+    });
+    let mut client = desktop.connect().await;
+    ok(&mut client, Request::Pause).await;
+    assert!(status(&mut client).await.paused);
+    desktop.call(move |host| {
+        host.redraw(1);
+        assert_eq!(host.next_frame(1, at), None);
+        assert_eq!(host.next_frame(2, at), None);
+    });
+    ok(&mut client, Request::Resume).await;
+    assert!(!status(&mut client).await.paused);
+    desktop.call(move |host| {
+        let cap = Duration::from_millis(125);
+        let now = at + Duration::from_millis(20);
+        assert_eq!(host.next_frame(1, now), Some(at + cap));
+        assert_eq!(host.next_frame(2, now), None);
+        let late = at + Duration::from_secs(10);
+        assert!(host.next_frame(1, late).unwrap() <= late);
+        host.frame(1, late).unwrap();
+        assert!(host.next_frame(1, late).unwrap() >= late + cap);
+        host.covered(2, false);
+        assert_eq!(host.next_frame(2, late), Some(late));
     });
 }
 

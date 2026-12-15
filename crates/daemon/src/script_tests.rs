@@ -105,18 +105,26 @@ const COUNT_FRAMES: &str = "
     (i32.store8 (i32.const 1032) (global.get $red))";
 
 #[test]
-fn crash_and_timeout_only_replace_the_failed_screen() {
+fn crash_timeout_and_memory_limit_only_replace_the_failed_screen() {
     let dir = tempfile::tempdir().unwrap();
     let healthy = fixture(dir.path(), "healthy", COUNT_FRAMES, vec![]);
     let crash = fixture(dir.path(), "crash", "unreachable", vec![]);
     let timeout = fixture(dir.path(), "timeout", "(loop $again (br $again))", vec![]);
+    // The exported memory already has one page. Growing by another
+    // 2,048 pages would exceed the 128 MiB playback limit.
+    let memory = fixture(
+        dir.path(),
+        "memory",
+        "(drop (memory.grow (i32.const 2048)))",
+        vec![],
+    );
     let config = Config::parse(&format!(
-        "[screens.default]\nwallpaper = {}\nfps = 20\neffects = []\n[screens.DP-1]\nwallpaper = {}\n[screens.DP-2]\nwallpaper = {}\n",
-        toml_path(&healthy), toml_path(&crash), toml_path(&timeout),
+        "renderer = 'cpu'\n[screens.default]\nwallpaper = {}\nfps = 20\neffects = []\n[screens.DP-1]\nwallpaper = {}\n[screens.DP-2]\nwallpaper = {}\n[screens.DP-3]\nwallpaper = {}\n",
+        toml_path(&healthy), toml_path(&crash), toml_path(&timeout), toml_path(&memory),
     )).unwrap().config;
-    let mut daemon = with_screens(dir.path(), config, 1..=4);
+    let mut daemon = with_screens(dir.path(), config, 1..=5);
     let at = Instant::now();
-    for id in 1..=2 {
+    for id in 1..=3 {
         let pixels = draw(&mut daemon, id, at);
         assert!(
             pixels
@@ -139,19 +147,29 @@ fn crash_and_timeout_only_replace_the_failed_screen() {
             "failed scripts must not restart"
         );
     }
-    let first = draw(&mut daemon, 3, at);
+    let status = daemon.live.status();
+    let memory_warning = status.screens[2]
+        .wallpaper
+        .as_ref()
+        .unwrap()
+        .warning
+        .as_deref()
+        .unwrap();
+    assert!(memory_warning.contains("128 MiB"), "{memory_warning}");
+    let first = draw(&mut daemon, 4, at);
     assert_eq!(
         first,
-        draw(&mut daemon, 4, at),
+        draw(&mut daemon, 5, at),
         "screens start with independent state"
     );
-    let due = daemon.next_frame(3, at).unwrap();
-    assert_eq!(draw(&mut daemon, 3, at + Duration::from_millis(17)), first);
+    let due = daemon.next_frame(4, at).unwrap();
+    assert_eq!(due, at + Duration::from_millis(50));
+    assert_eq!(draw(&mut daemon, 4, at + Duration::from_millis(17)), first);
     assert_eq!(
-        daemon.next_frame(3, at + Duration::from_millis(17)),
+        daemon.next_frame(4, at + Duration::from_millis(17)),
         Some(due)
     );
-    let second = draw(&mut daemon, 3, at + Duration::from_secs(1));
+    let second = draw(&mut daemon, 4, due);
     assert_ne!(first, second, "the healthy screen kept drawing");
 }
 
