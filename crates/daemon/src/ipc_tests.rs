@@ -814,7 +814,7 @@ async fn resuming_playback_keeps_coverage_and_caps_independent() {
 async fn unavailable_desktop_reports_the_problem_without_stopping_control() {
     let dir = tempfile::tempdir().unwrap();
     let desktop = Desktop::start(dir.path());
-    desktop.call(|host| host.desktop_error("Can't verify Explorer. Restart the daemon."));
+    desktop.call(|host| host.desktop_error(Some("Can't verify Explorer. Restart the daemon.")));
     let mut client = desktop.connect().await;
     ok(&mut client, Request::Pause).await;
     let snapshot = status(&mut client).await;
@@ -822,6 +822,76 @@ async fn unavailable_desktop_reports_the_problem_without_stopping_control() {
     assert_eq!(
         snapshot.desktop_error.as_deref(),
         Some("Can't verify Explorer. Restart the daemon.")
+    );
+}
+
+#[tokio::test]
+async fn desktop_recovery_keeps_pause_and_assignments_on_the_same_ipc_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        "[screens.DP-1]\nwallpaper = 'moon'\n[screens.DP-3]\nwallpaper = 'donut'\n",
+    )
+    .unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| {
+        for id in [1, 2] {
+            host.screen(&screen(id));
+            host.renderer_changed(id, Some(ActiveRenderer::Cpu));
+        }
+    });
+    desktop.draw(1, 2).await;
+    let mut client = desktop.connect().await;
+    let before = status(&mut client).await;
+    assert!(before.screens[0].fps > 0.0);
+    assert_eq!(
+        before.screens[0].wallpaper.as_ref().unwrap().selection,
+        "moon"
+    );
+
+    desktop.call(|host| {
+        host.renderer_changed(1, None);
+        host.renderer_changed(2, None);
+        host.desktop_error(Some("Start Windows Explorer to restore wallpapers."));
+    });
+    let absent = status(&mut client).await;
+    assert_eq!(absent.screens[0].fps, 0.0);
+    assert!(absent.screens.iter().all(|s| s.renderer.is_none()));
+    assert_eq!(
+        absent.desktop_error.as_deref(),
+        Some("Start Windows Explorer to restore wallpapers.")
+    );
+    ok(&mut client, Request::Pause).await;
+    desktop.call(|host| {
+        host.screen_removed(2);
+        host.screen(&screen(3));
+        host.renderer_changed(3, Some(ActiveRenderer::Cpu));
+    });
+    // Adding a screen doesn't prove its neighbour's presentation recovered.
+    assert_eq!(
+        status(&mut client).await.desktop_error,
+        absent.desktop_error
+    );
+    desktop.call(|host| {
+        host.renderer_changed(1, Some(ActiveRenderer::Cpu));
+        host.redraw(1);
+        host.desktop_error(None);
+        assert_eq!(host.next_frame(1, Instant::now()), None);
+    });
+    let recovered = status(&mut client).await;
+    assert!(recovered.paused && recovered.desktop_error.is_none());
+    assert_eq!(
+        recovered.screens.iter().map(|s| s.id).collect::<Vec<_>>(),
+        [1, 3]
+    );
+    assert_eq!(recovered.screens[0].wallpaper, before.screens[0].wallpaper);
+    ok(&mut client, Request::Resume).await;
+    desktop.draw(3, 1).await;
+    let resumed = status(&mut client).await;
+    assert!(!resumed.paused);
+    assert_eq!(
+        resumed.screens[1].wallpaper.as_ref().unwrap().selection,
+        "donut"
     );
 }
 

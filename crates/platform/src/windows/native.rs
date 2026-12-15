@@ -1,6 +1,7 @@
 //! Keep cross-process window operations off the Host thread. Even creating a
 //! child can wait on Explorer. At most one canvas per output is in flight.
 
+mod recovery;
 #[cfg(windows)]
 mod shell;
 #[cfg(test)]
@@ -25,24 +26,33 @@ enum Event {
     Ready(Pump),
     Screen(Screen),
     Removed(ScreenId),
+    Detached(ScreenId),
+    Restored(ScreenId, u64),
     Invalidate(ScreenId),
-    Presented(ScreenId, Canvas),
+    Returned(Submission, bool),
+    DesktopStatus(Option<&'static str>),
     Failed(&'static str),
     #[cfg(windows)]
     Quit,
 }
 
+struct Submission {
+    id: ScreenId,
+    attachment: u64,
+    canvas: Canvas,
+}
+
 struct Pump {
-    frames: mpsc::Sender<Option<(ScreenId, Canvas)>>,
+    frames: mpsc::Sender<Option<Submission>>,
     wake: Box<dyn Fn() -> bool + Send>,
 }
 
 impl Pump {
-    fn send(&self, frame: Option<(ScreenId, Canvas)>) -> Result<(), &'static str> {
+    fn send(&self, frame: Option<Submission>) -> Result<(), &'static str> {
         if self.frames.send(frame).is_ok() && (self.wake)() {
             Ok(())
         } else {
-            Err("Lost the wallpaper window. Restart Explorer and the daemon.")
+            Err("The wallpaper worker stopped. Restart the daemon.")
         }
     }
 }
@@ -54,6 +64,7 @@ impl Drop for Pump {
 }
 
 struct Output {
+    attachment: Option<u64>,
     size: (u32, u32),
     canvas: Option<Canvas>,
     rasterized: Option<Shown>,
@@ -130,7 +141,11 @@ impl Output {
             host.shown(id, now, self.drawn(false));
             return Ok(());
         }
-        pump.send(Some((id, self.canvas.take().unwrap())))
+        pump.send(Some(Submission {
+            id,
+            attachment: self.attachment.unwrap(),
+            canvas: self.canvas.take().unwrap(),
+        }))
     }
 }
 
@@ -171,7 +186,7 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
         let now = Instant::now();
         let next = outputs
             .iter()
-            .filter(|(_, out)| out.canvas.is_some())
+            .filter(|(_, out)| out.attachment.is_some() && out.canvas.is_some())
             .filter_map(|(&id, out)| {
                 host.next_frame(id, now)
                     .map(|time| (out.deadline(time), id))
@@ -187,9 +202,9 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
                 Err(RecvTimeoutError::Disconnected) => None,
                 Err(RecvTimeoutError::Timeout) => {
                     let Some((_, id)) = next else {
-                        host.desktop_error(
-                            "Explorer isn't responding. Restart Explorer and the daemon.",
-                        );
+                        host.desktop_error(Some(
+                            "Explorer isn't responding. Restart Windows Explorer to restore wallpapers.",
+                        ));
                         probe_deadline = None;
                         continue;
                     };
@@ -213,6 +228,7 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
                 let out = outputs.entry(screen.id).or_insert_with(|| {
                     host.renderer_changed(screen.id, Some(ActiveRenderer::Cpu));
                     Output {
+                        attachment: Some(0),
                         size,
                         canvas: Some(Canvas::new(screen.width, screen.height, PixelFormat::Bgra)),
                         rasterized: None,
@@ -240,13 +256,34 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
                 outputs.remove(&id);
                 host.screen_removed(id);
             }
+            Some(Event::Detached(id)) => {
+                if let Some(out) = outputs.get_mut(&id) {
+                    out.attachment = None;
+                    host.renderer_changed(id, None);
+                }
+            }
+            Some(Event::Restored(id, attachment)) => {
+                if let Some(out) = outputs.get_mut(&id) {
+                    out.attachment = Some(attachment);
+                    out.repaint = true;
+                    host.renderer_changed(id, Some(ActiveRenderer::Cpu));
+                    host.redraw(id);
+                }
+            }
             Some(Event::Invalidate(id)) => {
                 if let Some(out) = outputs.get_mut(&id) {
                     out.repaint = true;
                     host.redraw(id);
                 }
             }
-            Some(Event::Presented(id, canvas)) => {
+            Some(Event::Returned(
+                Submission {
+                    id,
+                    attachment,
+                    canvas,
+                },
+                presented,
+            )) => {
                 let Some(d) = outputs.get_mut(&id) else {
                     continue;
                 };
@@ -257,7 +294,17 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
                     continue;
                 }
                 d.canvas = Some(canvas);
-                host.shown(id, Instant::now(), d.drawn(true));
+                if presented && d.attachment == Some(attachment) {
+                    host.shown(id, Instant::now(), d.drawn(true));
+                } else {
+                    d.started = None;
+                    d.repaint = true;
+                    host.redraw(id);
+                }
+            }
+            Some(Event::DesktopStatus(problem)) => {
+                probe_deadline = None;
+                host.desktop_error(problem);
             }
             Some(Event::Failed(message)) => {
                 for id in outputs.keys() {
@@ -265,7 +312,7 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
                 }
                 outputs.clear();
                 pump.take();
-                host.desktop_error(message);
+                host.desktop_error(Some(message));
                 // No desktop left, but IPC and the daemon waker stay live.
                 while !host.should_quit() {
                     match events.recv() {

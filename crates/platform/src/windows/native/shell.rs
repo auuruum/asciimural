@@ -15,20 +15,28 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
 use super::super::layout::{self, Kind, Slot, Window};
-use super::{DisplayPath, Event, Outputs, Pump};
+use super::{DisplayPath, Event, Outputs, Pump, recovery::Retry};
 use crate::Area;
 
-const LOST: &str = "Can't verify desktop stacking. Restart Explorer and the daemon.";
+const LOST: &str =
+    "Can't verify desktop stacking. Restore Windows Explorer or check display settings.";
+const NO_SHELL: &str =
+    "Explorer's desktop is unavailable. Start Windows Explorer to restore wallpapers.";
 const UNSUPPORTED: &str =
-    "No safe Explorer desktop. Use the standard Windows shell and restart the daemon.";
-const PAINT_FAILED: &str =
-    "Can't draw the wallpaper. Check display settings and restart the daemon.";
+    "Can't attach safely to the desktop. Use the standard Windows Explorer shell.";
+const PAINT_FAILED: &str = "Can't draw the wallpaper. Check Windows display settings.";
+const LISTENER_FAILED: &str = "Can't listen for desktop changes. Restart the daemon.";
+const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 // Explorer's undocumented request to prepare a separate wallpaper host.
 const SPAWN_WORKER: u32 = 0x052C;
 const CLASS: *const u16 = w!("asciimural.Wallpaper");
@@ -71,24 +79,40 @@ fn class(window: HWND) -> Option<Kind> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Explorer {
     pid: u32,
+    shell: HWND,
     progman: HWND,
 }
 
 impl Explorer {
-    fn probe() -> Result<Self> {
-        // SAFETY: static class string, no payload pointers in the private
-        // WorkerW request. Never send to a missing or foreign shell window.
+    fn find() -> Result<Self> {
+        // SAFETY: read-only queries with a static class name.
         unsafe {
-            let pid = owner(GetShellWindow());
+            let shell = GetShellWindow();
+            let pid = owner(shell);
             let progman = FindWindowW(w!("Progman"), null());
             if pid == 0 || owner(progman) != pid {
-                return Err(UNSUPPORTED);
+                return Err(NO_SHELL);
             }
-            if SendMessageTimeoutW(
+            Ok(Self {
+                pid,
+                shell,
                 progman,
+            })
+        }
+    }
+
+    fn prepare(&self) -> Result<()> {
+        // SAFETY: no payload pointers in the private WorkerW request.
+        // Don't send to a missing or foreign shell window.
+        if Self::find()? != *self {
+            return Err(LOST);
+        }
+        unsafe {
+            if SendMessageTimeoutW(
+                self.progman,
                 SPAWN_WORKER,
                 0xD,
                 1,
@@ -97,10 +121,30 @@ impl Explorer {
                 null_mut(),
             ) == 0
             {
-                return Err(UNSUPPORTED);
+                return Err(
+                    "Explorer isn't responding. Restart Windows Explorer to restore wallpapers.",
+                );
             }
-            Ok(Self { pid, progman })
+            Ok(())
         }
+    }
+
+    fn select(&self, tree: &[Window]) -> Result<Slot> {
+        let slot = layout::select(tree).ok_or(LOST)?;
+        // SAFETY: read the style of the identified Progman. In a raised
+        // desktop, a classic-looking fallback is not a safe parent.
+        if slot.after == 0
+            && unsafe { GetWindowLongW(self.progman, GWL_EXSTYLE) } as u32
+                & WS_EX_NOREDIRECTIONBITMAP
+                != 0
+        {
+            return Err(LOST);
+        }
+        Ok(slot)
+    }
+
+    fn slot(&self) -> Result<Slot> {
+        self.select(&self.tree(null_mut())?)
     }
 
     fn tree(&self, surface: HWND) -> Result<Vec<Window>> {
@@ -108,7 +152,8 @@ impl Explorer {
         // SAFETY: read-only window queries. Only Explorer's own visible
         // hosts count; DefViews in folder windows are not desktop icons.
         unsafe {
-            if owner(GetShellWindow()) != self.pid
+            if GetShellWindow() != self.shell
+                || owner(self.shell) != self.pid
                 || owner(self.progman) != self.pid
                 || class(self.progman) != Some(Kind::Progman)
             {
@@ -151,28 +196,126 @@ impl Explorer {
 thread_local! {
     static RESCAN: Cell<bool> = const { Cell::new(false) };
     static RECHECK: Cell<bool> = const { Cell::new(false) };
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static WATCHED: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
+    static WAITING_FOR_SLOT: Cell<bool> = const { Cell::new(false) };
+    static SLOT_SHOWN: Cell<bool> = const { Cell::new(false) };
+    static SURFACE_TOKEN: Cell<isize> = const { Cell::new(0) };
 }
 
 // A hidden top-level window receives broadcasts even with no wallpaper
 // children or tray. Keep the callback nonblocking; rescan on the pump.
 unsafe extern "system" fn listen(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if matches!(
-        msg,
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DEVICECHANGE | WM_DPICHANGED
-    ) {
+    if msg == TASKBAR_CREATED.get() && msg != 0
+        || matches!(
+            msg,
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DEVICECHANGE | WM_DPICHANGED
+        )
+        || msg == WM_WTSSESSION_CHANGE
+            && matches!(
+                wp as u32,
+                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT
+            )
+        || msg == WM_POWERBROADCAST && wp as u32 == PBT_APMRESUMEAUTOMATIC
+    {
+        RECHECK.set(true);
         RESCAN.set(true);
     }
     // SAFETY: forward unchanged USER32 arguments.
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-struct Listener(HWND, HDEVNOTIFY);
+unsafe extern "system" fn shell_event(
+    _: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    if hwnd.is_null() || object != OBJID_WINDOW || child != CHILDID_SELF as i32 {
+        return;
+    }
+    if event == EVENT_OBJECT_DESTROY && WATCHED.get().contains(&(hwnd as usize)) {
+        RECHECK.set(true);
+        RESCAN.set(true);
+    }
+    // A WorkerW may reappear after the retry burst without recreating the
+    // taskbar. Only a new candidate that passes a read-only probe re-arms it.
+    if event == EVENT_OBJECT_SHOW && WAITING_FOR_SLOT.get() && class(hwnd).is_some() {
+        SLOT_SHOWN.set(true);
+    }
+}
+
+#[derive(Default)]
+struct ShellWatch {
+    pid: u32,
+    hook: HWINEVENTHOOK,
+}
+
+impl ShellWatch {
+    fn bind(&mut self, explorer: Explorer, slot: Option<Slot>) {
+        let [parent, icons, worker] = slot.map_or([0; 3], Slot::watched);
+        WATCHED.set([
+            explorer.shell as usize,
+            explorer.progman as usize,
+            parent,
+            icons,
+            worker,
+        ]);
+        WAITING_FOR_SLOT.set(slot.is_none());
+        if self.pid == explorer.pid {
+            return;
+        }
+        self.unbind();
+        self.pid = explorer.pid;
+        // SAFETY: process-scoped out-of-context events are queued to this
+        // pump thread. All callback state is thread-local and pointer-free.
+        self.hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_DESTROY,
+                EVENT_OBJECT_SHOW,
+                null_mut(),
+                Some(shell_event),
+                explorer.pid,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if self.hook.is_null() {
+            log::warn!("Can't watch Explorer window events; using broadcasts and stacking checks.");
+        }
+    }
+
+    fn unbind(&mut self) {
+        if !self.hook.is_null() {
+            // SAFETY: unhook on the same thread that registered it.
+            unsafe { UnhookWinEvent(self.hook) };
+            self.hook = null_mut();
+        }
+        self.pid = 0;
+    }
+}
+
+impl Drop for ShellWatch {
+    fn drop(&mut self) {
+        self.unbind();
+    }
+}
+
+struct Listener(HWND, HDEVNOTIFY, bool);
 
 impl Listener {
     fn new() -> Result<Self> {
         // SAFETY: the class and callback live for the process. USER32
         // copies the device-interface filter during registration.
         unsafe {
+            let message = RegisterWindowMessageW(w!("TaskbarCreated"));
+            if message == 0 {
+                return Err(LISTENER_FAILED);
+            }
+            TASKBAR_CREATED.set(message);
             let class = WNDCLASSW {
                 hInstance: GetModuleHandleW(null()),
                 lpfnWndProc: Some(listen),
@@ -180,7 +323,7 @@ impl Listener {
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0 {
-                return Err(UNSUPPORTED);
+                return Err(LISTENER_FAILED);
             }
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -197,7 +340,7 @@ impl Listener {
                 null(),
             );
             if hwnd.is_null() {
-                return Err(UNSUPPORTED);
+                return Err(LISTENER_FAILED);
             }
             let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
                 dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
@@ -214,7 +357,22 @@ impl Listener {
                 DestroyWindow(hwnd);
                 return Err("Can't watch monitor changes. Restart the daemon.");
             }
-            Ok(Self(hwnd, subscription))
+            let mut listener = Self(hwnd, subscription, false);
+            listener.subscribe_session();
+            if !listener.2 {
+                log::warn!(
+                    "Can't watch session unlock; using shell, display and power notifications."
+                );
+            }
+            Ok(listener)
+        }
+    }
+
+    fn subscribe_session(&mut self) {
+        if !self.2 {
+            // SAFETY: the listener's HWND remains valid until Drop.
+            self.2 =
+                unsafe { WTSRegisterSessionNotification(self.0, NOTIFY_FOR_THIS_SESSION) } != 0;
         }
     }
 }
@@ -223,6 +381,9 @@ impl Drop for Listener {
     fn drop(&mut self) {
         // SAFETY: the pump owns both handles.
         unsafe {
+            if self.2 {
+                WTSUnRegisterSessionNotification(self.0);
+            }
             UnregisterDeviceNotification(self.1);
             DestroyWindow(self.0);
         }
@@ -239,7 +400,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_ERASEBKGND => 1,
             WM_PAINT => {
                 ValidateRect(hwnd, null());
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+                let token = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, token | 1);
                 0
             }
             WM_DPICHANGED_AFTERPARENT => {
@@ -257,24 +419,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 struct Surface {
     hwnd: HWND,
+    token: isize,
     explorer: Explorer,
     slot: Slot,
     visible: bool,
 }
 
 impl Surface {
-    fn attach(explorer: Explorer) -> Result<Self> {
-        let slot = layout::select(&explorer.tree(null_mut())?).ok_or(UNSUPPORTED)?;
+    fn attach(explorer: Explorer, slot: Slot) -> Result<Self> {
         let parent = slot.parent as HWND;
         // SAFETY: create a hidden child directly in its final parent. Class
         // and procedure live for the process; no borrowed creation data.
         unsafe {
-            if slot.after == 0
-                && GetWindowLongW(explorer.progman, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP
-                    != 0
-            {
-                return Err(UNSUPPORTED);
-            }
             let instance = GetModuleHandleW(null());
             if GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(parent))
                 != DPI_AWARENESS_PER_MONITOR_AWARE
@@ -298,8 +454,14 @@ impl Surface {
             if hwnd.is_null() {
                 return Err(UNSUPPORTED);
             }
+            // Keep the low bit for WM_PAINT. The remaining bits distinguish
+            // our child from a recycled HWND on the same thread.
+            let token = SURFACE_TOKEN.get() + 2;
+            SURFACE_TOKEN.set(token);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, token);
             let surface = Self {
                 hwnd,
+                token,
                 explorer,
                 slot,
                 visible: false,
@@ -307,21 +469,34 @@ impl Surface {
             if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
                 return Err(UNSUPPORTED);
             }
-            log::info!(
-                "Explorer: {} desktop",
-                if slot.after == 0 { "classic" } else { "raised" }
-            );
             Ok(surface)
         }
     }
 
-    fn place(&self, pixels: Area) -> Result<()> {
+    fn place(&mut self, pixels: Area) -> Result<()> {
         let parent = self.slot.parent as HWND;
         // SAFETY: map both signed corners to the verified shell parent's
         // client space. Only move our own child, never a shell window.
         unsafe {
             if !self.owned() || GetAncestor(self.hwnd, GA_PARENT) != parent {
                 return Err(LOST);
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(self.hwnd, &mut rect) != 0
+                && (
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                ) == (
+                    pixels.x,
+                    pixels.y,
+                    pixels.width as i32,
+                    pixels.height as i32,
+                )
+                && self.verify().is_ok()
+            {
+                return Ok(());
             }
             let mut corners = [
                 POINT {
@@ -366,28 +541,44 @@ impl Surface {
     }
 
     fn damaged(&self) -> bool {
-        // SAFETY: this class stores a one-bit WM_PAINT flag, not a pointer.
-        unsafe { self.owned() && SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) != 0 }
+        // SAFETY: read and clear the paint bit only on our own child.
+        unsafe {
+            if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) != (self.token | 1)
+                || GetWindowThreadProcessId(self.hwnd, null_mut()) != GetCurrentThreadId()
+            {
+                return false;
+            }
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.token);
+            true
+        }
     }
 
     fn owned(&self) -> bool {
         // SAFETY: compare IDs without dereferencing a potentially stale handle.
-        unsafe { GetWindowThreadProcessId(self.hwnd, null_mut()) == GetCurrentThreadId() }
+        unsafe {
+            GetWindowThreadProcessId(self.hwnd, null_mut()) == GetCurrentThreadId()
+                && GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) & !1 == self.token
+        }
     }
 
-    fn verify(&self) -> Result<()> {
+    fn verify(&mut self) -> Result<()> {
         // SAFETY: reject destroyed or recycled windows before presentation.
         unsafe {
             if !self.owned()
                 || GetAncestor(self.hwnd, GA_PARENT) != self.slot.parent as HWND
                 || (self.visible && IsWindowVisible(self.hwnd) == 0)
-                || !self
-                    .slot
-                    .verified(&self.explorer.tree(self.hwnd)?, self.hwnd as usize)
             {
                 return Err(LOST);
             }
         }
+        let tree = self.explorer.tree(self.hwnd)?;
+        let slot = self.explorer.select(&tree)?;
+        if !slot.verified(&tree, self.hwnd as usize) {
+            return Err(LOST);
+        }
+        // A raised WorkerW can change while our Progman child is still in
+        // the right slot. Keep it if the new tree proves its ordering.
+        self.slot = slot;
         Ok(())
     }
 
@@ -465,6 +656,51 @@ impl Drop for Surface {
     }
 }
 
+fn reconcile(
+    outputs: &mut Outputs<Surface>,
+    watch: &mut ShellWatch,
+    events: &Sender<Event>,
+) -> Result<Slot> {
+    WAITING_FOR_SLOT.set(true);
+    let explorer = Explorer::find()?;
+    watch.bind(explorer, None);
+    let slot = explorer.slot().or_else(|_| {
+        explorer.prepare()?;
+        explorer.slot()
+    })?;
+    watch.bind(explorer, Some(slot));
+    // DisplayConfig and Explorer can settle at different times. Never turn
+    // a failed query into removal of every screen.
+    let paths = displays::query()?;
+    outputs.sync(
+        paths,
+        events,
+        || Surface::attach(explorer, slot),
+        |surface, pixels| {
+            if surface.explorer != explorer || surface.slot.parent != slot.parent {
+                return Err(LOST);
+            }
+            surface.slot = slot;
+            surface.place(pixels)
+        },
+    )?;
+    Ok(slot)
+}
+
+fn report_problem(
+    events: &Sender<Event>,
+    problem: &mut Option<&'static str>,
+    reason: &'static str,
+) -> Result<()> {
+    if *problem != Some(reason) {
+        events
+            .send(Event::DesktopStatus(Some(reason)))
+            .map_err(|_| LOST)?;
+        *problem = Some(reason);
+    }
+    Ok(())
+}
+
 pub(super) fn run(events: &Sender<Event>) -> Result<()> {
     // SAFETY: this dedicated thread creates and pumps all of its own HWNDs.
     let thread_id = unsafe {
@@ -482,9 +718,9 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
         }
         GetCurrentThreadId()
     };
-    let _listener = Listener::new()?;
-    let explorer = Explorer::probe()?;
-    let mut outputs = Outputs::default();
+    let mut listener = Listener::new()?;
+    let mut watch = ShellWatch::default();
+    let mut outputs = Outputs::<Surface>::default();
     let (send, frames) = mpsc::channel();
     let pump = Pump {
         frames: send,
@@ -492,65 +728,122 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
         wake: Box::new(move || unsafe { PostThreadMessageW(thread_id, WM_APP, 0, 0) != 0 }),
     };
     events.send(Event::Ready(pump)).map_err(|_| LOST)?;
-    let mut scan = Some(Instant::now());
-    let mut attempts = 0;
-    let mut checked = Instant::now();
+    let mut retry = Retry::default();
+    retry.request(Instant::now());
+    let mut checked = Instant::now() + CHECK_INTERVAL;
+    let mut problem = None;
+    let mut last_layout = None;
     loop {
         // SAFETY: MSG is writable, and only messages from this thread's
         // queue are dispatched. A periodic check catches sibling reorders
         // that don't send WM_WINDOWPOSCHANGED to the wallpaper itself.
         unsafe {
             let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            for _ in 0..256 {
+                if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                    break;
+                }
                 if msg.message == WM_QUIT {
                     return Ok(());
                 }
                 DispatchMessageW(&msg);
             }
         }
+        let now = Instant::now();
         if RESCAN.replace(false) {
-            scan.get_or_insert_with(|| Instant::now() + Duration::from_millis(150));
+            retry.request(now + Duration::from_millis(150));
         }
-        if scan.is_some_and(|deadline| Instant::now() >= deadline) {
-            // DisplayConfig and Explorer can settle at different times.
-            // Never turn a failed query into an empty topology.
-            let result = displays::query().and_then(|paths| {
-                outputs.sync(paths, events, || Surface::attach(explorer), Surface::place)
-            });
-            match result {
-                Ok(()) => {
-                    scan = None;
-                    attempts = 0;
-                }
-                Err(reason) if attempts < 4 => {
-                    log::warn!("{reason} Retrying display scan.");
-                    scan = Some(Instant::now() + Duration::from_millis(200 << attempts));
-                    attempts += 1;
-                }
-                Err(reason) => return Err(reason),
-            }
-        }
-        if scan.is_none() && (RECHECK.replace(false) || checked.elapsed() >= Duration::from_secs(1))
+        if SLOT_SHOWN.replace(false)
+            && retry.deadline().is_none()
+            && Explorer::find()
+                .and_then(|explorer| explorer.slot())
+                .is_ok()
         {
-            for (_, _, surface) in outputs.surfaces.values() {
-                surface.verify()?;
-            }
-            checked = Instant::now();
+            retry.request(now);
         }
-        for (id, (_, _, surface)) in &outputs.surfaces {
-            if surface.damaged() {
+        // Hide an unsafe child immediately, even while the topology rescan
+        // is debounced or backing off. Keep unaffected views running.
+        if RECHECK.replace(false) || now >= checked {
+            for view in outputs.views.values_mut() {
+                let Some(surface) = view.surface.as_mut() else {
+                    continue;
+                };
+                let old = surface.slot;
+                match surface.verify() {
+                    Ok(()) if surface.slot != old => {
+                        watch.bind(surface.explorer, Some(surface.slot))
+                    }
+                    Ok(()) => (),
+                    Err(reason) => {
+                        view.detach(events)?;
+                        report_problem(events, &mut problem, reason)?;
+                        retry.request(now);
+                    }
+                }
+            }
+            checked = Instant::now() + CHECK_INTERVAL;
+        }
+        if retry
+            .deadline()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            listener.subscribe_session();
+            match reconcile(&mut outputs, &mut watch, events) {
+                Ok(slot) => {
+                    retry.succeeded(|id| outputs.views.contains_key(&id));
+                    let raised = slot.after != 0;
+                    if problem.is_some() || last_layout != Some(raised) {
+                        log::info!(
+                            "Explorer: {} desktop",
+                            if raised { "raised" } else { "classic" }
+                        );
+                        last_layout = Some(raised);
+                    }
+                    if !retry.awaiting_presentation() {
+                        problem = None;
+                        events.send(Event::DesktopStatus(None)).map_err(|_| LOST)?;
+                    }
+                }
+                Err(reason) => {
+                    retry.failed(Instant::now());
+                    report_problem(events, &mut problem, reason)?;
+                    if retry.deadline().is_none() {
+                        log::warn!("{reason} Waiting for a desktop change before retrying.");
+                    } else {
+                        log::debug!("{reason} Retrying desktop attachment.");
+                    }
+                }
+            }
+        }
+        for (id, view) in &outputs.views {
+            if view.surface.as_ref().is_some_and(Surface::damaged) {
                 events.send(Event::Invalidate(*id)).map_err(|_| LOST)?;
             }
         }
         loop {
             match frames.try_recv() {
-                Ok(Some((id, canvas))) => {
-                    if let Some((_, pixels, surface)) = outputs.surfaces.get_mut(&id) {
-                        if (pixels.width, pixels.height) == (canvas.width(), canvas.height()) {
-                            surface.present(&canvas)?;
+                Ok(Some(frame)) => {
+                    if let Some(view) = outputs.views.get_mut(&frame.id) {
+                        let presented = match view.present(&frame, Surface::present) {
+                            Ok(presented) => presented,
+                            Err(reason) => {
+                                view.detach(events)?;
+                                report_problem(events, &mut problem, reason)?;
+                                retry.presentation_failed(frame.id, Instant::now());
+                                if retry.deadline().is_none() {
+                                    log::warn!(
+                                        "{reason} Waiting for a desktop change before retrying."
+                                    );
+                                }
+                                false
+                            }
+                        };
+                        if presented && retry.awaiting_presentation() && retry.presented(frame.id) {
+                            problem = None;
+                            events.send(Event::DesktopStatus(None)).map_err(|_| LOST)?;
                         }
                         events
-                            .send(Event::Presented(id, canvas))
+                            .send(Event::Returned(frame, presented))
                             .map_err(|_| LOST)?;
                     }
                 }
@@ -558,12 +851,23 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
                 Err(TryRecvError::Empty) => break,
             }
         }
-        let wait = scan.map_or(1000, |deadline| {
-            deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .clamp(1, 1000) as u32
-        });
+        let verify = outputs
+            .views
+            .values()
+            .any(|view| view.surface.is_some())
+            .then_some(checked);
+        let wait = retry
+            .deadline()
+            .into_iter()
+            .chain(verify)
+            .min()
+            .map_or(INFINITE, |deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .min(u128::from(INFINITE - 1)) as u32
+            });
         // SAFETY: no kernel handles; wait for queue input or the safety check.
         if unsafe { MsgWaitForMultipleObjectsEx(0, null(), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
             == WAIT_FAILED
