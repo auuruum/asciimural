@@ -91,6 +91,14 @@ impl<S> Default for Outputs<S> {
     }
 }
 
+/// A partial scan has reconciled the surviving views, but one or more
+/// placements still need the shell's bounded retry policy.
+#[derive(Debug)]
+pub(super) enum Scan {
+    Complete,
+    Partial(&'static str),
+}
+
 impl<S> Outputs<S> {
     pub fn sync(
         &mut self,
@@ -98,7 +106,7 @@ impl<S> Outputs<S> {
         events: &Sender<Event>,
         mut open: impl FnMut() -> Result<S, &'static str>,
         mut place: impl FnMut(&mut S, Area) -> Result<(), &'static str>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Scan, &'static str> {
         // GDI source surfaces cannot overlap. Clones have the same source
         // rectangle, even when their target resolutions and timings differ.
         for path in &mut paths {
@@ -202,8 +210,9 @@ impl<S> Outputs<S> {
             }
         });
         // Do not request frames for hidden, zero-sized children while
-        // Explorer is catching up. A failed scan drops any new windows.
+        // Explorer is catching up. Check every retained view even after a failure.
         let mut pending = BTreeMap::new();
+        let mut scan = Scan::Complete;
         for (screen, pixels) in &next {
             if let Some(view) = self.views.get_mut(&screen.id) {
                 if view
@@ -217,9 +226,25 @@ impl<S> Outputs<S> {
                 // keep the Host's screen identity and scene.
                 view.detach(events)?;
             }
-            let mut surface = open()?;
-            place(&mut surface, *pixels)?;
-            pending.insert(screen.id, surface);
+            match open().and_then(|mut surface| {
+                place(&mut surface, *pixels)?;
+                Ok(surface)
+            }) {
+                Ok(surface) => {
+                    pending.insert(screen.id, surface);
+                }
+                Err(reason) => scan = Scan::Partial(reason),
+            }
+        }
+        // A failed initial scan or complete shell loss has no surviving
+        // desktop to resume. Keep it suspended until a successful retry.
+        if let Scan::Partial(reason) = scan
+            && !self
+                .views
+                .values()
+                .any(|view| view.surface.is_some() || pending.contains_key(&view.screen.id))
+        {
+            return Err(reason);
         }
         for (screen, pixels) in next {
             if let Some(view) = self.views.get_mut(&screen.id) {
@@ -229,26 +254,28 @@ impl<S> Outputs<S> {
                         .send(Event::Restored(screen.id, view.attachment))
                         .map_err(|_| "Host stopped")?;
                 }
-                if view.screen == screen && pixels == view.pixels {
+                if view.surface.is_none() || (view.screen == screen && pixels == view.pixels) {
                     continue;
                 }
                 view.screen.clone_from(&screen);
                 view.pixels = pixels;
-            } else {
+            } else if let Some(surface) = pending.remove(&screen.id) {
                 self.views.insert(
                     screen.id,
                     View {
                         screen: screen.clone(),
                         pixels,
-                        surface: pending.remove(&screen.id),
+                        surface: Some(surface),
                         attachment: 0,
                     },
                 );
+            } else {
+                continue;
             }
             events
                 .send(Event::Screen(screen))
                 .map_err(|_| "Host stopped")?;
         }
-        Ok(())
+        Ok(scan)
     }
 }

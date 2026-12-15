@@ -525,6 +525,34 @@ fn identical_cpu_frames_do_not_submit_again() {
 }
 
 #[test]
+fn one_failed_monitor_does_not_block_a_retained_screen_on_resume() {
+    let (send, events) = mpsc::channel();
+    let mut outputs = Outputs::default();
+    let paths = || vec![display("a", 0, 8, 96), display("b", 8, 8, 96)];
+    outputs
+        .sync(paths(), &send, || Ok(()), |_, _| Ok(()))
+        .unwrap();
+    let mut host = still();
+    send.send(Event::Suspended).unwrap();
+    let scan = outputs
+        .sync(
+            vec![display("a", 0, 16, 96), display("b", 16, 12, 96)],
+            &send,
+            || Err("failed to attach"),
+            |_, area| if area.x == 0 { Err("lost") } else { Ok(()) },
+        )
+        .unwrap();
+    assert!(matches!(scan, topology::Scan::Partial("failed to attach")));
+    send.send(Event::Resumed(1)).unwrap();
+    send.send(Event::Wake).unwrap();
+    serve(&mut host, events);
+    assert_eq!(
+        host.screens.values().find(|s| !s.primary).unwrap().width,
+        12
+    );
+}
+
+#[test]
 fn sleep_discards_pending_damage_and_repaints_only_retained_screens_after_rescan() {
     let mut host = still();
     let (send, events) = mpsc::channel();
@@ -550,9 +578,9 @@ fn sleep_discards_pending_damage_and_repaints_only_retained_screens_after_rescan
             .unwrap()
             .unwrap();
         let retained = first.id;
-        let old_session = first.session;
+        assert_eq!(first.generation, 0);
         send.send(Event::Returned(first, true)).unwrap();
-        send.send(Event::Suspended(true)).unwrap();
+        send.send(Event::Suspended).unwrap();
         send.send(Event::Returned(second, false)).unwrap();
         assert!(matches!(
             receive.recv_timeout(Duration::from_millis(100)),
@@ -561,13 +589,13 @@ fn sleep_discards_pending_damage_and_repaints_only_retained_screens_after_rescan
         outputs
             .sync(vec![a], &send, || Ok(()), |_, _| Ok(()))
             .unwrap();
-        send.send(Event::Suspended(false)).unwrap();
+        send.send(Event::Resumed(42)).unwrap();
         let repaint = receive
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap();
         assert_eq!(repaint.id, retained);
-        assert_ne!(repaint.session, old_session);
+        assert_eq!(repaint.generation, 42);
         send.send(Event::Returned(repaint, true)).unwrap();
         assert!(matches!(
             receive.recv_timeout(Duration::from_millis(100)),

@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
 use super::super::layout::{self, Kind, Slot, Window};
-use super::{DisplayPath, Event, Outputs, Pump, recovery::Retry};
+use super::{DisplayPath, Event, Outputs, Pump, recovery::Retry, topology::Scan};
 use crate::Area;
 
 const LOST: &str =
@@ -635,7 +635,7 @@ fn reconcile(
     outputs: &mut Outputs<Surface>,
     watch: &mut ShellWatch,
     events: &Sender<Event>,
-) -> Result<Slot> {
+) -> Result<(Slot, Scan)> {
     WAITING_FOR_SLOT.set(true);
     let explorer = Explorer::find()?;
     watch.bind(explorer, None);
@@ -647,7 +647,7 @@ fn reconcile(
     // DisplayConfig and Explorer can settle at different times. Never turn
     // a failed query into removal of every screen.
     let paths = displays::query()?;
-    outputs.sync(
+    let scan = outputs.sync(
         paths,
         events,
         || Surface::attach(explorer, slot),
@@ -659,7 +659,7 @@ fn reconcile(
             surface.place(pixels)
         },
     )?;
-    Ok(slot)
+    Ok((slot, scan))
 }
 
 fn report_problem(
@@ -736,7 +736,7 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
         let interrupted = session::interrupted();
         if (interrupted || inactive) && !suspended {
             suspended = true;
-            events.send(Event::Suspended(true)).map_err(|_| LOST)?;
+            events.send(Event::Suspended).map_err(|_| LOST)?;
         }
         if (interrupted || was_inactive) && !inactive {
             retry.request(now);
@@ -781,17 +781,17 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
                 .deadline()
                 .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            match reconcile(&mut outputs, &mut watch, events) {
-                Ok(slot) => {
+            let scan = reconcile(&mut outputs, &mut watch, events);
+            // A partial scan also published removals, detached unsafe views
+            // and updated sizes. Healthy screens needn't wait for retries.
+            if scan.is_ok() && suspended && !session::suspended() {
+                generation += 1;
+                suspended = false;
+                events.send(Event::Resumed(generation)).map_err(|_| LOST)?;
+            }
+            match scan {
+                Ok((slot, Scan::Complete)) => {
                     retry.succeeded(|id| outputs.views.contains_key(&id));
-                    // Apply removals and changed sizes before redrawing.
-                    if suspended && !session::suspended() {
-                        // Even a very short lock can leave a pre-lock frame
-                        // in the render queue after the desktop is available.
-                        generation += 1;
-                        suspended = false;
-                        events.send(Event::Suspended(false)).map_err(|_| LOST)?;
-                    }
                     let raised = slot.after != 0;
                     if problem.is_some() || last_layout != Some(raised) {
                         log::info!(
@@ -805,7 +805,7 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
                         events.send(Event::DesktopStatus(None)).map_err(|_| LOST)?;
                     }
                 }
-                Err(reason) => {
+                Ok((_, Scan::Partial(reason))) | Err(reason) => {
                     retry.failed(Instant::now());
                     report_problem(events, &mut problem, reason)?;
                     if retry.deadline().is_none() {
@@ -824,7 +824,7 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
         loop {
             match frames.try_recv() {
                 Ok(Some(frame)) => {
-                    if suspended || session::suspended() || frame.session != generation {
+                    if suspended || session::suspended() || frame.generation != generation {
                         events
                             .send(Event::Returned(frame, false))
                             .map_err(|_| LOST)?;

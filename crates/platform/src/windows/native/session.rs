@@ -2,6 +2,7 @@
 
 #[derive(Clone, Copy, Default)]
 pub struct Session {
+    pub monitoring: bool,
     pub locked: Option<bool>,
     pub disconnected: bool,
     pub sleeping: bool,
@@ -10,7 +11,11 @@ pub struct Session {
 
 impl Session {
     pub fn suspended(self) -> bool {
-        self.locked != Some(false) || self.disconnected || self.sleeping || self.display_off
+        !self.monitoring
+            || self.locked != Some(false)
+            || self.disconnected
+            || self.sleeping
+            || self.display_off
     }
 
     /// GUID_SESSION_DISPLAY_STATUS describes the entire session, not a panel.
@@ -32,6 +37,8 @@ mod tests {
         let mut state = Session::default();
         assert!(state.suspended()); // no session evidence yet
         state.locked = Some(false);
+        assert!(state.suspended()); // a snapshot alone can miss the next lock
+        state.monitoring = true;
         assert!(!state.suspended());
         state.locked = Some(true);
         state.sleeping = true;

@@ -156,9 +156,10 @@ impl Notifications {
         }
         if QUERY.replace(false) || STATE.get().locked.is_none() || STATE.get().disconnected {
             let mut state = STATE.get();
-            if let Some((locked, disconnected)) = query() {
-                state.locked = Some(locked);
-                state.disconnected = disconnected;
+            state.monitoring = self.registered;
+            if let Some(snapshot) = query() {
+                state.locked = Some(snapshot.locked);
+                state.disconnected = snapshot.disconnected;
             } else {
                 state.locked = None;
             }
@@ -188,7 +189,12 @@ impl Drop for Notifications {
     }
 }
 
-fn query() -> Option<(bool, bool)> {
+struct Snapshot {
+    locked: bool,
+    disconnected: bool,
+}
+
+fn query() -> Option<Snapshot> {
     let mut buffer = null_mut();
     let mut bytes = 0;
     // SAFETY: WTS allocates the requested structure. Check its size and
@@ -209,10 +215,10 @@ fn query() -> Option<(bool, bool)> {
         let result = if bytes as usize >= size_of::<WTSINFOEXW>() && (*info).Level == 1 {
             let level = &(*info).Data.WTSInfoExLevel1;
             match level.SessionFlags as u32 {
-                WTS_SESSIONSTATE_LOCK | WTS_SESSIONSTATE_UNLOCK => Some((
-                    level.SessionFlags as u32 == WTS_SESSIONSTATE_LOCK,
-                    level.SessionState != WTSActive,
-                )),
+                WTS_SESSIONSTATE_LOCK | WTS_SESSIONSTATE_UNLOCK => Some(Snapshot {
+                    locked: level.SessionFlags as u32 == WTS_SESSIONSTATE_LOCK,
+                    disconnected: level.SessionState != WTSActive,
+                }),
                 _ => None,
             }
         } else {

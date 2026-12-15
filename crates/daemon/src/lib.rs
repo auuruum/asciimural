@@ -160,6 +160,15 @@ struct Output {
 }
 
 impl Output {
+    fn mark_idle(&mut self, live: &Live) {
+        // A later measurement window must not span the gap.
+        if !self.idle {
+            self.idle = true;
+            self.meter.interrupt();
+            live.idle(self.screen.id);
+        }
+    }
+
     fn usage(&self, limit: u32, software: bool, video_memory: u64) -> live::Usage {
         let target = self.view.as_ref().map_or(0.0, |v| {
             if v.shader_cells().is_some() {
@@ -533,11 +542,9 @@ impl Host for Daemon {
         if !suspended {
             return;
         }
-        for (&id, output) in &mut self.outputs {
+        for output in self.outputs.values_mut() {
             output.rate.clear();
-            output.idle = true;
-            output.meter.interrupt();
-            self.live.idle(id);
+            output.mark_idle(&self.live);
             if let Some(view) = &mut output.view {
                 view.clear_input();
             }
@@ -701,12 +708,8 @@ impl Host for Daemon {
             .view
             .as_ref()?
             .next_frame(self.start, now, t, limit, paused);
-        if next.is_none() && !output.idle {
-            // Nothing draws until something changes: a later window must
-            // not span the gap, and the CPU it took is in the past.
-            output.idle = true;
-            output.meter.interrupt();
-            self.live.idle(id);
+        if next.is_none() {
+            output.mark_idle(&self.live);
         }
         next
     }

@@ -25,7 +25,8 @@ use topology::{DisplayPath, Outputs};
 enum Event {
     Wake,
     Ready(Pump),
-    Suspended(bool),
+    Suspended,
+    Resumed(u64),
     Screen(Screen),
     Removed(ScreenId),
     Detached(ScreenId),
@@ -40,7 +41,7 @@ enum Event {
 
 struct Submission {
     id: ScreenId,
-    session: u64,
+    generation: u64,
     attachment: u64,
     canvas: Canvas,
 }
@@ -104,7 +105,7 @@ impl Output {
         host: &mut dyn Host,
         renderer: &mut Renderer,
         pump: &Pump,
-        session: u64,
+        generation: u64,
     ) -> Result<(), &'static str> {
         if host.renderer_mode(id) == RendererMode::Gpu {
             host.wallpaper_failed(
@@ -147,7 +148,7 @@ impl Output {
         }
         pump.send(Some(Submission {
             id,
-            session,
+            generation,
             attachment: self.attachment.unwrap(),
             canvas: self.canvas.take().unwrap(),
         }))
@@ -187,7 +188,7 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
     let mut renderer = Renderer::new(Font::bundled());
     let mut pump = None;
     let mut suspended = false;
-    let mut session = 0;
+    let mut generation = 0;
     let mut probe_deadline = Some(Instant::now() + Duration::from_secs(3));
     while !host.should_quit() {
         let now = Instant::now();
@@ -216,7 +217,7 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
                         };
                         let out = outputs.get_mut(&id).unwrap();
                         if let Err(message) =
-                            out.draw(id, host, &mut renderer, pump.as_ref().unwrap(), session)
+                            out.draw(id, host, &mut renderer, pump.as_ref().unwrap(), generation)
                         {
                             Some(Event::Failed(message))
                         } else {
@@ -229,16 +230,18 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
         match event {
             Some(Event::Wake) => host.woken(),
             Some(Event::Ready(worker)) => pump = Some(worker),
-            Some(Event::Suspended(value)) => {
-                suspended = value;
+            Some(Event::Suspended) => {
+                suspended = true;
                 probe_deadline = None;
-                host.suspended(value);
-                if !value {
-                    session += 1;
-                    for (&id, output) in &mut outputs {
-                        output.repaint = true;
-                        host.redraw(id);
-                    }
+                host.suspended(true);
+            }
+            Some(Event::Resumed(current)) => {
+                suspended = false;
+                generation = current;
+                host.suspended(false);
+                for (&id, output) in &mut outputs {
+                    output.repaint = true;
+                    host.redraw(id);
                 }
             }
             Some(Event::Screen(screen)) => {
@@ -300,7 +303,7 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
                 Submission {
                     id,
                     attachment,
-                    session: submitted,
+                    generation: submitted,
                     canvas,
                 },
                 presented,
@@ -316,7 +319,7 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
                 }
                 d.canvas = Some(canvas);
                 if !suspended
-                    && submitted == session
+                    && submitted == generation
                     && presented
                     && d.attachment == Some(attachment)
                 {
