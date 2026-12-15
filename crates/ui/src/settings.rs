@@ -410,7 +410,7 @@ fn change(app: &mut App, label: &str, value: Option<usize>) {
         }
         ("Allow keyboard input", _) => Edit::KeyboardEnabled(!c.keyboard.enabled),
         ("Tray icon", _) => Edit::Tray(!c.system.tray),
-        ("Start at login", _) => {
+        ("Start at login", _) if app.autostart_supported => {
             let on = !app.autostart;
             match crate::autostart::set(on) {
                 Ok(()) => app.autostart = crate::autostart::enabled(),
@@ -419,7 +419,9 @@ fn change(app: &mut App, label: &str, value: Option<usize>) {
             return;
         }
         ("Config file", _) => {
-            if let Err(e) = open_config_folder() {
+            if let Some(profile) = &app.remote.profile
+                && let Err(e) = open_config_folder(profile.config())
+            {
                 app.remote.notice = Some(e);
             }
             return;
@@ -429,8 +431,7 @@ fn change(app: &mut App, label: &str, value: Option<usize>) {
     app.remote.send(Command::Edit(edit));
 }
 
-fn open_config_folder() -> Result<(), String> {
-    let path = asciimural_daemon::default_config_path().map_err(|e| e.to_string())?;
+fn open_config_folder(path: &std::path::Path) -> Result<(), String> {
     let dir = path.parent().ok_or("no config folder")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let opener = if cfg!(windows) {

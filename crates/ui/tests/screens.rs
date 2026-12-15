@@ -152,6 +152,22 @@ fn library() {
 }
 
 #[test]
+fn desktop_ownership_conflict_keeps_the_library_available() {
+    let _gpu = gpu();
+    let mut a = app();
+    let explanation = "Another asciimural profile owns this desktop. Quit that profile before starting this one. Offline work is still available.";
+    a.remote.link = asciimural_ui::Link::Down("not running".into());
+    a.remote.status.screens.clear();
+    a.remote.start_failure = Some(explanation.into());
+    let mut h = harness(a);
+    h.run();
+    h.get_by_label(explanation);
+    h.get_by_role_and_label(Role::Button, "Start");
+    h.get_by_role_and_label(Role::ListItem, "Donut");
+    snapshot(&mut h, "desktop_ownership_conflict");
+}
+
+#[test]
 fn desktop_error() {
     let _gpu = gpu();
     let mut a = app();

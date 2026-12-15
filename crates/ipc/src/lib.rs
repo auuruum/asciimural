@@ -4,10 +4,12 @@
 mod client;
 mod endpoint;
 mod lines;
+mod profile;
 
 pub use client::{Client, ClientError, Subscription};
 pub use endpoint::{AppIdentity, AppLock, Endpoint, Listener, Stream};
 pub use lines::{FrameError, Lines, MAX_LINE_BYTES};
+pub use profile::Profile;
 
 use serde::{Deserialize, Serialize};
 

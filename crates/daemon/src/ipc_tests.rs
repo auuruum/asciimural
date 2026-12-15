@@ -32,7 +32,14 @@ impl Desktop {
         let live = Arc::new(Live::new());
         let server = server::Server::start(endpoint.clone(), live.clone(), work.clone()).unwrap();
         let settings = Settings::open(dir.join("config.toml")).unwrap();
-        let mut daemon = Daemon::new(settings, dir.join("wallpapers"), live, work, inbox);
+        let mut daemon = Daemon::new(
+            settings,
+            dir.join("wallpapers"),
+            endpoint.clone(),
+            live,
+            work,
+            inbox,
+        );
         let (send, events) = mpsc::channel();
         let wake = send.clone();
         let thread = thread::spawn(move || {

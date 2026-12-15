@@ -59,6 +59,11 @@ pub struct App {
 
 impl App {
     pub fn new(remote: Remote, clock: Clock) -> App {
+        let profile = remote.profile.as_ref();
+        let installed = profile.is_some_and(|p| !p.portable());
+        let config_path = profile
+            .map(|p| home_relative(p.config()))
+            .unwrap_or_default();
         App {
             remote,
             previews: Previews::new(clock),
@@ -67,12 +72,14 @@ impl App {
             selected: None,
             filter: Filter::All,
             screen: None,
-            autostart: crate::autostart::enabled(),
-            autostart_supported: crate::autostart::supported(),
-            autostart_hint: crate::autostart::hint(),
-            config_path: asciimural_daemon::default_config_path()
-                .map(|p| home_relative(&p))
-                .unwrap_or_default(),
+            autostart: installed && crate::autostart::enabled(),
+            autostart_supported: installed && crate::autostart::supported(),
+            autostart_hint: if installed {
+                crate::autostart::hint()
+            } else {
+                Some("Start at login isn't available in portable mode.")
+            },
+            config_path,
             import_note: None,
             importing: None,
             dropped: Vec::new(),
@@ -270,14 +277,15 @@ impl App {
             return;
         }
         let dropped = std::mem::take(&mut self.dropped);
+        let Some(profile) = self.remote.profile.clone() else {
+            return;
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ui.ctx().clone();
         let worker = std::thread::Builder::new()
             .name("import".into())
             .spawn(move || {
-                let result = asciimural_daemon::library_dir()
-                    .map_err(|e| e.to_string())
-                    .and_then(|dir| crate::remote::import(&dropped, &dir));
+                let result = crate::remote::import(&dropped, profile.library());
                 let _ = tx.send(result);
                 ctx.request_repaint();
             });
@@ -319,6 +327,14 @@ impl App {
                     r.top() + 0.5,
                     egui::Stroke::new(1.0, theme::HAIRLINE),
                 );
+                if let Some(error) = &self.remote.start_failure {
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(32.0);
+                        ui.label(egui::RichText::new(error).color(theme::ERROR));
+                        ui.add_space(32.0);
+                    });
+                }
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     if self.customize.is_some() {
                         customize::show(self, ui);

@@ -29,7 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use asciimural_core::{CellMetrics, Config};
-use asciimural_ipc::{Endpoint, Heavy, Renderer};
+use asciimural_ipc::{Endpoint, Heavy, Profile, Renderer};
 use asciimural_platform::{
     ActiveRenderer, Adapters, Drawn, Frame, Host, KeyboardEvent, MouseMode, PointerEvent,
     RendererMode, Screen, ScreenId, Waker, power, process,
@@ -74,24 +74,55 @@ pub(crate) enum Msg {
     },
 }
 
+/// The daemon could not start because another profile owns the desktop.
+pub const DESKTOP_OWNED_EXIT: u8 = 3;
+/// The daemon could not write to the selected portable data directory.
+pub const PORTABLE_UNWRITABLE_EXIT: u8 = 4;
+
+#[derive(Debug)]
+struct PortableUnwritable(std::io::Error);
+
+impl std::fmt::Display for PortableUnwritable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for PortableUnwritable {}
+
+/// Exit statuses shared by the standalone daemon and the app's launcher.
+pub fn failure_exit_code(error: &(dyn std::error::Error + 'static)) -> u8 {
+    if matches!(
+        error.downcast_ref(),
+        Some(asciimural_platform::Error::DesktopOwned)
+    ) {
+        DESKTOP_OWNED_EXIT
+    } else if error.is::<PortableUnwritable>() {
+        PORTABLE_UNWRITABLE_EXIT
+    } else {
+        1
+    }
+}
+
 /// Runs the daemon until Quit, desktop shutdown or an error.
 pub fn run(opts: Options) -> Result<(), BoxError> {
     init_logging();
-    let path = match opts.config {
-        Some(p) => p,
-        None => default_config_path()?,
-    };
-    let library = library_dir()?;
+    let profile = Profile::current()?;
+    let desktop = asciimural_platform::Desktop::reserve()?;
+    profile.prepare().map_err(PortableUnwritable)?;
+    let path = opts.config.unwrap_or_else(|| profile.config().to_owned());
+    let library = profile.library().to_owned();
+    let endpoint = profile.endpoint().clone();
     let live = Arc::new(Live::new());
     let (work, inbox) = mpsc::channel();
     // Own the endpoint before touching the settings. Keep it until the
     // backend and the settings writer have both stopped.
-    let _server = server::Server::start(Endpoint::current()?, live.clone(), work.clone())
+    let _server = server::Server::start(endpoint.clone(), live.clone(), work.clone())
         .map_err(|e| format!("can't start local IPC: {e}"))?;
     let settings = Settings::open(path.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
     log::info!("settings: {}", settings.path.display());
-    let daemon = Daemon::new(settings, library, live, work, inbox);
-    asciimural_platform::run(Box::new(daemon))?;
+    let daemon = Daemon::new(settings, library, endpoint, live, work, inbox);
+    desktop.run(Box::new(daemon))?;
     Ok(())
 }
 
@@ -101,21 +132,6 @@ fn init_logging() {
     let _ = env_logger::Builder::from_env(env)
         .format_target(false)
         .try_init();
-}
-
-fn project_dirs() -> Result<directories::ProjectDirs, BoxError> {
-    directories::ProjectDirs::from("", "", "asciimural")
-        .ok_or_else(|| "can't find the home folder to keep settings in".into())
-}
-
-/// The folder whose `.asc` files make up the wallpaper library.
-pub fn library_dir() -> Result<PathBuf, BoxError> {
-    Ok(project_dirs()?.data_dir().join("wallpapers"))
-}
-
-/// `config.toml` in the OS's config folder.
-pub fn default_config_path() -> Result<PathBuf, BoxError> {
-    Ok(project_dirs()?.config_dir().join("config.toml"))
 }
 
 struct Output {
@@ -162,7 +178,7 @@ struct Daemon {
     live: Arc<Live>,
     outputs: HashMap<ScreenId, Output>,
     work: Sender<Work>,
-    startup: Option<(Settings, PathBuf, Receiver<Work>)>,
+    startup: Option<(Settings, PathBuf, Endpoint, Receiver<Work>)>,
     control: Option<thread::JoinHandle<()>>,
     metrics: CellMetrics,
     start: Instant,
@@ -176,6 +192,7 @@ impl Daemon {
     fn new(
         settings: Settings,
         library: PathBuf,
+        endpoint: Endpoint,
         live: Arc<Live>,
         work: Sender<Work>,
         inbox: Receiver<Work>,
@@ -195,7 +212,7 @@ impl Daemon {
             live,
             outputs: HashMap::new(),
             work,
-            startup: Some((settings, library, inbox)),
+            startup: Some((settings, library, endpoint, inbox)),
             control: None,
             metrics: Font::bundled().cell_metrics(),
             start: now,
@@ -400,7 +417,8 @@ impl Drop for Daemon {
 
 impl Host for Daemon {
     fn started(&mut self, waker: Waker) -> Result<(), asciimural_platform::Error> {
-        let (settings, library, inbox) = self.startup.take().expect("Host::started runs once");
+        let (settings, library, endpoint, inbox) =
+            self.startup.take().expect("Host::started runs once");
         match watch::config(&settings.path, self.work.clone()) {
             Ok(w) => self.watcher = Some(w),
             Err(e) => log::warn!(
@@ -414,7 +432,7 @@ impl Host for Daemon {
             self.metrics,
             self.tx.clone(),
             waker.clone(),
-            tray::Tray::new(self.live.clone(), waker.clone()),
+            tray::Tray::new(endpoint, self.live.clone(), waker.clone()),
         )
         .watch_files(self.work.clone());
         self.control = Some(
