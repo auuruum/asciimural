@@ -86,8 +86,9 @@ local target directory and the milestone's shared `flock` build lock:
   to this implementation host, so no Windows native or client-desktop result
   is claimed. The tests require usable compute; they do not silently skip it.
 
-The ticket branch also incorporates local `feat/windows` through `c71e3eb`
-(#20 profiles and the #23 process-lookup cfg follow-up). Authoring, real-shell,
+The ticket branch also incorporates local `feat/windows` through `2ffbe54`
+(#20 profiles, the #23 process-lookup cfg follow-up and #24 displays).
+Authoring, real-shell,
 watch and script profile isolation are checked using copied shipped executables
 with `portable.flag`, not platform-dependent HOME overrides. Each flow asserts
 that no profile data directory was initialized. This exercises the shared #20
