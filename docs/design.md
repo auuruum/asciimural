@@ -274,12 +274,23 @@ fonts.
      - MOUSE · KEYBOARD: Desktop/Everywhere/Off, with a hint per choice; allow
        keyboard input
      - SYSTEM: start at login (the app installs or removes the autostart
-       entry, `docs/autostart.md`; disabled with an explanation in portable
-       mode), tray icon (`[system] tray`), config
+       entry, `docs/autostart.md`; daemon only, independent of playback).
+       On Windows, read the actual per-user entry on opening Settings and
+       while it is visible. Show off/on, portable, foreign or stale entry,
+       Windows-disabled, and read/write failure states. The switch reflects
+       ownership of the Run registration; when Windows disables execution, keep
+       the registered switch on so it can still be removed, and explicitly say
+       "Registered, but Windows disabled startup" in its hint. Never silently replace
+       another copy's entry. Keep explanatory hints in the styled row; show
+       native failures in a wrapping error-colored paragraph above the System
+       card. Login startup stays usable with an offline daemon or broken config.
+       Portable mode disables it without reading the installed entry.
+       Tray icon (`[system] tray`), config
        file path + "Open folder"
    - while the daemon isn't running, or the file on disk is broken, the
-     controls are disabled and a line under the subtitle says why (`error`
-     for a broken file)
+     playback/input/config-backed controls are disabled and a line under the
+     subtitle says why (`error` for a broken file). Login startup is independent
+     of these controls.
 5. **Playlists**: no design yet. Design it, get approval, and add it here
    before building it.
 
