@@ -100,5 +100,9 @@ are outstanding. Linux/macOS desktop login was not exercised. Native OS-matrix
 CI and the full prepush suite belong to the coordinator; MSVC compilation is
 not a Windows desktop verification.
 
-Post-merge verification is recorded below after merging the latest integration
-branch into this ticket branch.
+Post-merge: merged local `feat/windows` through `611baac` (#44 and #26) into
+this ticket branch at `a6f3e48`. `w31-final` exited 0 after rerunning formatting,
+the three targeted package suites (78 tests), portable/shell integration (9
+tests), all-target Linux and Windows MSVC lint for platform/UI/CLI/binary, and
+all-target macOS platform lint. All 18 screen snapshots matched, including the
+six new login states. Only documentation changed after this successful run.
