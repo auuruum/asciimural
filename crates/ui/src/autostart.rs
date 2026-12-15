@@ -45,7 +45,7 @@ pub fn start_daemon(
         // Closing the app's terminal must not stop the daemon.
         command.process_group(0);
     }
-    let mut child = command.spawn()?;
+    let mut child = asciimural_platform::process::without_console(&mut command).spawn()?;
     std::thread::spawn(move || exited(child.wait()));
     Ok(())
 }

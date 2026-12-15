@@ -441,13 +441,15 @@ fn open_config_folder(path: &std::path::Path) -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    let mut child = std::process::Command::new(opener)
-        .arg(dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{opener}: {e}"))?;
+    let mut child = asciimural_platform::process::without_console(
+        std::process::Command::new(opener)
+            .arg(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    )
+    .spawn()
+    .map_err(|e| format!("{opener}: {e}"))?;
     std::thread::spawn(move || child.wait());
     Ok(())
 }
