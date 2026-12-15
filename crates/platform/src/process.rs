@@ -11,8 +11,8 @@ use std::time::Duration;
 /// Releases only a console allocated for this manager, never a shell's
 /// shared console. Older Windows allocates one before our entry point;
 /// newer Windows honors the executable's detached-allocation manifest.
-/// Call only for the manager, not for synchronous CLI commands or a daemon
-/// explicitly launched in a terminal.
+/// Call only for the manager or the explicit `daemon --login` entry, not for
+/// synchronous CLI commands or an ordinary daemon launched in a terminal.
 pub fn release_manager_console() {
     #[cfg(windows)]
     {

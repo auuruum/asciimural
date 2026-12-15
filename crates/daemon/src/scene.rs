@@ -536,15 +536,16 @@ impl View {
         if paused {
             return None;
         }
+        let Some(last_draw) = self.last_draw else {
+            return Some(now);
+        };
         let at = |secs: f64| start + Duration::from_secs_f64(secs.max(0.0));
         let mut due: Option<Instant> = None;
         let mut want = |i: Instant| due = Some(due.map_or(i, |d: Instant| d.min(i)));
-
-        if self.dirty || self.last_draw.is_none() {
-            return Some(now);
-        }
         let w = &self.wallpaper;
-        if let Art::Script { next_frame, .. } = &w.art {
+        if self.dirty {
+            want(now);
+        } else if let Art::Script { next_frame, .. } = &w.art {
             want(next_frame.unwrap_or(now));
         } else if let Art::Shader(s) = &w.art {
             want(s.next_frame.unwrap_or(now));
@@ -562,12 +563,13 @@ impl View {
             want(at(change));
         }
         let due = due?;
-        // Mouse effects must not bypass a slowdown imposed by the guard.
+        // Invalidations (including uncover) and mouse effects must also
+        // respect the cap and any slowdown imposed by the guard.
         let mut cap = f64::from(limit.max(1));
         if self.slowdown > 1.0 {
             cap = cap.min(self.shader_fps());
         }
-        let earliest = self.last_draw? + Duration::from_secs_f64(1.0 / cap);
+        let earliest = last_draw + Duration::from_secs_f64(1.0 / cap);
         Some(due.max(earliest))
     }
 

@@ -2,6 +2,28 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[test]
+fn login_invocation_selects_the_daemon_without_opening_the_manager() {
+    // Help exercises the shipped parser without starting a wallpaper or touching
+    // any profile. Real sign-in/console behavior is a separate native check.
+    let output = Command::new(env!("CARGO_BIN_EXE_asciimural"))
+        .args(["daemon", "--login", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("Usage: asciimural daemon"), "{help}");
+    assert!(help.contains("--config"), "{help}");
+    assert!(
+        !help.contains("--login"),
+        "internal login flag leaked into help"
+    );
+}
+
 fn exercise(shell: &str, script: &str, args: &[&str], bom: bool) {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path().join("shell café 日本");

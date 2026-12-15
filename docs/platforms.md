@@ -88,7 +88,8 @@ See `docs/autostart.md`.
 | Mouse: buttons and scroll only on the bare desktop. `everywhere` also tracks motion over apps. Never consume Explorer clicks. | [Source audit](research/windows/input-power.md); native tests pending. |
 | No wallpaper keyboard acquisition, even with an enabled config from another OS. Preserve the settings for supported backends. | [Deferred](roadmap.md) pending a safe focus mechanism. |
 | Fullscreen detection: the foreground window covers a monitor, or `SHQueryUserNotificationState`. | not yet |
-| Autostart: the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key. Tray: `tray-icon`. | not yet |
+| Opt-in login startup: owned per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry, daemon only. | Policy and offscreen Settings tests; native sign-in pending. See [checklist](testing/windows-login.md). |
+| Tray: `tray-icon`. | not yet |
 
 #### One executable: Explorer and terminals (#21)
 
@@ -103,6 +104,19 @@ Offline commands do not start playback. Shell and native verification steps,
 including the remaining client-desktop checks, are in
 [windows-console.md](testing/windows-console.md). Cross-compilation does not
 verify console visibility.
+
+#### Opt-in login startup (#31)
+
+Settings → System reads the actual per-user login registration; it does not
+store an autostart preference in TOML. It enables only the current installed
+copy's daemon (`daemon --login`), without elevation, and never claims or removes
+a foreign/stale entry. Portable copies cannot register or read installed startup.
+The internal login invocation releases only a newly allocated console on older
+Windows; ordinary terminal commands retain #21's synchronous console behavior.
+Windows-disabled registrations have an explicit hint, and native failures remain
+visible independently of daemon/config errors. See [autostart](autostart.md) for
+the contract and [windows-login](testing/windows-login.md) for test evidence and
+the unverified Windows 10/11 native checklist.
 
 #### Static CPU desktop check (#22)
 
@@ -170,6 +184,36 @@ observations, not screenshots.
   Moon on both and check 0 fps when idle.
 - [ ] For missing/ambiguous identities check the warning and defaults in
   the app and CLI. Confirm that targeting a temporary label is refused.
+
+#### CPU playback (#26; native verification pending)
+
+Windows CPU and Auto play static, frame and Wasm `.asc` wallpapers through
+the same scenes and CPU renderer as Linux. Each view wakes for its next
+frame, limited by scene timing, the configured cap and the display refresh
+rate (when known). This is timer pacing, not vblank synchronization; the
+reported FPS is for actual submissions, not timer ticks.
+
+Repeat the scratch-config check on Windows 10 and 11. Use two displays with
+different refresh rates if possible. Record `asciimural resources --watch`
+and desktop observations, not screenshots.
+
+- [ ] Put the built-in `fire` on one display and the packed
+  `examples/scripts/fire.asc` on the other. Check that they move independently.
+  Set `fps = 6` on one and `fps = 30` on the other in the per-screen tables
+  (use the actual output keys from `status`). Lower `[playback]`'s `fps_cap`
+  to `10`; the 6 FPS view must not speed up and neither view should exceed
+  its limit.
+- [ ] Run `pause`, wait for `status` to show zero FPS, then run `resume`.
+  Check that both views resume without a burst of missed frames. Set Moon
+  on one screen and leave the other moving. Moon must return to zero FPS
+  and repaint after display damage.
+- [ ] Set a packed script with a trapping or timing-out frame on one screen.
+  Only that screen should show an error wallpaper; the other should keep
+  playing, and `status` and `pause` should still work.
+
+The automated Host tests simulate coverage; native fullscreen, session and
+power events are verified separately. The offscreen checks do not measure
+Windows timer jitter or GDI/Explorer performance.
 
 ### macOS 13+
 

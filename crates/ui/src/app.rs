@@ -41,11 +41,18 @@ pub struct App {
     pub filter: Filter,
     /// The selected screen on the Screens tab (its name).
     pub screen: Option<String>,
-    /// Whether the daemon starts at login, as last read.
+    /// Whether this copy is registered at login, as last read. A Windows
+    /// approval block is explained separately in the row hint.
     pub autostart: bool,
-    /// Whether this platform can start it at login yet.
+    /// Whether login startup can currently be changed safely.
     pub autostart_supported: bool,
     pub autostart_hint: Option<&'static str>,
+    /// A native login read/write failure, independent of daemon/config errors.
+    pub autostart_error: Option<String>,
+    /// Keep a failed mutation visible until the user retries successfully.
+    pub autostart_change_error: Option<String>,
+    #[cfg(windows)]
+    login_checked: Option<std::time::Instant>,
     /// The settings file, as shown in Settings.
     pub config_path: String,
     /// Result of the last file drop.
@@ -64,7 +71,7 @@ impl App {
         let config_path = profile
             .map(|p| home_relative(p.config()))
             .unwrap_or_default();
-        App {
+        let app = App {
             remote,
             previews: Previews::new(clock),
             tab: Tab::Library,
@@ -79,12 +86,56 @@ impl App {
             } else {
                 Some("Start at login isn't available in portable mode.")
             },
+            autostart_error: None,
+            autostart_change_error: None,
+            #[cfg(windows)]
+            login_checked: None,
             config_path,
             import_note: None,
             importing: None,
             dropped: Vec::new(),
             accent: theme::FALLBACK_ACCENT,
-        }
+        };
+        #[cfg(windows)]
+        let app = {
+            let mut app = app;
+            app.refresh_login();
+            app
+        };
+        app
+    }
+
+    /// Apply a system login observation. Also used with fixed daemon state in
+    /// offscreen tests; it never reads or changes a native startup entry.
+    pub fn apply_login_state(&mut self, state: Result<asciimural_platform::login::State, String>) {
+        use asciimural_platform::login::State;
+        self.autostart_error = None;
+        self.autostart = matches!(&state, Ok(State::On | State::Blocked));
+        self.autostart_supported = matches!(&state, Ok(State::Off | State::On | State::Blocked));
+        self.autostart_hint = match state {
+            Ok(State::Off | State::On) => None,
+            Ok(State::Portable) => Some("Start at login isn't available in portable mode."),
+            Ok(State::Foreign) => Some(
+                "Another copy or a stale entry owns Start at login. Disable it from that copy or inspect the Windows Run entry.",
+            ),
+            Ok(State::Blocked) => Some(
+                "Registered, but Windows disabled startup. Enable asciimural in Windows Settings → Apps → Startup.",
+            ),
+            Err(error) => {
+                self.autostart_error = Some(error);
+                Some("Start at login couldn't be read. Check permissions and try again.")
+            }
+        };
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn refresh_login(&mut self) {
+        // Fixed-state/offscreen apps must never query the user's registry.
+        let Some(profile) = &self.remote.profile else {
+            return;
+        };
+        self.apply_login_state(crate::autostart::state(profile.portable()));
+        self.login_checked = Some(std::time::Instant::now());
     }
 
     /// The preview entry a `wallpaper` setting selects.
@@ -307,6 +358,19 @@ impl App {
         theme::set_accent(ui.ctx(), self.accent);
         self.shortcuts(ui);
         self.drops(ui);
+        #[cfg(windows)]
+        if self.tab == Tab::Settings {
+            if self
+                .login_checked
+                .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(1))
+            {
+                self.refresh_login();
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
+        } else {
+            self.login_checked = None;
+        }
 
         egui::Panel::top("header")
             .exact_size(56.0)

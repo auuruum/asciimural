@@ -11,7 +11,7 @@ use asciimural_core::{Config, builtin};
 use asciimural_ipc::{Request, ScreenArea, ScreenStatus, Status, WallpaperStatus};
 use asciimural_ui::{App, Clock, Command, Entry, Remote, Tab};
 use egui::accesskit::Role;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, SnapshotOptions};
 
 fn screen(
@@ -416,6 +416,83 @@ fn settings() {
     a.tab = Tab::Settings;
     let mut h = harness(a);
     snapshot(&mut h, "settings");
+}
+
+#[test]
+fn windows_login_states_are_visible_without_a_daemon_or_valid_config() {
+    use asciimural_platform::login::State;
+    let _gpu = gpu();
+    let mut results = egui_kittest::SnapshotResults::new();
+    for (name, state, on, available, explanation) in [
+        (
+            "off",
+            Ok(State::Off),
+            false,
+            true,
+            "Runs the wallpaper daemon when you sign in",
+        ),
+        (
+            "on",
+            Ok(State::On),
+            true,
+            true,
+            "Runs the wallpaper daemon when you sign in",
+        ),
+        (
+            "portable",
+            Ok(State::Portable),
+            false,
+            false,
+            "Start at login isn't available in portable mode.",
+        ),
+        (
+            "foreign",
+            Ok(State::Foreign),
+            false,
+            false,
+            "Another copy or a stale entry owns Start at login. Disable it from that copy or inspect the Windows Run entry.",
+        ),
+        (
+            "blocked",
+            Ok(State::Blocked),
+            true,
+            true,
+            "Registered, but Windows disabled startup. Enable asciimural in Windows Settings → Apps → Startup.",
+        ),
+        (
+            "failure",
+            Err("Can't read Start at login: access denied".to_owned()),
+            false,
+            false,
+            "Can't read Start at login: access denied",
+        ),
+    ] {
+        let mut a = app();
+        a.tab = Tab::Settings;
+        a.remote.link = asciimural_ui::Link::Down("not running".into());
+        a.remote.disk_error = Some("invalid TOML".into());
+        a.apply_login_state(state);
+        assert_eq!(a.autostart, on, "{name}");
+        assert_eq!(a.autostart_supported, available, "{name}");
+        let mut h = harness(a);
+        h.run();
+        h.get_by_label("Start at login").scroll_to_me();
+        h.run();
+        let login = h.get_by_label("Start at login");
+        assert_eq!(login.accesskit_node().is_disabled(), !available, "{name}");
+        if name == "failure" {
+            h.get_by_label(explanation);
+        } else {
+            assert_eq!(
+                login.accesskit_node().description().as_deref(),
+                Some(explanation),
+                "{name}"
+            );
+        }
+        snapshot(&mut h, &format!("windows_login_{name}"));
+        results.extend_harness(&mut h);
+    }
+    results.unwrap();
 }
 
 #[test]

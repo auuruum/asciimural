@@ -2,7 +2,8 @@
 //!
 //! Linux: the systemd user unit when the session runs
 //! `graphical-session.target` (KDE Plasma, COSMIC, uwsm), otherwise an XDG
-//! autostart entry. Windows and macOS arrive with those backends.
+//! autostart entry. Windows uses the shared owned HKCU Run integration.
+//! macOS remains explicitly unsupported.
 
 use std::io;
 use std::process::{Command, ExitStatus, Stdio};
@@ -15,7 +16,16 @@ pub fn enabled() -> bool {
 /// Turns starting at login on or off. Turning it off doesn't stop a
 /// running daemon.
 pub fn set(on: bool) -> Result<(), String> {
+    let profile = asciimural_ipc::Profile::current().map_err(|e| e.to_string())?;
+    if profile.portable() {
+        return Err("Start at login isn't available in portable mode.".into());
+    }
     imp::set(on)
+}
+
+#[cfg(windows)]
+pub fn state(portable: bool) -> Result<asciimural_platform::login::State, String> {
+    imp::state(portable)
 }
 
 /// A hint for the Settings row, when the desktop needs something more.
@@ -189,7 +199,45 @@ mod imp {
     }
 }
 
-#[cfg(not(all(unix, not(target_os = "macos"))))]
+#[cfg(windows)]
+mod imp {
+    use asciimural_platform::login::{State, WindowsStartup};
+
+    pub const SUPPORTED: bool = true;
+
+    fn startup(portable: bool) -> Result<WindowsStartup, String> {
+        if portable {
+            return Ok(WindowsStartup::new("", true));
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = exe
+            .to_str()
+            .ok_or("The executable path isn't valid Unicode.")?;
+        Ok(WindowsStartup::new(exe, false))
+    }
+
+    pub fn state(portable: bool) -> Result<State, String> {
+        startup(portable)?
+            .system_state()
+            .map_err(|e| format!("Can't read Start at login: {e}"))
+    }
+
+    pub fn enabled() -> bool {
+        matches!(state(false), Ok(State::On | State::Blocked))
+    }
+
+    pub fn set(on: bool) -> Result<(), String> {
+        startup(false)?
+            .set_system(on)
+            .map_err(|e| format!("Can't change Start at login: {e}"))
+    }
+
+    pub fn hint() -> Option<&'static str> {
+        None
+    }
+}
+
+#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 mod imp {
     pub const SUPPORTED: bool = false;
 
@@ -199,7 +247,7 @@ mod imp {
 
     pub fn set(_: bool) -> Result<(), String> {
         Err("starting at login is not supported yet on this platform \
-             (planned with the Windows and macOS backends)"
+             (planned with the macOS backend)"
             .into())
     }
 

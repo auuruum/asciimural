@@ -35,6 +35,9 @@ pub enum Command {
         /// Settings file to use instead of the default one.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
+        /// Internal login entry: release only a console allocated for this process.
+        #[arg(long, hide = true)]
+        login: bool,
     },
     /// Show a wallpaper, on every screen or on one.
     Set {
@@ -260,7 +263,10 @@ pub fn main() -> ExitCode {
             asciimural_platform::process::release_manager_console();
             asciimural_ui::run()
         }
-        Some(Command::Daemon { config }) => {
+        Some(Command::Daemon { config, login }) => {
+            if login {
+                asciimural_platform::process::release_manager_console();
+            }
             return match asciimural_daemon::run(asciimural_daemon::Options { config }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
