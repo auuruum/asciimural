@@ -112,6 +112,10 @@ active renderer and measured fps (idle static wallpapers reach 0 fps). See
 protocol](docs/ipc.md). If upgrading from IPC v1 or earlier, stop the old daemon
 before starting the new one.
 
+Run `asciimural doctor` to check your profile and daemon connection without
+starting the daemon or changing anything. Use `asciimural doctor --json`
+for the [versioned diagnostics report](docs/doctor.md).
+
 You can also render a frame of a wallpaper to a picture:
 
 ```sh

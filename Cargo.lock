@@ -361,6 +361,7 @@ dependencies = [
  "ksni",
  "log",
  "notify",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

@@ -5,6 +5,7 @@
 pub mod budget;
 mod control;
 mod cost;
+pub mod doctor;
 mod import;
 mod live;
 mod notice;
