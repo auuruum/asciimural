@@ -171,6 +171,36 @@ observations, not screenshots.
 - [ ] For missing/ambiguous identities check the warning and defaults in
   the app and CLI. Confirm that targeting a temporary label is refused.
 
+#### CPU playback (#26; native verification pending)
+
+Windows CPU and Auto play static, frame and Wasm `.asc` wallpapers through
+the same scenes and CPU renderer as Linux. Each view wakes for its next
+frame, limited by scene timing, the configured cap and the display refresh
+rate (when known). This is timer pacing, not vblank synchronization; the
+reported FPS is for actual submissions, not timer ticks.
+
+Repeat the scratch-config check on Windows 10 and 11. Use two displays with
+different refresh rates if possible. Record `asciimural resources --watch`
+and desktop observations, not screenshots.
+
+- [ ] Put the built-in `fire` on one display and the packed
+  `examples/scripts/fire.asc` on the other. Check that they move independently.
+  Set `fps = 6` on one and `fps = 30` on the other in the per-screen tables
+  (use the actual output keys from `status`). Lower `[playback]`'s `fps_cap`
+  to `10`; the 6 FPS view must not speed up and neither view should exceed
+  its limit.
+- [ ] Run `pause`, wait for `status` to show zero FPS, then run `resume`.
+  Check that both views resume without a burst of missed frames. Set Moon
+  on one screen and leave the other moving. Moon must return to zero FPS
+  and repaint after display damage.
+- [ ] Set a packed script with a trapping or timing-out frame on one screen.
+  Only that screen should show an error wallpaper; the other should keep
+  playing, and `status` and `pause` should still work.
+
+The automated Host tests simulate coverage; native fullscreen, session and
+power events are verified separately. The offscreen checks do not measure
+Windows timer jitter or GDI/Explorer performance.
+
 ### macOS 13+
 
 | Note | Verified |

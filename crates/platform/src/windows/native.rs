@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use asciimural_render_cpu::{Canvas, Font, PixelFormat, Renderer};
+use asciimural_render_cpu::{Canvas, Damage, Font, PixelFormat, Renderer, Shown};
 
 use crate::{
     ActiveRenderer, Drawn, Error, Host, Picture, RendererMode, Screen, ScreenId, Waker, process,
@@ -56,10 +56,34 @@ impl Drop for Pump {
 struct Output {
     size: (u32, u32),
     canvas: Option<Canvas>,
+    rasterized: Option<Shown>,
+    repaint: bool,
+    refresh_period: Option<Duration>,
+    last_frame: Option<Instant>,
     started: Option<Duration>,
 }
 
 impl Output {
+    fn deadline(&self, scene: Instant) -> Instant {
+        // GDI doesn't pace against vblank. Never schedule faster than the
+        // current view's refresh rate, and don't replay missed intervals.
+        self.last_frame
+            .zip(self.refresh_period)
+            .map_or(scene, |(last, period)| scene.max(last + period))
+    }
+
+    fn drawn(&mut self, presented: bool) -> Drawn {
+        let cpu = process::cpu_time()
+            .zip(self.started.take())
+            .map(|(end, start)| end.saturating_sub(start))
+            .unwrap_or_default();
+        Drawn {
+            presented,
+            cpu,
+            ..Default::default()
+        }
+    }
+
     fn draw(
         &mut self,
         id: ScreenId,
@@ -75,24 +99,38 @@ impl Output {
         } else if host.shows_shader(id) {
             host.wallpaper_failed(
                 id,
-                "Windows shader playback isn't available yet. Choose a static wallpaper.",
+                "Windows shader playback isn't available yet. Choose a static, frame or script wallpaper.",
             );
         }
         self.started = process::cpu_time();
-        let Some(frame) = host.frame(id, Instant::now()) else {
+        let now = Instant::now();
+        let Some(frame) = host.frame(id, now) else {
             return Ok(());
         };
         let Picture::Grid(grid) = frame.picture else {
-            host.wallpaper_failed(id, "Choose a static wallpaper for Windows playback.");
+            host.wallpaper_failed(id, "Choose a static, frame or script wallpaper.");
             host.redraw(id);
             return Ok(());
         };
-        let mut canvas = self
+        self.last_frame = Some(now);
+        let canvas = self
             .canvas
-            .take()
+            .as_mut()
             .expect("only draw with a returned canvas");
-        renderer.draw(grid, &frame.placement, frame.background, &mut canvas);
-        pump.send(Some((id, canvas)))
+        let damage = renderer.draw_update(
+            grid,
+            &frame.placement,
+            frame.background,
+            &mut canvas.target(),
+            &mut self.rasterized,
+        );
+        // The canvas survives a GDI copy. Explorer damage still needs a
+        // submission, even when none of the pixels in our canvas changed.
+        if !std::mem::take(&mut self.repaint) && matches!(damage, Damage::None) {
+            host.shown(id, now, self.drawn(false));
+            return Ok(());
+        }
+        pump.send(Some((id, self.canvas.take().unwrap())))
     }
 }
 
@@ -134,12 +172,17 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
         let next = outputs
             .iter()
             .filter(|(_, out)| out.canvas.is_some())
-            .filter_map(|(&id, _)| host.next_frame(id, now).map(|time| (time, id)))
+            .filter_map(|(&id, out)| {
+                host.next_frame(id, now)
+                    .map(|time| (out.deadline(time), id))
+            })
             .min();
         let due = next.map(|(time, _)| time).or(probe_deadline);
         let event = match due {
             None => events.recv().ok(),
-            Some(deadline) => match events.recv_timeout(deadline.saturating_duration_since(now)) {
+            Some(deadline) => match events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
                 Ok(event) => Some(event),
                 Err(RecvTimeoutError::Disconnected) => None,
                 Err(RecvTimeoutError::Timeout) => {
@@ -172,42 +215,49 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
                     Output {
                         size,
                         canvas: Some(Canvas::new(screen.width, screen.height, PixelFormat::Bgra)),
+                        rasterized: None,
+                        repaint: true,
+                        refresh_period: None,
+                        last_frame: None,
                         started: None,
                     }
                 });
-                if out.size != size && out.canvas.is_some() {
-                    out.canvas = Some(Canvas::new(screen.width, screen.height, PixelFormat::Bgra));
+                if out.size != size {
+                    out.rasterized = None;
+                    if out.canvas.is_some() {
+                        out.canvas =
+                            Some(Canvas::new(screen.width, screen.height, PixelFormat::Bgra));
+                    }
                 }
                 out.size = size;
+                out.repaint = true;
+                out.refresh_period = screen
+                    .refresh_mhz
+                    .filter(|&rate| rate != 0)
+                    .map(|rate| Duration::from_secs_f64(1000.0 / f64::from(rate)));
             }
             Some(Event::Removed(id)) => {
                 outputs.remove(&id);
                 host.screen_removed(id);
             }
-            Some(Event::Invalidate(id)) => host.redraw(id),
+            Some(Event::Invalidate(id)) => {
+                if let Some(out) = outputs.get_mut(&id) {
+                    out.repaint = true;
+                    host.redraw(id);
+                }
+            }
             Some(Event::Presented(id, canvas)) => {
                 let Some(d) = outputs.get_mut(&id) else {
                     continue;
                 };
                 if d.size != (canvas.width(), canvas.height()) {
                     d.canvas = Some(Canvas::new(d.size.0, d.size.1, PixelFormat::Bgra));
+                    d.rasterized = None;
                     host.redraw(id);
                     continue;
                 }
                 d.canvas = Some(canvas);
-                let cpu = process::cpu_time()
-                    .zip(d.started)
-                    .map(|(end, start)| end.saturating_sub(start))
-                    .unwrap_or_default();
-                host.shown(
-                    id,
-                    Instant::now(),
-                    Drawn {
-                        presented: true,
-                        cpu,
-                        ..Default::default()
-                    },
-                );
+                host.shown(id, Instant::now(), d.drawn(true));
             }
             Some(Event::Failed(message)) => {
                 for id in outputs.keys() {

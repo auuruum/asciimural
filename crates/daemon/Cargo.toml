@@ -28,6 +28,7 @@ tokio.workspace = true
 toml_edit.workspace = true
 
 [dev-dependencies]
+png.workspace = true
 serde_json.workspace = true
 wat.workspace = true
 
