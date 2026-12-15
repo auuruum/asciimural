@@ -251,7 +251,13 @@ pub fn main() -> ExitCode {
     let result = match cli.command {
         None => asciimural_ui::run(),
         Some(Command::Daemon { config }) => {
-            asciimural_daemon::run(asciimural_daemon::Options { config })
+            return match asciimural_daemon::run(asciimural_daemon::Options { config }) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("asciimural: {err}");
+                    ExitCode::from(asciimural_daemon::failure_exit_code(err.as_ref()))
+                }
+            };
         }
         Some(Command::Build {
             script,
@@ -288,7 +294,7 @@ pub fn main() -> ExitCode {
             wallpaper,
             screen,
             force,
-        }) => remote::run(remote::set(wallpaper, screen, force)),
+        }) => remote::run_set(wallpaper, screen, force),
         Some(Command::Resources { watch, json }) => resources::run(watch, json),
         Some(Command::Check {
             file,
@@ -318,12 +324,12 @@ pub fn main() -> ExitCode {
         Some(Command::Skill {
             action: SkillAction::Install { print, dir },
         }) => skill::install(print, dir.as_deref()),
-        Some(Command::Next) => remote::run(Ok(asciimural_ipc::Request::Next)),
-        Some(Command::Pause) => remote::run(Ok(asciimural_ipc::Request::Pause)),
-        Some(Command::Resume) => remote::run(Ok(asciimural_ipc::Request::Resume)),
+        Some(Command::Next) => remote::run(asciimural_ipc::Request::Next),
+        Some(Command::Pause) => remote::run(asciimural_ipc::Request::Pause),
+        Some(Command::Resume) => remote::run(asciimural_ipc::Request::Resume),
         Some(Command::Import { file }) => import(&file),
-        Some(Command::List) => remote::run(Ok(asciimural_ipc::Request::List)),
-        Some(Command::Status) => remote::run(Ok(asciimural_ipc::Request::Status)),
+        Some(Command::List) => remote::run(asciimural_ipc::Request::List),
+        Some(Command::Status) => remote::run(asciimural_ipc::Request::Status),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -337,8 +343,8 @@ pub fn main() -> ExitCode {
 type BoxError = Box<dyn std::error::Error>;
 
 fn import(path: &Path) -> Result<(), BoxError> {
-    let dir = asciimural_daemon::library_dir()?;
-    let result = asciimural_daemon::import(path, &dir)?;
+    let profile = asciimural_ipc::Profile::current()?;
+    let result = asciimural_daemon::import(path, profile.library())?;
     println!("{}", result.path.display());
     Ok(())
 }

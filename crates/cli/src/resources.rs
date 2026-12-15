@@ -113,17 +113,18 @@ pub fn run(watch: bool, json: bool) -> Result<(), BoxError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let endpoint = Endpoint::current().map_err(|e| e.to_string());
+    let profile = asciimural_ipc::Profile::current().map_err(|e| e.to_string());
+    let endpoint = profile.as_ref().map(asciimural_ipc::Profile::endpoint);
     let mut meters = BTreeMap::new();
-    if !watch && app(endpoint.as_ref().ok(), &mut meters).state == "running" {
+    if !watch && app(endpoint.ok(), &mut meters).state == "running" {
         // The daemon already keeps ten seconds of history. An app has to
         // be sampled here, without asking it to wake a hidden window.
         std::thread::sleep(Duration::from_secs(10));
     }
     loop {
         let start = Instant::now();
-        let resources = fetch(&runtime, endpoint.as_ref());
-        let app = app(endpoint.as_ref().ok(), &mut meters);
+        let resources = fetch(&runtime, endpoint);
+        let app = app(endpoint.ok(), &mut meters);
         let apps: Vec<ProcessUsage> = app.usage.iter().cloned().collect();
         if json {
             let total = resources.as_ref().ok().map(|r| {

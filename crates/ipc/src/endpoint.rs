@@ -2,7 +2,7 @@
 
 use std::fs::{File, TryLockError};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -68,17 +68,43 @@ pub struct Endpoint {
     directory: PathBuf,
 }
 
-impl Endpoint {
-    /// Per-user endpoint. `ASCIIMURAL_RUNTIME_DIR` isolates a scratch instance
-    /// when set for both the daemon and the client.
-    pub fn current() -> io::Result<Self> {
-        let directory = match std::env::var_os("ASCIIMURAL_RUNTIME_DIR") {
-            Some(path) => path.into(),
-            None => os::default_directory()?,
-        };
-        Self::in_directory(directory)
-    }
+pub(crate) fn for_profile(
+    data: Option<&Path>,
+    override_dir: Option<PathBuf>,
+) -> io::Result<Endpoint> {
+    let directory = match (data, override_dir) {
+        (None, None) => os::default_directory()?,
+        (None, Some(dir)) => dir,
+        (Some(data), None) => portable_sibling(&os::portable_runtime_base()?, data),
+        (Some(data), Some(dir)) => {
+            // A shared scratch override must not connect portable copies to
+            // each other or to an installed profile.
+            let base = Endpoint::in_directory(dir)?;
+            portable_sibling(&base.directory, data)
+        }
+    };
+    Endpoint::in_directory(directory)
+}
 
+/// Keep Unix socket paths short even when the executable's path is long.
+fn portable_sibling(base: &Path, data: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for path in [base, data] {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        hash.update(bytes.len().to_le_bytes());
+        hash.update(bytes);
+    }
+    let digest = hash.finalize();
+    let mut name = String::from("am-p-");
+    for byte in &digest[..16] {
+        use std::fmt::Write;
+        write!(&mut name, "{byte:02x}").expect("writing to a String");
+    }
+    base.with_file_name(name)
+}
+
+impl Endpoint {
     pub fn in_directory(directory: PathBuf) -> io::Result<Self> {
         if !directory.is_absolute() {
             return Err(io::Error::new(

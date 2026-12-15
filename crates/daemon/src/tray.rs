@@ -3,12 +3,14 @@
 
 use std::sync::Arc;
 
+use asciimural_ipc::Endpoint;
 use asciimural_platform::Waker;
 
 use crate::live::Live;
 
 /// Starts and stops the tray icon to follow `system.tray`.
 pub(crate) struct Tray {
+    endpoint: Endpoint,
     live: Arc<Live>,
     waker: Waker,
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -18,8 +20,9 @@ pub(crate) struct Tray {
 }
 
 impl Tray {
-    pub fn new(live: Arc<Live>, waker: Waker) -> Self {
+    pub fn new(endpoint: Endpoint, live: Arc<Live>, waker: Waker) -> Self {
         Tray {
+            endpoint,
             live,
             waker,
             #[cfg(all(unix, not(target_os = "macos")))]
@@ -36,10 +39,12 @@ impl Tray {
         }
         match (on, self.handle.take()) {
             (true, Some(handle)) => self.handle = Some(handle),
-            (true, None) => match sni::start(self.live.clone(), self.waker.clone()) {
-                Ok(handle) => self.handle = Some(handle),
-                Err(e) => log::warn!("no tray icon: {e}"),
-            },
+            (true, None) => {
+                match sni::start(self.endpoint.clone(), self.live.clone(), self.waker.clone()) {
+                    Ok(handle) => self.handle = Some(handle),
+                    Err(e) => log::warn!("no tray icon: {e}"),
+                }
+            }
             (false, Some(handle)) => {
                 handle.shutdown().wait();
             }
@@ -49,7 +54,7 @@ impl Tray {
 
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     pub fn enable(&mut self, on: bool) {
-        let _ = (&self.live, &self.waker);
+        let _ = (&self.endpoint, &self.live, &self.waker);
         if on && !std::mem::replace(&mut self.warned, true) {
             log::info!(
                 "the tray icon is not supported yet on this platform \
@@ -72,12 +77,11 @@ mod sni {
     use crate::live::Live;
 
     /// Sends `request` to this daemon from a short-lived thread.
-    fn send(request: Request) {
+    fn send(endpoint: Endpoint, request: Request) {
         let _ = std::thread::Builder::new()
             .name("tray-command".into())
             .spawn(move || {
                 let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-                    let endpoint = asciimural_ipc::Endpoint::current()?;
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
@@ -120,10 +124,10 @@ mod sni {
     }
 
     pub fn start(
+        endpoint: Endpoint,
         live: Arc<Live>,
         waker: Waker,
     ) -> Result<ksni::blocking::Handle<Icon>, Box<dyn std::error::Error>> {
-        let endpoint = Endpoint::current()?;
         let (_, mut events) = live.subscribe();
         let handle = Icon {
             live,
@@ -181,19 +185,24 @@ mod sni {
             vec![
                 StandardItem {
                     label: if paused { "Resume" } else { "Pause" }.into(),
-                    activate: Box::new(move |_: &mut Icon| {
-                        send(if paused {
-                            Request::Resume
-                        } else {
-                            Request::Pause
-                        })
+                    activate: Box::new(move |icon: &mut Icon| {
+                        send(
+                            icon.endpoint.clone(),
+                            if paused {
+                                Request::Resume
+                            } else {
+                                Request::Pause
+                            },
+                        )
                     }),
                     ..Default::default()
                 }
                 .into(),
                 StandardItem {
                     label: "Next wallpaper".into(),
-                    activate: Box::new(|_: &mut Icon| send(Request::Next)),
+                    activate: Box::new(|icon: &mut Icon| {
+                        send(icon.endpoint.clone(), Request::Next)
+                    }),
                     ..Default::default()
                 }
                 .into(),

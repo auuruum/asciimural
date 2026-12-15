@@ -6,6 +6,8 @@ use interprocess::local_socket::{ConnectOptions, GenericFilePath, ToFsName};
 
 use super::*;
 
+pub(super) use default_directory as portable_runtime_base;
+
 fn uid() -> u32 {
     // SAFETY: geteuid has no arguments or preconditions.
     unsafe { libc::geteuid() }
