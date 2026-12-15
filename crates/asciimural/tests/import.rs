@@ -252,12 +252,25 @@ fn read_only_library_allows_listing_and_duplicates_but_refuses_new_imports() {
     fs::write(library.join("moon.asc"), MOON).unwrap();
     fs::write(root.join("duplicate.asc"), MOON).unwrap();
     fs::write(root.join("new.asc"), DONUT).unwrap();
-    let account = success(Command::new("whoami").output().unwrap());
-    let guard = DenyWrite(&library, account);
+    let identity = Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .unwrap();
+    assert!(identity.status.success());
+    // The SID is ASCII even if the account name uses the system code page.
+    let identity = String::from_utf8_lossy(&identity.stdout);
+    let sid = identity
+        .trim()
+        .rsplit(',')
+        .next()
+        .unwrap()
+        .trim_matches('"');
+    assert!(sid.starts_with("S-1-"), "expected a Windows SID");
+    let guard = DenyWrite(&library, format!("*{sid}"));
     let status = Command::new("icacls")
         .arg(&library)
         .arg("/deny")
-        .arg(format!("{}:(OI)(CI)(W)", guard.1))
+        .arg(format!("{}:(WD,AD)", guard.1))
         .status()
         .unwrap();
     assert!(status.success(), "deny writes to the test library");
