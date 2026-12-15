@@ -2,6 +2,7 @@
 
 mod build;
 mod check;
+mod doctor;
 mod frames;
 mod new;
 mod remote;
@@ -65,6 +66,12 @@ pub enum Command {
     List,
     /// Show each screen, its wallpaper, the renderer and the fps.
     Status,
+    /// Diagnose the current profile without starting the daemon or changing anything.
+    Doctor {
+        /// Print the versioned, sanitized report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show what asciimural costs: CPU, memory and video memory, per screen.
     Resources {
         /// Update every second, like `top`, until Ctrl+C.
@@ -298,6 +305,7 @@ pub fn main() -> ExitCode {
             screen,
             force,
         }) => remote::run_set(wallpaper, screen, force),
+        Some(Command::Doctor { json }) => return doctor::run(json),
         Some(Command::Resources { watch, json }) => resources::run(watch, json),
         Some(Command::Check {
             file,

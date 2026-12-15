@@ -12,7 +12,7 @@ use asciimural_core::{Config, Wallpaper, builtin};
 use asciimural_ipc::{ErrorCode, Failure, LibraryEntry};
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
-const MAX_SETTINGS: usize = 128 * 1024;
+pub(crate) const MAX_SETTINGS: usize = 128 * 1024;
 pub(crate) const MAX_LIBRARY_ENTRIES: usize = 512;
 
 pub(crate) struct Settings {
