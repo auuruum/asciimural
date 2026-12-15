@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 use crate::Area;
 use crate::{Adapters, Frame, KeyboardEvent, MouseMode, PointerEvent};
-use asciimural_core::{Cell, Grid, Placement, Rgb};
+use asciimural_core::{Cell, Fit, Grid, Placement, Rgb};
 
 struct Still {
     grid: Grid,
@@ -15,6 +15,9 @@ struct Still {
     history: Vec<Screen>,
     error: Option<String>,
     quit: bool,
+    ticks_per_color: Option<usize>,
+    ticks: BTreeMap<ScreenId, Vec<Instant>>,
+    skipped: usize,
 }
 
 impl Host for Still {
@@ -68,20 +71,30 @@ impl Host for Still {
         unreachable!()
     }
     fn next_frame(&mut self, id: ScreenId, now: Instant) -> Option<Instant> {
-        self.dirty.contains(&id).then_some(now)
+        (self.ticks_per_color.is_some() || self.dirty.contains(&id)).then_some(now)
     }
-    fn frame(&mut self, id: ScreenId, _: Instant) -> Option<Frame<'_>> {
-        assert!(self.dirty.remove(&id));
+    fn frame(&mut self, id: ScreenId, now: Instant) -> Option<Frame<'_>> {
+        assert!(self.dirty.remove(&id) || self.ticks_per_color.is_some());
+        let ticks = self.ticks.entry(id).or_default();
+        if let Some(hold) = self.ticks_per_color {
+            let red = (ticks.len() / hold % 2) as u8 * 255;
+            self.grid.cells_mut()[0] = Cell::blank(Rgb::WHITE, Rgb::new(red, 0, 0));
+        }
+        ticks.push(now);
         Some(Frame {
             picture: Picture::Grid(&self.grid),
-            placement: Placement::covering(12.0, 8, 8, Font::bundled().cell_metrics()),
+            placement: Placement::for_art(1, 1, 8, 8, Font::bundled().cell_metrics(), Fit::Fill),
             background: Rgb::BLACK,
         })
     }
     fn adapters(&mut self, _: Adapters) {}
     fn shown(&mut self, id: ScreenId, _: Instant, drawn: Drawn) {
-        assert!(self.screens.contains_key(&id) && drawn.presented);
-        self.shown += 1;
+        assert!(self.screens.contains_key(&id));
+        if drawn.presented {
+            self.shown += 1;
+        } else {
+            self.skipped += 1;
+        }
     }
 }
 
@@ -94,6 +107,9 @@ fn still() -> Still {
         history: Vec::new(),
         error: None,
         quit: false,
+        ticks_per_color: None,
+        ticks: BTreeMap::new(),
+        skipped: 0,
     }
 }
 
@@ -353,6 +369,98 @@ fn ambiguous_targets_get_no_persistent_key_even_inside_a_clone_group() {
             assert_eq!(screen.settings_key(), "default");
         }
     }
+}
+
+#[test]
+fn animated_views_wake_on_their_own_refresh_deadlines() {
+    let mut host = still();
+    host.ticks_per_color = Some(1);
+    let (send, events) = mpsc::channel();
+    let (frames, receive) = mpsc::channel();
+    send.send(Event::Ready(Pump {
+        frames,
+        wake: Box::new(|| true),
+    }))
+    .unwrap();
+    for (id, rate) in [(1, 20_000), (2, 59_940)] {
+        send.send(Event::Screen(Screen {
+            id,
+            primary: id == 1,
+            name: format!("display-{id}"),
+            assignment_warning: None,
+            description: String::new(),
+            width: 8,
+            height: 8,
+            area: None,
+            refresh_mhz: Some(rate),
+        }))
+        .unwrap();
+    }
+    let shell = std::thread::spawn(move || {
+        let mut count = [0; 2];
+        while count[0] < 2 || count[1] < 3 {
+            let (id, canvas) = receive
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            count[id as usize - 1] += 1;
+            send.send(Event::Presented(id, canvas)).unwrap();
+        }
+        send.send(Event::Wake).unwrap();
+    });
+    serve(&mut host, events);
+    shell.join().unwrap();
+    for (id, minimum) in [
+        (1, Duration::from_millis(50)),
+        (2, Duration::from_micros(16_683)),
+    ] {
+        assert!(
+            host.ticks[&id]
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] >= minimum)
+        );
+    }
+}
+
+#[test]
+fn identical_cpu_frames_do_not_submit_again() {
+    let mut host = still();
+    host.ticks_per_color = Some(2);
+    let (send, events) = mpsc::channel();
+    let (frames, receive) = mpsc::channel();
+    send.send(Event::Ready(Pump {
+        frames,
+        wake: Box::new(|| true),
+    }))
+    .unwrap();
+    send.send(Event::Screen(Screen {
+        id: 1,
+        primary: true,
+        name: "primary".into(),
+        assignment_warning: None,
+        description: String::new(),
+        width: 8,
+        height: 8,
+        area: None,
+        refresh_mhz: Some(60_000),
+    }))
+    .unwrap();
+    let shell = std::thread::spawn(move || {
+        let mut colors = Vec::new();
+        for _ in 0..2 {
+            let (id, canvas) = receive
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            colors.push(canvas.get(4, 4));
+            send.send(Event::Presented(id, canvas)).unwrap();
+        }
+        send.send(Event::Wake).unwrap();
+        colors
+    });
+    serve(&mut host, events);
+    assert_eq!(shell.join().unwrap(), [Rgb::BLACK, Rgb::new(255, 0, 0)]);
+    assert_eq!((host.shown, host.skipped), (2, 1));
 }
 
 #[test]
