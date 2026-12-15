@@ -90,6 +90,20 @@ See `docs/autostart.md`.
 | Fullscreen detection: the foreground window covers a monitor, or `SHQueryUserNotificationState`. | not yet |
 | Autostart: the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key. Tray: `tray-icon`. | not yet |
 
+#### One executable: Explorer and terminals (#21)
+
+The executable keeps the console subsystem so cmd and PowerShell wait for CLI
+completion and preserve exit status. Windows 11 24H2 (build 26100) and newer
+honor its embedded detached console allocation policy. On older Windows a
+direct Explorer launch may briefly flash a console; the manager releases only
+its private console, never an existing terminal. Manager-spawned daemon
+processes request no console on every supported Windows version.
+
+Offline commands do not start playback. Shell and native verification steps,
+including the remaining client-desktop checks, are in
+[windows-console.md](testing/windows-console.md). Cross-compilation does not
+verify console visibility.
+
 #### Static CPU desktop check (#22)
 
 This targets one child per Windows desktop view using the normal Explorer

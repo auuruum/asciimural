@@ -1,0 +1,283 @@
+//! Real-shell contracts for the single shipped executable. No desktop required.
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn exercise(shell: &str, script: &str, args: &[&str], bom: bool) {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().join("shell café 日本");
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join(if cfg!(windows) {
+        "mural test.exe"
+    } else {
+        "mural test"
+    });
+    std::fs::hard_link(env!("CARGO_BIN_EXE_asciimural"), &exe)
+        .or_else(|_| std::fs::copy(env!("CARGO_BIN_EXE_asciimural"), &exe).map(|_| ()))
+        .unwrap();
+    std::fs::write(dir.join("broken.asc"), "not a wallpaper").unwrap();
+    let file = dir.join(if shell == "cmd.exe" {
+        "test.cmd"
+    } else if shell == "sh" {
+        "test.sh"
+    } else {
+        "test.ps1"
+    });
+    // Windows PowerShell 5.1 requires a BOM for UTF-8 script source.
+    std::fs::write(
+        &file,
+        format!("{}{script}", if bom { "\u{feff}" } else { "" }),
+    )
+    .unwrap();
+    let log = std::fs::File::create(dir.join("shell.log")).unwrap();
+    let mut child = Command::new(shell)
+        .args(args)
+        .arg(&file)
+        .current_dir(&dir)
+        .env("MURAL_EXE", &exe)
+        .env("PROJECT", "waves café 日本")
+        .env("ASCIIMURAL_RUNTIME_DIR", dir.join("ipc"))
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{shell} did not complete synchronously within 180 seconds");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        status.success(),
+        "{shell}: {}",
+        std::fs::read_to_string(dir.join("shell.log")).unwrap()
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["check"], 1);
+    assert_ne!(report["verdict"], "invalid", "{report}");
+    let frames = report["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 5);
+    for frame in frames {
+        let file = dir.join(frame["path"].as_str().unwrap());
+        let decoder =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(file).unwrap()));
+        let reader = decoder.read_info().unwrap();
+        assert_eq!((reader.info().width, reader.info().height), (1280, 720));
+    }
+    let invalid: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("invalid.json")).unwrap()).unwrap();
+    assert_eq!(invalid["verdict"], "invalid");
+    let offline: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("offline.json")).unwrap()).unwrap();
+    assert_eq!(offline["daemon_running"], false);
+    assert!(std::fs::read(dir.join("args.out")).unwrap().is_empty());
+    assert!(
+        String::from_utf8_lossy(&std::fs::read(dir.join("args.err")).unwrap())
+            .contains("unexpected argument")
+    );
+    assert!(
+        String::from_utf8_lossy(&std::fs::read(dir.join("offline.err")).unwrap())
+            .contains("daemon not running")
+    );
+    assert!(std::fs::read(dir.join("check.err")).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_shell_waits_and_preserves_streams_and_status() {
+    exercise(
+        "sh",
+        r#"set -eu
+"$MURAL_EXE" new "$PROJECT" > new.txt
+cd "$PROJECT"
+test -f "$PROJECT.asc"
+cd ..
+"$MURAL_EXE" --version | grep '^asciimural ' > version.txt
+code=0
+"$MURAL_EXE" check "$PROJECT/$PROJECT.asc" --adapter software --json --out frames > report.json 2> check.err || code=$?
+test "$code" -eq 0 -o "$code" -eq 2
+code=0
+"$MURAL_EXE" check broken.asc --json > invalid.json 2> invalid.err || code=$?
+test "$code" -eq 1
+code=0
+"$MURAL_EXE" --not-an-option > args.out 2> args.err || code=$?
+test "$code" -eq 2
+code=0
+"$MURAL_EXE" resources --json > offline.json 2> offline.err || code=$?
+test "$code" -eq 1
+"#,
+        &[],
+        false,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_rechecks_after_a_save_and_exits_on_interrupt() {
+    struct Watch(std::process::Child);
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let file = scratch.path().join("watch café.asc");
+    let report = scratch.path().join("report.json");
+    std::fs::write(&file, "invalid first save").unwrap();
+    let mut watch = Watch(
+        Command::new(env!("CARGO_BIN_EXE_asciimural"))
+            .args(["check", file.to_str().unwrap(), "--watch", "--json"])
+            .env("ASCIIMURAL_RUNTIME_DIR", scratch.path().join("ipc"))
+            .stdout(std::fs::File::create(&report).unwrap())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for count in 1..=2 {
+        loop {
+            let text = std::fs::read_to_string(&report).unwrap();
+            let reports: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&text)
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect();
+            if reports.len() >= count {
+                assert_eq!(reports[count - 1]["verdict"], "invalid");
+                break;
+            }
+            assert!(watch.0.try_wait().unwrap().is_none());
+            assert!(
+                Instant::now() < deadline,
+                "watch did not report save {count}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if count == 1 {
+            std::fs::write(&file, "invalid second save with different content").unwrap();
+        }
+    }
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &watch.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    loop {
+        if let Some(status) = watch.0.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "watch ignored SIGINT");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn cmd_waits_and_preserves_streams_and_status() {
+    exercise(
+        "cmd.exe",
+        r#"@echo off
+chcp 65001 > nul
+"%MURAL_EXE%" new "%PROJECT%" > new.txt
+if errorlevel 1 exit /b 10
+cd "%PROJECT%"
+if not exist "%PROJECT%.asc" exit /b 11
+cd ..
+"%MURAL_EXE%" --version | findstr /b asciimural > version.txt
+if errorlevel 1 exit /b 12
+"%MURAL_EXE%" check "%PROJECT%/%PROJECT%.asc" --adapter software --json --out frames > report.json 2> check.err
+if errorlevel 3 exit /b 13
+if errorlevel 2 goto valid
+if errorlevel 1 exit /b 14
+:valid
+"%MURAL_EXE%" check broken.asc --json > invalid.json 2> invalid.err
+if not errorlevel 1 exit /b 15
+if errorlevel 2 exit /b 16
+"%MURAL_EXE%" --not-an-option > args.out 2> args.err
+if not errorlevel 2 exit /b 17
+if errorlevel 3 exit /b 18
+"%MURAL_EXE%" resources --json > offline.json 2> offline.err
+if not errorlevel 1 exit /b 19
+if errorlevel 2 exit /b 20
+exit /b 0
+"#,
+        &["/d", "/c"],
+        false,
+    );
+}
+
+#[cfg(windows)]
+fn powershell(shell: &str) {
+    exercise(
+        shell,
+        r#"$ErrorActionPreference = 'Stop'
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+[Console]::OutputEncoding = $utf8
+$OutputEncoding = $utf8
+& $env:MURAL_EXE new $env:PROJECT > new.txt
+if ($LASTEXITCODE -ne 0) { exit 10 }
+Set-Location $env:PROJECT
+if (-not (Test-Path "${env:PROJECT}.asc")) { exit 11 }
+Set-Location ..
+$version = & $env:MURAL_EXE --version | Select-String '^asciimural '
+if (-not $version) { exit 12 }
+# PowerShell 5.1 transcodes > to UTF-16. Read its redirected JSON through
+# the shell and export UTF-8 for the cross-platform contract assertions.
+& $env:MURAL_EXE check "${env:PROJECT}/${env:PROJECT}.asc" --adapter software --json --out frames 2> check.err | Set-Content -Encoding UTF8 ps-report.json
+if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { exit 13 }
+$report = Get-Content -Raw ps-report.json | ConvertFrom-Json
+[IO.File]::WriteAllText((Join-Path $PWD 'report.json'), ($report | ConvertTo-Json -Depth 20), $utf8)
+# Capture native stderr separately without PowerShell 5.1 converting a
+# native error record into a terminating error under Stop.
+$ErrorActionPreference = 'Continue'
+& $env:MURAL_EXE check broken.asc --json 2> invalid.err | Set-Content -Encoding UTF8 ps-invalid.json
+if ($LASTEXITCODE -ne 1) { exit 14 }
+[IO.File]::WriteAllText((Join-Path $PWD 'invalid.json'), (Get-Content -Raw ps-invalid.json), $utf8)
+& $env:MURAL_EXE --not-an-option > args.out 2> args.err
+if ($LASTEXITCODE -ne 2) { exit 15 }
+& $env:MURAL_EXE resources --json 2> offline.err | Set-Content -Encoding UTF8 ps-offline.json
+if ($LASTEXITCODE -ne 1) { exit 16 }
+[IO.File]::WriteAllText((Join-Path $PWD 'offline.json'), (Get-Content -Raw ps-offline.json), $utf8)
+# Normalize text-only error captures for the shared assertions.
+foreach ($name in @('args.out', 'args.err', 'offline.err', 'check.err')) {
+  $text = [string](Get-Content -Raw $name)
+  [IO.File]::WriteAllText((Join-Path $PWD $name), $text, $utf8)
+}
+exit 0
+"#,
+        &[
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ],
+        true,
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_powershell_waits_and_preserves_streams_and_status() {
+    powershell("powershell.exe");
+}
+
+#[cfg(windows)]
+#[test]
+fn powershell_7_waits_and_preserves_streams_and_status_when_installed() {
+    if Command::new("pwsh.exe").arg("-Version").output().is_ok() {
+        powershell("pwsh.exe");
+    } else {
+        eprintln!("PowerShell 7 not installed; Windows PowerShell and cmd are required separately");
+    }
+}
