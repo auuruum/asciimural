@@ -17,6 +17,7 @@ pub enum ClientError {
     Connect(io::Error),
     Timeout,
     Disconnected,
+    VersionMismatch { daemon: u32 },
     Protocol(String),
     Frame(FrameError),
     Rejected(Failure),
@@ -30,6 +31,9 @@ impl fmt::Display for ClientError {
             Self::Connect(e) => write!(f, "can't connect to the asciimural daemon: {e}"),
             Self::Timeout => f.write_str("the asciimural daemon did not reply in time; check `asciimural status` before retrying a change"),
             Self::Disconnected => f.write_str("the asciimural daemon closed the connection"),
+            Self::VersionMismatch { daemon } => write!(
+                f, "IPC version mismatch: client speaks {PROTOCOL_VERSION}, daemon speaks {daemon}"
+            ),
             Self::Protocol(message) => f.write_str(message),
             Self::Frame(e) => e.fmt(f),
             Self::Rejected(e) => e.fmt(f),
@@ -138,9 +142,7 @@ async fn receive(lines: &mut Lines<Stream>) -> Result<ServerFrame, ClientError> 
     let Version { version } =
         serde_json::from_str(text).map_err(|e| ClientError::Frame(FrameError::Json(e)))?;
     if version != PROTOCOL_VERSION {
-        return Err(ClientError::Protocol(format!(
-            "IPC version mismatch: client speaks {PROTOCOL_VERSION}, daemon speaks {version}"
-        )));
+        return Err(ClientError::VersionMismatch { daemon: version });
     }
     serde_json::from_str(text).map_err(|e| ClientError::Frame(FrameError::Json(e)))
 }
