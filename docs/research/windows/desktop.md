@@ -63,6 +63,10 @@ wallpapers on Windows 10 1809+ and Windows 11; the [Windows backend](../../../cr
 
 ## Implementation for #24 (native verification pending)
 
+- The [shared executable manifest](../../../crates/asciimural/asciimural.manifest)
+  declares Windows 10/11 compatibility for [layered child windows](https://learn.microsoft.com/en-us/windows/win32/winmsg/using-windows)
+  and PerMonitorV2 alongside the detached console policy. The wallpaper
+  thread also requests PMv2 before creating any windows.
 - [Active paths](../../../crates/platform/src/windows/native/shell/displays.rs)
   supply source positions and dimensions directly. GDI sources can't
   overlap, so equal source rectangles are one view. No enumeration-order
