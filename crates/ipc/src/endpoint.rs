@@ -20,6 +20,7 @@ mod os;
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const APP_QUIT: &str = "app.quit";
 const APP_PROCESS: &str = "app.pid";
+const APP_ACTIVATE: &str = "app.activate";
 type LocalStream = interprocess::local_socket::tokio::Stream;
 
 pub struct Stream(LocalStream);
@@ -151,6 +152,51 @@ impl Endpoint {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Native file watchers use this private directory for app signals.
+    pub fn app_signals_directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Queue a profile-local activation, even while the manager creates its
+    /// window. An empty token still requests restore/focus on Windows/macOS/X11.
+    pub fn signal_app_activation(&self, token: &str) -> io::Result<()> {
+        use std::io::{Seek, Write};
+        if token.len() > 4096 || token.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid activation token",
+            ));
+        }
+        let mut file = os::open_lock_file(&self.directory, APP_ACTIVATE)?;
+        file.lock()?;
+        file.rewind()?;
+        file.set_len(0)?;
+        file.write_all(b"1")?;
+        file.write_all(token.as_bytes())
+    }
+
+    /// Consume coalesced launcher requests. The app lock holder calls this;
+    /// consuming the request never contacts the daemon.
+    pub fn take_app_activation(&self) -> io::Result<Option<String>> {
+        use std::io::{Read, Seek};
+        let mut file = os::open_lock_file(&self.directory, APP_ACTIVATE)?;
+        file.lock()?;
+        if file.metadata()?.len() == 0 {
+            return Ok(None);
+        }
+        file.rewind()?;
+        let mut text = String::new();
+        (&mut file).take(4098).read_to_string(&mut text)?;
+        file.set_len(0)?;
+        if text.len() > 4097 || !text.starts_with('1') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid activation request",
+            ));
+        }
+        Ok(Some(text[1..].to_owned()))
     }
 
     /// Leave the tray's terminal event for an app between subscriptions.

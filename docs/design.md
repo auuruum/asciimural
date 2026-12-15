@@ -125,8 +125,11 @@ fonts.
     `text` + a 2px accent underline; inactive tabs are `text-3`.
   - on the right: a status dot + text ("running on 3 screens", "paused"),
     then a Pause/Resume button (`surface-3`, `border`)
-  - when the daemon isn't running: "not running" and a Start button in the
-    same place, which starts it
+  - when the daemon is absent: "not running" and a Start button in the
+    same place. While connecting or starting, disable Start.
+  - when the endpoint is busy, denied or incompatible, distinguish that from
+    absence in the status and explain it below the header. Never start a
+    second daemon in these cases. Also explain unsupported desktops offline.
   - when a command fails: one line of `error` text left of the status, until
     the next action
   - if another profile owns the desktop or this profile can't start, show a
@@ -312,10 +315,12 @@ fonts.
 
 - Window: default 1280×800, minimum 960×640. The grid reflows, and side
   columns wrap under the main column on narrow windows. If the app is already
-  open, launching it again (including from the tray) does not open another
-  window. Closing the window leaves the wallpaper running. To stop both,
-  choose "Quit asciimural" below "Open asciimural" in the tray menu.
-  This does not change Start at login.
+  open, launching the same profile again (including from the tray) requests
+  activation of that window rather than opening another. The OS or compositor
+  decides whether it can grant focus. Closing the window leaves the wallpaper
+  running. To stop both, choose "Quit asciimural" in the tray menu where
+  available or run `asciimural quit` from the same copy. This does not change
+  Start at login.
 - Previews animate at the wallpaper's fps, capped at 30 in the app. They stop
   completely when the window is hidden or minimized: this was measured at about
   0% CPU with egui, and it must stay that way.
@@ -328,12 +333,15 @@ fonts.
 - Follow the OS primary screen when specified, even if it changes while the
   app is open. Otherwise use the first screen the daemon reports (Wayland).
   A screen selected explicitly stays selected by name while connected.
-- If the daemon isn't running, the app still shows the library (read from
-  disk) and its previews, says "not running" in the header and offers
-  Start. It looks for the daemon again every second. If Start fails, show a
-  wrapping error strip below the header without hiding the library or previews.
-  A desktop ownership conflict explains that the other profile must quit first.
-  Clear the strip on retry or successful connection.
+- The app connects to its profile's daemon first. It starts playback once
+  on initial launch only if the endpoint is absent and the desktop supports
+  playback. First launch uses Fire; existing settings are never reset.
+  Offline, the library and previews still work. The app keeps checking for a
+  connection but never restarts playback on reconnect. Explicit Start retries
+  a failed launch when the endpoint is absent. Show a wrapping error strip below
+  the header without hiding the library or previews. A desktop ownership conflict
+  explains that the other profile must quit first. Clear launch failures on
+  explicit retry or successful connection.
 - No modal dialogs except to confirm deleting a wallpaper or choose the
   file destination for a diagnostics export.
 - No animations longer than 150ms. Selection and hover changes are instant

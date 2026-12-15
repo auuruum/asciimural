@@ -12,6 +12,51 @@ use asciimural_ipc::{
 };
 
 #[tokio::test]
+async fn quit_controls_only_its_profile_and_also_closes_an_offline_manager() {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::in_directory(root.path().join("ipc")).unwrap();
+    let other_endpoint = Endpoint::in_directory(other.path().join("ipc")).unwrap();
+    let _app = endpoint.try_lock_app().unwrap().unwrap();
+    let _other_app = other_endpoint.try_lock_app().unwrap().unwrap();
+    let listener = endpoint.bind().await.unwrap();
+    let mut cmd = command(root.path());
+    cmd.arg("quit");
+    let output = tokio::task::spawn_blocking(move || cmd.output().unwrap());
+    let stream = tokio::time::timeout(Duration::from_secs(8), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut lines = Lines::new(stream);
+    let request = RequestFrame::decode(&lines.read().await.unwrap().unwrap()).unwrap();
+    assert!(matches!(request.request, Request::Quit));
+    lines
+        .write(&ServerFrame::new(
+            Some(request.id),
+            Message::Response {
+                response: Response::Ok,
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(output.await.unwrap().status.success());
+    drop(lines);
+    drop(listener);
+    let output = command(root.path()).arg("quit").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(endpoint.app_quit_requested());
+    assert!(!other_endpoint.app_quit_requested());
+    assert!(
+        endpoint.connect().await.is_err(),
+        "Quit never starts playback"
+    );
+}
+
+#[tokio::test]
 async fn resources_distinguishes_missing_from_idle_in_text_and_json() {
     let dir = tempfile::tempdir().unwrap();
     let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();

@@ -403,7 +403,11 @@ impl App {
                     r.top() + 0.5,
                     egui::Stroke::new(1.0, theme::HAIRLINE),
                 );
-                if let Some(error) = &self.remote.start_failure {
+                let connection_error = match &self.remote.link {
+                    Link::Down(reason) if !self.remote.link.can_start() => Some(reason),
+                    _ => None,
+                };
+                if let Some(error) = self.remote.start_failure.as_ref().or(connection_error) {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         ui.add_space(32.0);
@@ -492,7 +496,7 @@ impl App {
         let (label, enabled) = match &self.remote.link {
             Link::Up if self.remote.status.paused => ("Resume", true),
             Link::Up => ("Pause", true),
-            Link::Down(_) => ("Start", true),
+            Link::Down(_) => ("Start", self.remote.link.can_start()),
             Link::Connecting => ("Start", false),
         };
         if widgets::button(ui, label, ButtonKind::Small, 34.0, 0.0, enabled).clicked() {
@@ -509,7 +513,7 @@ impl App {
             Link::Up if n == 1 => "running on 1 screen".to_owned(),
             Link::Up => format!("running on {n} screens"),
             Link::Connecting => "connecting".to_owned(),
-            Link::Down(_) => "not running".to_owned(),
+            Link::Down(_) => self.remote.link.label().to_owned(),
         };
         let font = theme::inter(13.0, Weight::Regular);
         let text = widgets::galley(ui, &status, font.clone(), theme::TEXT_2, 0.0);
@@ -563,6 +567,20 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
+        if let Some(token) = self.remote.activation_token.take() {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+                if let (Ok(display), Ok(window)) = (_frame.display_handle(), _frame.window_handle())
+                    && let Err(e) =
+                        asciimural_platform::manager::activate_wayland(display, window, &token)
+                {
+                    log::warn!("can't activate the manager: {e}");
+                }
+            }
+            #[cfg(not(all(unix, not(target_os = "macos"))))]
+            let _ = token; // Viewport restore/focus is native on Windows/macOS.
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

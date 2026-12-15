@@ -60,9 +60,22 @@ fn run_in(profile: Profile, request: Request) -> Result<(), BoxError> {
         .enable_all()
         .build()?;
     let listing = matches!(request, Request::List);
+    let quitting = matches!(request, Request::Quit);
     let response =
         runtime.block_on(async { Client::connect(endpoint).await?.request(request).await });
     let response = match response {
+        Err(ClientError::Connect(e))
+            if quitting
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+        {
+            // An offline manager (including one between subscriptions) must
+            // close too. Never launch or contact another profile to do so.
+            endpoint.signal_app_quit()?;
+            Response::Ok
+        }
         Err(ClientError::Connect(e))
             if listing
                 && matches!(

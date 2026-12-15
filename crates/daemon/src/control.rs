@@ -326,6 +326,11 @@ impl Control {
 
     fn request(&mut self, request: Request, pending: Pending) {
         let response = match request {
+            Request::Quit => self
+                .tray
+                .quit()
+                .map(|()| Response::Ok)
+                .map_err(|e| Failure::new(ErrorCode::Io, format!("can't record Quit: {e}"))),
             Request::GetSettings => Ok(Response::Settings {
                 toml: self.settings.text.clone(),
                 disk_error: self.settings.disk_error.clone(),

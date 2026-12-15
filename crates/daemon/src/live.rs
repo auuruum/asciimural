@@ -130,7 +130,6 @@ impl Live {
         }
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
     pub fn quit(&self) {
         self.quitting.store(true, Relaxed);
         self.emit(Event::Quit);

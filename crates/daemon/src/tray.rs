@@ -32,6 +32,15 @@ impl Tray {
         }
     }
 
+    /// Record the terminal event before waking the desktop. Also used by
+    /// IPC Quit when the optional tray is disabled or unavailable.
+    pub fn quit(&self) -> std::io::Result<()> {
+        self.endpoint.signal_app_quit()?;
+        self.live.quit();
+        self.waker.wake();
+        Ok(())
+    }
+
     #[cfg(all(unix, not(target_os = "macos")))]
     pub fn enable(&mut self, on: bool) {
         if self.handle.as_ref().is_some_and(|h| h.is_closed()) {
