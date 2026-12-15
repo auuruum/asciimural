@@ -121,8 +121,14 @@ fn hero(app: &mut App, ui: &mut Ui, width: f32) {
                 .max_rect(buttons)
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
             |ui| {
-                let customize =
-                    widgets::button(ui, "Customize", ButtonKind::Ghost, 44.0, 0.0, true);
+                let customize = widgets::button(
+                    ui,
+                    "Customize",
+                    ButtonKind::Ghost,
+                    44.0,
+                    0.0,
+                    app.primary().is_none_or(|s| s.assignment_warning.is_none()),
+                );
                 ui.add_space(10.0);
                 let set = widgets::button(
                     ui,
@@ -411,7 +417,9 @@ fn grid(app: &mut App, ui: &mut Ui, width: f32) {
             app.selected = Some(entries[j].spec.clone());
         }
     }
-    if let Some(spec) = open {
+    if let Some(spec) = open
+        && app.primary().is_none_or(|s| s.assignment_warning.is_none())
+    {
         app.selected = Some(spec.clone());
         app.open_customize(&spec, None);
     }

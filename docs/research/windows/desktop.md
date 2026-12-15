@@ -61,10 +61,32 @@ wallpapers on Windows 10 1809+ and Windows 11; the [Windows backend](../../../cr
    from [adapter path](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_adapter_name) + [output type and instance](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_target_device_name). On collision or missing data, warn and use defaults, not guessed overrides.
    If a [topology query](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-querydisplayconfig) fails, retry rather than interpreting it as removal of every screen.
 
+## Implementation for #24 (native verification pending)
+
+- The [shared executable manifest](../../../crates/asciimural/asciimural.manifest)
+  declares Windows 10/11 compatibility for [layered child windows](https://learn.microsoft.com/en-us/windows/win32/winmsg/using-windows)
+  and PerMonitorV2 alongside the detached console policy. The wallpaper
+  thread also requests PMv2 before creating any windows.
+- [Active paths](../../../crates/platform/src/windows/native/shell/displays.rs)
+  supply source positions and dimensions directly. GDI sources can't
+  overlap, so equal source rectangles are one view. No enumeration-order
+  join or driver pseudo-monitors. A short-lived hidden top-level PMv2
+  window on the source reports [effective DPI](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdpiforwindow).
+  Project the UI diagram in DIPs; always place and draw in source pixels.
+- [Output keys](../../../crates/platform/src/windows/native/topology.rs)
+  follow the OS monitor device path, not adapter LUID, primary role, or
+  connector type/instance (which can be zero or renumbered). For a view
+  hash its sorted, ASCII-uppercased paths separated by NUL, using the
+  first 64 bits of SHA-256. A changed path is a **new output**, not a
+  reason to guess by model. Duplicate or missing paths and simultaneous
+  key collisions disable individual assignments for affected views.
+- A hidden top-level listener coalesces display and interface changes.
+  Retry races with CCD and Explorer on the worker, not the Host thread.
+
 ## Open checks before claiming support
 
 - [Windows matrix](../../platforms.md#L83-L92): 10 1809 and 22H2; 11 pre-24H2, 24H2 and 25H2 separately. Check icon clicks,
   selection, Win+D, icons hidden, wallpaper changes, WorkerW-only loss, Explorer restart loops and lock/unlock.
 - [Rendering](../../adr/0011-rendering.md): prove raised-child visibility on DX12, Vulkan and CPU; try a fresh HWND for GDI fallback.
 - [Hotplug](../../platforms.md#L119-L134): verify mixed scales, negative origins, rotation, primary changes, clone/extend,
-  identical displays and dock/reboot stability. Resolve logical layout and connector-key policy before persisting overrides.
+  identical displays and dock/reboot stability. Record device path stability by checking the reported keys, without collecting raw paths.

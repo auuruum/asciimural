@@ -38,6 +38,8 @@ fn fixture(dir: &Path, name: &str, frame: &str, input: Vec<Input>) -> String {
 
 pub(super) fn screen(id: ScreenId) -> Screen {
     Screen {
+        primary: false,
+        assignment_warning: None,
         id,
         name: format!("DP-{id}"),
         description: String::new(),

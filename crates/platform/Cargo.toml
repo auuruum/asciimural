@@ -18,11 +18,14 @@ asciimural-shader.workspace = true
 log.workspace = true
 
 [dev-dependencies]
+sha2.workspace = true
 asciimural-render-cpu.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+sha2.workspace = true
 asciimural-render-cpu.workspace = true
 windows-sys = { version = "0.61", features = [
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",

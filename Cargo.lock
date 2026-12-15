@@ -398,6 +398,7 @@ dependencies = [
  "pollster",
  "raw-window-handle",
  "serde_json",
+ "sha2",
  "smithay-client-toolkit 0.21.1",
  "tokio",
  "wayland-client",

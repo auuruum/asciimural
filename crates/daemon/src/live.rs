@@ -89,7 +89,7 @@ struct State {
 impl State {
     fn snapshot(&self) -> Status {
         let now = Instant::now();
-        let screens = self
+        let mut screens: Vec<_> = self
             .screens
             .values()
             .map(|(screen, rate)| {
@@ -100,6 +100,7 @@ impl State {
                 screen
             })
             .collect();
+        screens.sort_by_key(|screen| !screen.primary);
         Status {
             paused: self.paused,
             desktop_error: self.desktop_error.clone(),
@@ -151,7 +152,11 @@ impl Live {
         state.desktop_error = None;
         if let Some((status, rate)) = state.screens.get_mut(&screen.id) {
             status.name.clone_from(&screen.name);
+            status.primary = screen.primary;
             status.description.clone_from(&screen.description);
+            status
+                .assignment_warning
+                .clone_from(&screen.assignment_warning);
             status.width = screen.width;
             status.height = screen.height;
             status.area = screen.area.map(area);
@@ -165,6 +170,8 @@ impl Live {
             id: screen.id,
             name: screen.name.clone(),
             description: screen.description.clone(),
+            assignment_warning: screen.assignment_warning.clone(),
+            primary: screen.primary,
             width: screen.width,
             height: screen.height,
             area: screen.area.map(area),

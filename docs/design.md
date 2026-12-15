@@ -215,9 +215,16 @@ fonts.
    - under each screen label show a short error-colored warning when heavy,
      broken or running the last good revision. Show the selected screen's
      full reason below the diagram, wrapping long diagnostics.
+   - if Windows can't uniquely identify a screen, show the same warning
+     treatment and explain that it uses defaults. Disable its individual
+     assignment and Customize actions; never save under a temporary label.
+     Keep “Use on all screens” available. This also disables Library →
+     Customize if the primary screen has a temporary label.
    - then the wallpaper strip; clicking a tile assigns it to the selected
      screen
-   - each tile shows which screens use it (mono, `text-3`)
+   - each tile shows which screens use it (mono, `text-3`). If long output
+     keys would crowd out the wallpaper name, show the screen count and
+     reveal the full list on hover.
 3. **Customize**:
    - a breadcrumb, then a large live preview on the left that reacts
      instantly to every control
@@ -293,8 +300,9 @@ fonts.
   "Apply to <screen>". Settings in `config.toml` belong to screens, not to
   wallpapers, and Customize can edit a wallpaper that no screen shows yet,
   so its controls change the preview until Apply puts them on the screen.
-- The primary screen is the first screen the daemon reports. Wayland has no
-  notion of a primary monitor.
+- Follow the OS primary screen when specified, even if it changes while the
+  app is open. Otherwise use the first screen the daemon reports (Wayland).
+  A screen selected explicitly stays selected by name while connected.
 - If the daemon isn't running, the app still shows the library (read from
   disk) and its previews, says "not running" in the header and offers
   Start. It looks for the daemon again every second. If Start fails, show a

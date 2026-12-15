@@ -332,6 +332,8 @@ fn screen_for(scale: Scale, px: (u32, u32)) -> (Screen, f32) {
     };
     (
         Screen {
+            primary: false,
+            assignment_warning: None,
             id: 0,
             name: "preview".into(),
             description: String::new(),
