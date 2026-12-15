@@ -111,10 +111,9 @@ shell, not a particular Windows build number. The daemon asks Explorer for
 its wallpaper host (`0x052C`, one-second timeout), validates the shell process
 and hierarchy, and creates a hidden, disabled, click-through child. It checks
 the order before and after showing it and periodically while idle. It never
-sets the system wallpaper. A failed check removes our surface; see
-`asciimural status` or the Screens tab. Restart the daemon after restoring
-Explorer. Automatic reattachment after shell loss, GPU presentation,
-tray Quit and wallpaper input are separate tickets.
+sets the system wallpaper. A failed check removes the unsafe surface; see
+`asciimural status` and the recovery checklist below. GPU presentation, tray
+Quit and wallpaper input are separate tickets.
 
 Run this checklist **separately on Windows 10 (1809+) and 11** as a normal
 user. Record the build, revision, display scale and logged layout (classic or
@@ -170,6 +169,61 @@ observations, not screenshots.
   Moon on both and check 0 fps when idle.
 - [ ] For missing/ambiguous identities check the warning and defaults in
   the app and CLI. Confirm that targeting a temporary label is refused.
+
+#### Explorer recovery (#25; native verification pending)
+
+The hidden daemon listener is independent of the wallpaper children and
+tray. The daemon revalidates the Explorer layout on shell, session and
+display changes. It stops submitting to invalid windows and retries on a
+separate thread. If the retry burst is exhausted, `asciimural status` reports
+why attachment failed and the listener waits for another shell, session or
+display change. Restore the standard Explorer shell if another shell is in
+use. The daemon and its local control endpoint stay running. One failed burst
+gets an initial attempt and four retries, delayed by 200, 400, 800 and
+1600 ms. A window that attaches but fails its first presentation does not
+reset that budget. A fresh desktop change can start another burst.
+
+Automated recovery checks use the owner-approved Host/daemon and local IPC
+boundaries. Simulated native events cover repeated loss, changed monitor
+sets, idle repaint, retained healthy views, stale in-flight canvases and
+bounded backoff. The real local IPC test checks status, pause, assignments
+and recovery on the same connection. These tests do **not** establish Win32
+broadcast/hook delivery, private Explorer ordering, real display timing or
+native performance; the desktop checks below remain required. No UI or
+rendered pixels intentionally change, so no snapshot/golden update is needed.
+
+Use the scratch setup above on both Windows 10 and 11. Where available,
+repeat on classic WorkerW and raised desktops. Log daemon output and use
+`status --json` or `resources --watch`; don't capture the screen.
+
+- [ ] In Extend mode, set distinct wallpapers on two screens and record the
+  `W-…` keys, the daemon PID and the number of wallpaper children. Leave
+  one screen on a static scene such as Moon until it reports 0 FPS.
+- [ ] From Task Manager, restart **Windows Explorer**, not the test daemon.
+  Repeat at least three times. The wallpapers should return behind the
+  icons with their assignments unchanged. The static screen must repaint
+  and go idle again. Check that the daemon PID is unchanged, there is one
+  child per live view and no new Alt+Tab or taskbar entry, and Explorer still
+  owns icon interaction. The wallpaper must not take foreground focus.
+- [ ] End Explorer from Task Manager, check `status` while it is absent,
+  and run `pause`. Wait for the retry burst to exhaust: there should be an
+  actionable diagnostic and no continuing retry storm. Unplug one display
+  while Explorer is absent, then use Task Manager's **Run new task** to
+  start `explorer.exe`. Verify the surviving output's key and assignment,
+  no stale view for the disconnected display, and that status still says
+  paused. New presentation waits for `resume`; the system wallpaper may
+  show in the meantime. After `resume`, reconnect the other screen and
+  check its assignment returns without a daemon restart or a burst of
+  overdue frames.
+- [ ] Test WorkerW-only loss where reproducible (for example during an
+  Explorer desktop layout change). Check that unsafe views disappear and
+  recover while valid views are retained. Try unlock and resume from sleep
+  as further revalidation triggers; this check does not verify power-based
+  suspension.
+- [ ] On a release build, use `resources --watch` during stable animation,
+  static idle and a held Explorer outage. Record actual FPS, CPU and
+  memory. Confirm idle scenes and exhausted retries do not spin, pacing is
+  unchanged on healthy views, and repeated restarts don't accumulate windows.
 
 #### CPU playback (#26; native verification pending)
 

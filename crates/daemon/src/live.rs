@@ -47,6 +47,12 @@ impl Rate {
         slot.store((bucket << 16) | u64::from(count), Relaxed);
     }
 
+    fn clear(&self) {
+        for slot in &self.counts {
+            slot.store(0, Relaxed);
+        }
+    }
+
     fn fps(&self, now: Instant) -> f64 {
         let bucket = self.bucket(now);
         let count: u32 = self
@@ -143,13 +149,12 @@ impl Live {
         (state.snapshot(), self.events.subscribe())
     }
 
-    pub fn desktop_error(&self, message: &str) {
-        self.state.lock().unwrap().desktop_error = Some(message.to_owned());
+    pub fn desktop_error(&self, message: Option<&str>) {
+        self.state.lock().unwrap().desktop_error = message.map(str::to_owned);
     }
 
     pub fn screen(&self, screen: &Screen) -> Arc<Rate> {
         let mut state = self.state.lock().unwrap();
-        state.desktop_error = None;
         if let Some((status, rate)) = state.screens.get_mut(&screen.id) {
             status.name.clone_from(&screen.name);
             status.primary = screen.primary;
@@ -212,9 +217,12 @@ impl Live {
 
     pub fn renderer(&self, id: ScreenId, renderer: Option<Renderer>) {
         let mut state = self.state.lock().unwrap();
-        if let Some((screen, _)) = state.screens.get_mut(&id)
+        if let Some((screen, rate)) = state.screens.get_mut(&id)
             && screen.renderer != renderer
         {
+            if renderer.is_none() {
+                rate.clear();
+            }
             screen.renderer = renderer;
             self.emit(Event::RendererChanged { id, renderer });
         }

@@ -249,8 +249,9 @@ pub trait Host {
     fn renderer_changed(&mut self, id: ScreenId, renderer: Option<ActiveRenderer>);
     /// Request a fresh frame, e.g. after changing the presentation path.
     fn redraw(&mut self, id: ScreenId);
-    /// No safe wallpaper host is available. Keep servicing control requests.
-    fn desktop_error(&mut self, message: &str);
+    /// Report a desktop attachment failure without stopping control requests.
+    /// Clear it once presentation is safe again.
+    fn desktop_error(&mut self, message: Option<&str>);
     /// A screen appeared, or its size changed.
     fn screen(&mut self, screen: &Screen);
     fn screen_removed(&mut self, id: ScreenId);

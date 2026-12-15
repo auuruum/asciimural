@@ -62,6 +62,11 @@ fn above(tree: &[Window], a: usize, b: usize) -> bool {
 }
 
 impl Slot {
+    #[cfg(windows)]
+    pub fn watched(self) -> [usize; 3] {
+        [self.parent, self.icons, self.worker]
+    }
+
     pub fn verified(self, tree: &[Window], surface: usize) -> bool {
         select(tree) == Some(self)
             && tree.contains(&(surface, self.parent, Wallpaper))
