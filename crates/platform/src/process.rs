@@ -109,6 +109,7 @@ pub enum Lookup {
     Unavailable,
 }
 
+#[cfg(any(target_os = "linux", windows))]
 impl Lookup {
     fn from_read(read: Option<Process>, started: Option<u64>) -> Self {
         match read {
