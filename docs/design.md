@@ -198,7 +198,9 @@ fonts.
    - double-click or Enter opens Customize
    - dropping `.asc` files onto the window imports them: valid files are
      copied into the library folder (never overwriting; files already
-     there are skipped), and the Library tab opens
+     there are skipped), and the Library tab opens. A bad file doesn't discard
+     other files in the drop; report failures and the number successfully added
+     next to the library count using the existing error treatment.
    - check scripts and shaders against the authoring budget before copying
    - script and shader previews use a fixed character size: 10 px in the hero, 8 in
      tiles, 7 in the screen diagram and 6 in the strip. At the real size a
