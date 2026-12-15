@@ -10,7 +10,10 @@ use crate::remote::{Command, Link};
 use crate::theme::{self, Weight};
 use crate::widgets::{self, ButtonKind, SEGMENTS_SETTINGS};
 
+mod diagnostics;
 mod resources;
+
+pub(crate) use diagnostics::Diagnostics;
 
 const MAX_W: f32 = 780.0;
 const FPS_CAPS: [u32; 4] = [30, 60, 120, 144];
@@ -45,12 +48,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 }
 
 fn column(app: &mut App, ui: &mut Ui) {
-    widgets::label(
-        ui,
-        "Settings",
-        theme::inter(32.0, Weight::ExtraBold),
-        theme::TEXT,
-    );
+    ui.horizontal(|ui| {
+        widgets::label(
+            ui,
+            "Settings",
+            theme::inter(32.0, Weight::ExtraBold),
+            theme::TEXT,
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            app.diagnostics.run_button(ui);
+        });
+    });
     ui.add_space(6.0);
     widgets::paragraph(
         ui,
@@ -77,6 +85,7 @@ fn column(app: &mut App, ui: &mut Ui) {
         };
         widgets::paragraph(ui, p, theme::inter(13.0, Weight::Regular), color);
     }
+    app.diagnostics.show(ui, app.accent);
     let editable = up && app.remote.disk_error.is_none();
     let c = app.remote.config.clone();
 

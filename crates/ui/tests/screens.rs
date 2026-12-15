@@ -460,6 +460,137 @@ fn settings() {
     snapshot(&mut h, "settings");
 }
 
+fn offline_diagnostics() -> (
+    tempfile::TempDir,
+    Harness<'static, App>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    use std::{fs, thread};
+
+    #[cfg(unix)]
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let exe = path.join("private-user 墨.exe");
+    fs::write(&exe, []).unwrap();
+    fs::write(path.join("portable.flag"), []).unwrap();
+    let profile = asciimural_ipc::Profile::for_executable(&exe, Some(path.join("ipc"))).unwrap();
+    fs::create_dir(profile.config().parent().unwrap()).unwrap();
+    fs::write(profile.config(), "renderer = 'private-setting'").unwrap();
+    // A file where the directory belongs makes the library check unavailable.
+    fs::write(profile.library(), "private-wallpaper").unwrap();
+    let mut a = app().with_diagnostics_profile(profile);
+    a.tab = Tab::Settings;
+    a.remote.link = asciimural_ui::Link::Down("not running".into());
+    a.remote.status.screens.clear();
+    a.remote.disk_error = Some("invalid TOML".into());
+    let (wake, ready) = std::sync::mpsc::channel();
+    let ui_thread = thread::current().id();
+    let mut h = Harness::builder()
+        .with_size([1280.0, 800.0])
+        .allow_missing_glyphs() // Match the native app for user-selected paths.
+        .with_render_cursor(false)
+        .with_context_setup(move |ctx| {
+            asciimural_ui::setup(ctx);
+            ctx.set_repaint_observer(move |_| {
+                if thread::current().id() != ui_thread {
+                    let _ = wake.send(());
+                }
+            });
+        })
+        .wgpu()
+        .build_eframe(|_| a);
+    h.run();
+    let run = h.get_by_role_and_label(Role::Button, "Run diagnostics");
+    assert!(!run.accesskit_node().is_disabled());
+    run.click();
+    h.step();
+    ready
+        .recv_timeout(std::time::Duration::from_secs(8))
+        .unwrap();
+    h.run();
+    (dir, h, ready)
+}
+
+fn diagnostics_snapshot(h: &mut Harness<'_, App>, name: &str) {
+    h.run();
+    // The report shows the real OS and architecture. Allow for those glyphs
+    // to change on the Windows and macOS CI runners, but not the layout.
+    h.snapshot_options(
+        name,
+        &SnapshotOptions::new()
+            .threshold(1.5)
+            .max_failed_pixels(egui_kittest::OsThreshold::new(200).windows(400).macos(400)),
+    );
+}
+
+#[test]
+fn diagnostics_are_available_without_a_daemon_or_valid_config() {
+    let _gpu = gpu();
+    let (dir, mut h, _) = offline_diagnostics();
+    h.get_by_label("config · invalid · error");
+    h.get_by_label("library · unavailable · warning");
+    h.get_by_label("ipc · offline · info");
+    h.get_by_label("Review config.toml for invalid values or TOML syntax. Use a regular UTF-8 file of at most 128 KiB.");
+    assert!(!dir.path().join("ipc").exists());
+    diagnostics_snapshot(&mut h, "diagnostics_offline");
+}
+
+#[test]
+fn export_only_writes_a_new_file_after_confirmation() {
+    use std::{fs, path::Path, time::Duration};
+
+    fn enter_destination(h: &mut Harness<'_, App>, path: &Path) {
+        h.get_by_role_and_label(Role::TextInput, "Report destination")
+            .set_text_value_accesskit(path.to_str().unwrap());
+        h.run();
+    }
+
+    let _gpu = gpu();
+    let (dir, mut h, ready) = offline_diagnostics();
+    let path = dir.path().join("sanitized report 墨.txt");
+    h.get_by_label("Export report").click();
+    diagnostics_snapshot(&mut h, "diagnostics_export");
+    enter_destination(&mut h, &path);
+    assert!(!path.exists());
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert!(!path.exists());
+    assert!(h.query_by_label("Save report").is_none());
+
+    fs::write(&path, "Keep my existing file").unwrap();
+    h.get_by_label("Export report").click();
+    h.run();
+    enter_destination(&mut h, &path);
+    h.get_by_label("Save report").click();
+    h.step();
+    ready.recv_timeout(Duration::from_secs(8)).unwrap();
+    h.run();
+    h.get_by_label("That file already exists. Choose a new filename.");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "Keep my existing file");
+
+    diagnostics_snapshot(&mut h, "diagnostics_export_failed");
+    let new_path = dir.path().join("new report 墨.txt");
+    h.get_by_label("Export report").click();
+    h.run();
+    enter_destination(&mut h, &new_path);
+    h.get_by_label("Save report").click();
+    h.step();
+    ready.recv_timeout(Duration::from_secs(8)).unwrap();
+    h.run();
+    h.get_by_label("Report exported.");
+    h.get_by_label("Copy report").click();
+    h.step();
+    let [egui::OutputCommand::CopyText(copied)] = h.output().platform_output.commands.as_slice()
+    else {
+        panic!("expected one explicit clipboard write");
+    };
+    assert_eq!(fs::read_to_string(new_path).unwrap(), *copied);
+    assert!(!copied.contains("private-"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
+}
+
 #[test]
 fn windows_login_states_are_visible_without_a_daemon_or_valid_config() {
     use asciimural_platform::login::State;

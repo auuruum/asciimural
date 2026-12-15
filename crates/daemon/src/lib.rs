@@ -588,8 +588,10 @@ impl Host for Daemon {
         }
     }
 
-    fn desktop_error(&mut self, message: &str) {
-        log::error!("{message}");
+    fn desktop_error(&mut self, message: Option<&str>) {
+        if let Some(message) = message {
+            log::warn!("{message}");
+        }
         self.live.desktop_error(message);
     }
 

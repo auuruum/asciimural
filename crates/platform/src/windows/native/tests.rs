@@ -43,13 +43,13 @@ impl Host for Still {
         unreachable!()
     }
     fn renderer_changed(&mut self, _: ScreenId, renderer: Option<ActiveRenderer>) {
-        assert_eq!(renderer, Some(ActiveRenderer::Cpu));
+        assert!(renderer.is_none() || renderer == Some(ActiveRenderer::Cpu));
     }
     fn redraw(&mut self, id: ScreenId) {
         self.dirty.insert(id);
     }
-    fn desktop_error(&mut self, message: &str) {
-        self.error = Some(message.into());
+    fn desktop_error(&mut self, message: Option<&str>) {
+        self.error = message.map(str::to_owned);
     }
     fn screen(&mut self, screen: &Screen) {
         self.history.push(screen.clone());
@@ -156,12 +156,12 @@ fn mixed_dpi_screens_report_logical_layout_but_present_full_source_pixels() {
         assert_eq!(opened, [(-1920, 1920), (0, 2560)]);
         let mut sizes = Vec::new();
         for _ in 0..2 {
-            let (id, canvas) = receive
+            let frame = receive
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
                 .unwrap();
-            sizes.push((canvas.width(), canvas.height()));
-            send.send(Event::Presented(id, canvas)).unwrap();
+            sizes.push((frame.canvas.width(), frame.canvas.height()));
+            send.send(Event::Returned(frame, true)).unwrap();
         }
         sizes.sort();
         assert_eq!(sizes, [(1920, 1080), (2560, 1080)]);
@@ -255,6 +255,66 @@ fn docking_rotation_and_primary_changes_do_not_swap_or_duplicate_surfaces() {
     assert_eq!(moved.width, 1600);
     assert_eq!(reconnected.name, b.name);
     assert_ne!(reconnected.id, b.id);
+}
+
+#[test]
+fn lost_surface_is_replaced_without_reconnecting_a_surviving_output() {
+    use std::cell::{Cell, RefCell};
+
+    struct Window<'a> {
+        origin: Cell<i32>,
+        live: &'a RefCell<Vec<i32>>,
+    }
+    impl Drop for Window<'_> {
+        fn drop(&mut self) {
+            self.live.borrow_mut().retain(|x| *x != self.origin.get());
+        }
+    }
+
+    let mut host = still();
+    let (send, events) = mpsc::channel();
+    let live = RefCell::new(Vec::new());
+    let destroyed = Cell::new(None);
+    let mut outputs = Outputs::default();
+    let mut scan = |paths| {
+        outputs.sync(
+            paths,
+            &send,
+            || {
+                Ok(Window {
+                    origin: Cell::new(i32::MIN),
+                    live: &live,
+                })
+            },
+            |window, pixels| {
+                if destroyed.get() == Some(window.origin.get()) {
+                    return Err("Explorer destroyed this child");
+                }
+                let mut live = live.borrow_mut();
+                if window.origin.get() != pixels.x {
+                    assert!(!live.contains(&pixels.x), "duplicate wallpaper window");
+                    live.push(pixels.x);
+                    window.origin.set(pixels.x);
+                }
+                Ok(())
+            },
+        )
+    };
+    let a = || display("a", 0, 1920, 96);
+    let b = || display("b", 1920, 1920, 96);
+    scan(vec![a(), b()]).unwrap();
+    for _ in 0..2 {
+        destroyed.set(Some(0));
+        scan(vec![a(), b()]).unwrap();
+    }
+    destroyed.set(None);
+    scan(vec![a(), display("c", -1920, 1920, 96)]).unwrap();
+    send.send(Event::Wake).unwrap();
+    serve(&mut host, events);
+    let primary = host.screens.values().find(|screen| screen.primary).unwrap();
+    assert_eq!(primary.id, host.history[0].id);
+    assert_eq!(host.screens.len(), 2);
+    assert_eq!(*live.borrow(), [0, -1920]);
 }
 
 #[test]
@@ -399,12 +459,12 @@ fn animated_views_wake_on_their_own_refresh_deadlines() {
     let shell = std::thread::spawn(move || {
         let mut count = [0; 2];
         while count[0] < 2 || count[1] < 3 {
-            let (id, canvas) = receive
+            let frame = receive
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
                 .unwrap();
-            count[id as usize - 1] += 1;
-            send.send(Event::Presented(id, canvas)).unwrap();
+            count[frame.id as usize - 1] += 1;
+            send.send(Event::Returned(frame, true)).unwrap();
         }
         send.send(Event::Wake).unwrap();
     });
@@ -448,12 +508,12 @@ fn identical_cpu_frames_do_not_submit_again() {
     let shell = std::thread::spawn(move || {
         let mut colors = Vec::new();
         for _ in 0..2 {
-            let (id, canvas) = receive
+            let frame = receive
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
                 .unwrap();
-            colors.push(canvas.get(4, 4));
-            send.send(Event::Presented(id, canvas)).unwrap();
+            colors.push(frame.canvas.get(4, 4));
+            send.send(Event::Returned(frame, true)).unwrap();
         }
         send.send(Event::Wake).unwrap();
         colors
@@ -461,6 +521,205 @@ fn identical_cpu_frames_do_not_submit_again() {
     serve(&mut host, events);
     assert_eq!(shell.join().unwrap(), [Rgb::BLACK, Rgb::new(255, 0, 0)]);
     assert_eq!((host.shown, host.skipped), (2, 1));
+}
+
+#[test]
+fn idle_wallpaper_does_not_submit_to_a_lost_window_and_repaints_on_return() {
+    let mut host = still();
+    let (send, events) = mpsc::channel();
+    let (frames, receive) = mpsc::channel();
+    send.send(Event::Ready(Pump {
+        frames,
+        wake: Box::new(|| true),
+    }))
+    .unwrap();
+    let shell = std::thread::spawn(move || {
+        let mut outputs = Outputs::default();
+        let mut path = display("a", 0, 8, 96);
+        path.pixels.height = 8;
+        outputs
+            .sync(vec![path.clone()], &send, || Ok(()), |_, _| Ok(()))
+            .unwrap();
+        let frame = receive
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let id = frame.id;
+        send.send(Event::Returned(frame, true)).unwrap();
+        assert!(
+            outputs
+                .sync(
+                    vec![path.clone()],
+                    &send,
+                    || Err("Explorer absent"),
+                    |_, _| Err("lost window")
+                )
+                .is_err()
+        );
+        send.send(Event::DesktopStatus(Some("Explorer absent")))
+            .unwrap();
+        // Damage can be queued just before the shell disappears.
+        send.send(Event::Invalidate(id)).unwrap();
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        outputs
+            .sync(vec![path], &send, || Ok(()), |_, _| Ok(()))
+            .unwrap();
+        send.send(Event::DesktopStatus(None)).unwrap();
+        let frame = receive
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.id, id);
+        assert_eq!(frame.canvas.get(4, 4), Rgb::BLACK);
+        send.send(Event::Returned(frame, true)).unwrap();
+        // Lose the shell twice more, docking another display during the
+        // outage. The static scene must repaint every time, but the healthy
+        // docked view must not acquire another window or submit again.
+        for round in 0..2 {
+            outputs.views.get_mut(&id).unwrap().detach(&send).unwrap();
+            let mut dock = display("dock", 8, 8, 96);
+            dock.pixels.height = 8;
+            let mut primary = display("a", 0, 8, 96);
+            primary.pixels.height = 8;
+            outputs
+                .sync(vec![primary, dock], &send, || Ok(()), |_, _| Ok(()))
+                .unwrap();
+            for _ in 0..if round == 0 { 2 } else { 1 } {
+                let frame = receive
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    outputs
+                        .views
+                        .get_mut(&frame.id)
+                        .unwrap()
+                        .present(&frame, |_, _| Ok(()))
+                        .unwrap()
+                );
+                send.send(Event::Returned(frame, true)).unwrap();
+            }
+            assert_eq!(outputs.views.len(), 2);
+        }
+        send.send(Event::Wake).unwrap();
+    });
+    serve(&mut host, events);
+    shell.join().unwrap();
+    assert_eq!(host.history.len(), 2);
+    assert_eq!(host.shown, 5);
+    assert_eq!(host.error, None);
+}
+
+#[test]
+fn a_frame_in_flight_at_shell_loss_is_not_counted_on_the_replacement() {
+    let mut host = still();
+    let (send, events) = mpsc::channel();
+    let (frames, receive) = mpsc::channel();
+    send.send(Event::Ready(Pump {
+        frames,
+        wake: Box::new(|| true),
+    }))
+    .unwrap();
+    let shell = std::thread::spawn(move || {
+        let mut outputs = Outputs::default();
+        let mut path = display("a", 0, 8, 96);
+        path.pixels.height = 8;
+        outputs
+            .sync(vec![path.clone()], &send, || Ok(()), |_, _| Ok(()))
+            .unwrap();
+        let old = receive
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let id = old.id;
+        assert!(
+            outputs
+                .sync(
+                    vec![path.clone()],
+                    &send,
+                    || Err("Explorer absent"),
+                    |_, _| Err("lost window")
+                )
+                .is_err()
+        );
+        outputs
+            .sync(vec![path], &send, || Ok(()), |_, _| Ok(()))
+            .unwrap();
+        let view = outputs.views.get_mut(&id).unwrap();
+        let submitted = view
+            .present(&old, |_, _| panic!("submitted to the wrong window"))
+            .unwrap();
+        send.send(Event::Returned(old, submitted)).unwrap();
+        let frame = receive
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.id, id);
+        assert!(view.present(&frame, |_, _| Ok(())).unwrap());
+        send.send(Event::Returned(frame, true)).unwrap();
+        send.send(Event::Wake).unwrap();
+    });
+    serve(&mut host, events);
+    shell.join().unwrap();
+    assert_eq!(host.shown, 1);
+}
+
+#[test]
+fn recovery_backs_off_then_waits_for_a_fresh_desktop_change() {
+    use super::recovery::Retry;
+
+    let start = Instant::now();
+    let mut retry = Retry::default();
+    retry.request(start);
+    for ms in [0, 200, 600, 1_400, 3_000] {
+        let at = start + Duration::from_millis(ms);
+        assert_eq!(retry.deadline(), Some(at));
+        // A burst of desktop messages cannot shorten an active backoff.
+        retry.request(at - Duration::from_millis(1));
+        assert_eq!(retry.deadline(), Some(at));
+        retry.failed(at);
+    }
+    assert_eq!(
+        retry.deadline(),
+        None,
+        "no more probes without an external wake"
+    );
+    let explorer_recreated = start + Duration::from_secs(30);
+    retry.request(explorer_recreated);
+    assert_eq!(retry.deadline(), Some(explorer_recreated));
+    retry.failed(explorer_recreated);
+    assert_eq!(
+        retry.deadline(),
+        Some(explorer_recreated + Duration::from_millis(200))
+    );
+    retry.succeeded(|_| true);
+    assert_eq!(retry.deadline(), None);
+}
+
+#[test]
+fn a_window_that_attaches_but_cannot_present_does_not_restart_the_retry_burst() {
+    use super::recovery::Retry;
+
+    let start = Instant::now();
+    let mut retry = Retry::default();
+    for (ms, cooldown) in [(0, 200), (200, 400), (600, 800), (1_400, 1_600)] {
+        let at = start + Duration::from_millis(ms);
+        retry.presentation_failed(1, at);
+        assert_eq!(retry.deadline(), Some(at + Duration::from_millis(cooldown)));
+        retry.succeeded(|_| true); // reattachment alone doesn't prove presentation works
+        retry.presented(2); // a separate screen kept running
+    }
+    let at = start + Duration::from_secs(3);
+    retry.presentation_failed(1, at);
+    assert_eq!(retry.deadline(), None);
+    retry.request(at + Duration::from_secs(10)); // a new Explorer event
+    retry.succeeded(|_| true);
+    retry.presented(1);
+    retry.presentation_failed(1, at + Duration::from_secs(20));
+    assert_eq!(retry.deadline(), Some(at + Duration::from_millis(20_200)));
 }
 
 #[test]
@@ -487,12 +746,13 @@ fn static_surface_repaints_on_damage_then_keeps_serving_after_stack_loss() {
     send.send(Event::Screen(screen)).unwrap();
     let shell = std::thread::spawn(move || {
         for i in 0..2 {
-            let (id, canvas) = receive
+            let frame = receive
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
                 .unwrap();
-            assert_eq!(canvas.format(), PixelFormat::Bgra);
-            send.send(Event::Presented(id, canvas)).unwrap();
+            let id = frame.id;
+            assert_eq!(frame.canvas.format(), PixelFormat::Bgra);
+            send.send(Event::Returned(frame, true)).unwrap();
             if i == 0 {
                 send.send(Event::Invalidate(id)).unwrap();
             }

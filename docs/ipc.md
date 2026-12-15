@@ -92,8 +92,11 @@ has been applied to the daemon (and written, for a persistent command); a
 covered or paused screen may not show it until it draws again.
 
 A status snapshot has `paused` and `screens`. An optional `desktop_error`
-string explains why the daemon could not attach to the desktop. This is
-additive in v3; request a fresh snapshot for changes without screen events.
+string explains why the daemon could not attach to part or all of the desktop.
+During Explorer recovery, connected outputs can retain their assignments but
+show no active renderer and zero FPS. The diagnostic clears once attachment
+recovers. `desktop_error` is additive in v3; request a fresh snapshot for
+changes without screen events.
 A screen contains `id` (unique
 until disconnect), `name`, `description`, `width` and `height` in pixels,
 `area` (its place in the desktop's layout in logical coordinates, `{x, y,

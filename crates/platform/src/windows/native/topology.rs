@@ -4,7 +4,7 @@ use std::sync::mpsc::Sender;
 
 use sha2::{Digest, Sha256};
 
-use super::Event;
+use super::{Canvas, Event, Submission};
 use crate::{Area, Screen, ScreenId};
 
 #[derive(Clone)]
@@ -42,16 +42,51 @@ fn project(paths: &[DisplayPath], axis: impl Fn(Area) -> (i32, u32)) -> Vec<i32>
     positions
 }
 
+pub(super) struct View<S> {
+    pub screen: Screen,
+    pub pixels: Area,
+    pub surface: Option<S>,
+    attachment: u64,
+}
+
+impl<S> View<S> {
+    pub fn detach(&mut self, events: &Sender<Event>) -> Result<(), &'static str> {
+        if self.surface.take().is_some() {
+            self.attachment += 1;
+            events
+                .send(Event::Detached(self.screen.id))
+                .map_err(|_| "Host stopped")?;
+        }
+        Ok(())
+    }
+
+    pub fn present(
+        &mut self,
+        frame: &Submission,
+        draw: impl FnOnce(&mut S, &Canvas) -> Result<(), &'static str>,
+    ) -> Result<bool, &'static str> {
+        let canvas = &frame.canvas;
+        if self.attachment == frame.attachment
+            && (self.pixels.width, self.pixels.height) == (canvas.width(), canvas.height())
+            && let Some(surface) = self.surface.as_mut()
+        {
+            draw(surface, canvas)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
 pub(super) struct Outputs<S> {
     last_id: ScreenId,
-    pub surfaces: BTreeMap<ScreenId, (Screen, Area, S)>,
+    pub views: BTreeMap<ScreenId, View<S>>,
 }
 
 impl<S> Default for Outputs<S> {
     fn default() -> Self {
         Self {
             last_id: 0,
-            surfaces: Default::default(),
+            views: Default::default(),
         }
     }
 }
@@ -62,7 +97,7 @@ impl<S> Outputs<S> {
         mut paths: Vec<DisplayPath>,
         events: &Sender<Event>,
         mut open: impl FnMut() -> Result<S, &'static str>,
-        mut place: impl FnMut(&S, Area) -> Result<(), &'static str>,
+        mut place: impl FnMut(&mut S, Area) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         // GDI source surfaces cannot overlap. Clones have the same source
         // rectangle, even when their target resolutions and timings differ.
@@ -130,10 +165,10 @@ impl<S> Outputs<S> {
                 names[i].clone()
             };
             let id = self
-                .surfaces
+                .views
                 .values()
-                .find(|(s, _, _)| s.name == name)
-                .map(|(s, _, _)| s.id)
+                .find(|view| view.screen.name == name)
+                .map(|view| view.screen.id)
                 .unwrap_or_else(|| {
                     self.last_id += 1;
                     self.last_id
@@ -158,7 +193,7 @@ impl<S> Outputs<S> {
 
         // Retire old connections before publishing replacements. Do not reuse
         // their ids: canvas returns and daemon work may still be in flight.
-        self.surfaces.retain(|id, _| {
+        self.views.retain(|id, _| {
             if next.iter().any(|(s, _)| s.id == *id) {
                 true
             } else {
@@ -170,25 +205,44 @@ impl<S> Outputs<S> {
         // Explorer is catching up. A failed scan drops any new windows.
         let mut pending = BTreeMap::new();
         for (screen, pixels) in &next {
-            if let Some((_, _, surface)) = self.surfaces.get(&screen.id) {
-                place(surface, *pixels)?;
-            } else {
-                let surface = open()?;
-                place(&surface, *pixels)?;
-                pending.insert(screen.id, surface);
-            }
-        }
-        for (screen, pixels) in next {
-            if let Some((old, rect, _)) = self.surfaces.get_mut(&screen.id) {
-                if old == &screen && pixels == *rect {
+            if let Some(view) = self.views.get_mut(&screen.id) {
+                if view
+                    .surface
+                    .as_mut()
+                    .is_some_and(|s| place(s, *pixels).is_ok())
+                {
                     continue;
                 }
-                old.clone_from(&screen);
-                *rect = pixels;
+                // Stop using the old HWND before creating a replacement, but
+                // keep the Host's screen identity and scene.
+                view.detach(events)?;
+            }
+            let mut surface = open()?;
+            place(&mut surface, *pixels)?;
+            pending.insert(screen.id, surface);
+        }
+        for (screen, pixels) in next {
+            if let Some(view) = self.views.get_mut(&screen.id) {
+                if let Some(surface) = pending.remove(&screen.id) {
+                    view.surface = Some(surface);
+                    events
+                        .send(Event::Restored(screen.id, view.attachment))
+                        .map_err(|_| "Host stopped")?;
+                }
+                if view.screen == screen && pixels == view.pixels {
+                    continue;
+                }
+                view.screen.clone_from(&screen);
+                view.pixels = pixels;
             } else {
-                self.surfaces.insert(
+                self.views.insert(
                     screen.id,
-                    (screen.clone(), pixels, pending.remove(&screen.id).unwrap()),
+                    View {
+                        screen: screen.clone(),
+                        pixels,
+                        surface: pending.remove(&screen.id),
+                        attachment: 0,
+                    },
                 );
             }
             events
