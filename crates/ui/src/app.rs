@@ -55,6 +55,7 @@ pub struct App {
     login_checked: Option<std::time::Instant>,
     /// The settings file, as shown in Settings.
     pub config_path: String,
+    pub(crate) diagnostics: settings::Diagnostics,
     /// Result of the last file drop.
     pub import_note: Option<Result<String, String>>,
     importing: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
@@ -71,6 +72,7 @@ impl App {
         let config_path = profile
             .map(|p| home_relative(p.config()))
             .unwrap_or_default();
+        let diagnostics = settings::Diagnostics::new(profile.cloned());
         let app = App {
             remote,
             previews: Previews::new(clock),
@@ -91,6 +93,7 @@ impl App {
             #[cfg(windows)]
             login_checked: None,
             config_path,
+            diagnostics,
             import_note: None,
             importing: None,
             dropped: Vec::new(),
@@ -103,6 +106,13 @@ impl App {
             app
         };
         app
+    }
+
+    /// Give an offscreen app a scratch profile for read-only diagnostics,
+    /// without connecting its otherwise fixed daemon state to a live profile.
+    pub fn with_diagnostics_profile(mut self, profile: asciimural_ipc::Profile) -> Self {
+        self.diagnostics = settings::Diagnostics::new(Some(profile));
+        self
     }
 
     /// Apply a system login observation. Also used with fixed daemon state in
@@ -356,8 +366,10 @@ impl App {
         self.settle();
         self.accent = self.accent_now();
         theme::set_accent(ui.ctx(), self.accent);
-        self.shortcuts(ui);
-        self.drops(ui);
+        if !self.diagnostics.export_open() {
+            self.shortcuts(ui);
+            self.drops(ui);
+        }
         #[cfg(windows)]
         if self.tab == Tab::Settings {
             if self

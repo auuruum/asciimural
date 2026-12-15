@@ -175,6 +175,139 @@ fn doctor_reports_invalid_settings_in_both_formats_without_exposing_or_fixing_th
     assert!(!copy.runtime().exists());
 }
 
+fn diagnostics_harness(
+    profile: Profile,
+) -> (
+    egui_kittest::Harness<'static, asciimural_ui::App>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    use asciimural_ui::{App, Clock, Link, Remote, Tab};
+    use egui_kittest::Harness;
+    use std::{sync::mpsc, thread, time::Instant};
+
+    let mut remote = Remote::fixed(
+        asciimural_ipc::Status {
+            paused: false,
+            screens: vec![],
+            desktop_error: None,
+        },
+        "",
+        vec![],
+    );
+    remote.link = Link::Down("not running".into());
+    remote.disk_error = Some("private-raw-settings-error".into());
+    let mut app = App::new(remote, Clock::Frozen(Instant::now()));
+    app.tab = Tab::Settings;
+    app.config_path = "~/private-folder/config.toml".into();
+    let (wake, ready) = mpsc::channel();
+    let ui_thread = thread::current().id();
+    let h = Harness::builder()
+        .with_size([1280.0, 800.0])
+        .with_context_setup(move |ctx| {
+            asciimural_ui::setup(ctx);
+            ctx.set_repaint_observer(move |_| {
+                if thread::current().id() != ui_thread {
+                    let _ = wake.send(());
+                }
+            });
+        })
+        .build_eframe(|_| app.with_diagnostics_profile(profile));
+    (h, ready)
+}
+
+#[test]
+fn settings_copy_matches_both_doctor_formats_without_exposing_profile_data() {
+    use egui::OutputCommand;
+    use egui_kittest::kittest::Queryable;
+
+    let copy = Copy::new();
+    let profile = Profile::for_executable(&copy.exe, Some(copy.runtime())).unwrap();
+    fs::create_dir_all(profile.library()).unwrap();
+    let settings = "renderer = 'private-setting'";
+    fs::write(profile.config(), settings).unwrap();
+    fs::write(profile.library().join("private-file.asc"), "private-source").unwrap();
+    let cli = copy.doctor().output().unwrap();
+    assert_eq!(cli.status.code(), Some(1));
+    let cli = String::from_utf8(cli.stdout).unwrap();
+    let json = report(&copy.doctor().arg("--json").output().unwrap(), 1);
+
+    let (mut h, ready) = diagnostics_harness(profile.clone());
+    h.get_by_label("Run diagnostics").click();
+    h.step();
+    ready.recv_timeout(Duration::from_secs(8)).unwrap();
+    h.step();
+    assert!(h.output().platform_output.commands.is_empty());
+    for check in json["checks"].as_array().unwrap() {
+        let caption = format!(
+            "{} · {} · {}",
+            check["id"].as_str().unwrap(),
+            check["state"].as_str().unwrap(),
+            check["severity"].as_str().unwrap()
+        );
+        h.get_by_label(&caption);
+        h.get_by_label(check["summary"].as_str().unwrap());
+        if let Some(suggestion) = check["suggestion"].as_str() {
+            h.get_by_label(suggestion);
+        }
+    }
+    h.get_by_label("Copy report").click();
+    h.step();
+    let [OutputCommand::CopyText(copied)] = h.output().platform_output.commands.as_slice() else {
+        panic!("expected one explicit clipboard write");
+    };
+    assert_eq!(copied, &cli);
+    assert!(!copied.contains("private-"));
+    assert!(!json.to_string().contains("private-"));
+    assert_eq!(fs::read_to_string(profile.config()).unwrap(), settings);
+    assert_eq!(
+        fs::read_dir(profile.config().parent().unwrap())
+            .unwrap()
+            .count(),
+        2
+    );
+    assert!(!copy.runtime().exists());
+}
+
+#[tokio::test]
+async fn settings_stays_responsive_while_diagnostics_waits_for_ipc() {
+    use asciimural_ui::Tab;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let copy = Copy::new();
+    let profile = Profile::for_executable(&copy.exe, Some(copy.runtime())).unwrap();
+    let listener = profile.endpoint().bind().await.unwrap();
+    let (mut h, ready) = diagnostics_harness(profile);
+    h.get_by_label("Run diagnostics").click();
+    h.step();
+    h.get_by_label("Checking this profile…");
+    let (mut lines, request) = timeout(Duration::from_secs(8), async {
+        let mut lines = Lines::new(listener.accept().await.unwrap());
+        let request = RequestFrame::decode(&lines.read().await.unwrap().unwrap()).unwrap();
+        (lines, request)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(request.request, Request::Status));
+    h.get_by_role_and_label(Role::Tab, "Screens").click();
+    h.step();
+    assert_eq!(h.state().tab, Tab::Screens);
+    lines
+        .write(&json!({
+            "version": request.version,
+            "id": request.id,
+            "message": "response",
+            "response": {"kind": "status", "status": {"paused": false, "screens": []}}
+        }))
+        .await
+        .unwrap();
+    ready.recv_timeout(Duration::from_secs(8)).unwrap();
+    h.get_by_role_and_label(Role::Tab, "Settings").click();
+    h.run();
+    h.get_by_label("ipc · ok · info");
+    assert!(!copy.data().exists());
+}
+
 #[tokio::test]
 async fn doctor_distinguishes_incompatible_ipc_and_redacts_peer_details() {
     for different_version in [true, false] {
