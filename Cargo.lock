@@ -477,6 +477,7 @@ dependencies = [
  "env_logger",
  "log",
  "notify",
+ "raw-window-handle",
  "tempfile",
  "tokio",
  "toml_edit",

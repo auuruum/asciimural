@@ -23,6 +23,7 @@ mod hyprland;
 pub mod login;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod manager;
 pub mod notify;
 pub mod power;
 pub mod process;

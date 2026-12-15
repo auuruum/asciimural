@@ -29,6 +29,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .try_lock_app()
         .map_err(|e| format!("can't reserve the app window: {e}"))?
     else {
+        if let Some(identity) = profile.endpoint().app_identity()?
+            && let Some(started) = identity.started
+            && asciimural_platform::process::process(identity.pid)
+                .is_some_and(|process| process.started == started)
+        {
+            asciimural_platform::manager::allow_activation(identity.pid);
+        }
+        let token = std::env::var("XDG_ACTIVATION_TOKEN").unwrap_or_default();
+        profile.endpoint().signal_app_activation(&token)?;
         return Ok(());
     };
     let env = env_logger::Env::default().default_filter_or("warn");

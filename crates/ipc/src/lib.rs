@@ -73,6 +73,8 @@ pub enum Request {
     Next,
     Pause,
     Resume,
+    /// Stop this profile's daemon and manager, without changing login settings.
+    Quit,
     List,
     Status,
     GetSettings,

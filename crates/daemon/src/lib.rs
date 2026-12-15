@@ -53,6 +53,9 @@ const REPORT_EVERY: Duration = Duration::from_secs(10);
 pub struct Options {
     /// Settings file to use instead of the default one.
     pub config: Option<PathBuf>,
+    /// A manager-spawned child must honor Quit received during startup.
+    /// Explicit terminal and login starts leave this false.
+    pub from_manager: bool,
 }
 
 pub(crate) enum Msg {
@@ -109,6 +112,9 @@ pub fn failure_exit_code(error: &(dyn std::error::Error + 'static)) -> u8 {
 pub fn run(opts: Options) -> Result<(), BoxError> {
     init_logging();
     let profile = Profile::current()?;
+    if opts.from_manager && profile.endpoint().app_quit_requested() {
+        return Ok(());
+    }
     let desktop = asciimural_platform::Desktop::reserve()?;
     profile.prepare().map_err(PortableUnwritable)?;
     let path = opts.config.unwrap_or_else(|| profile.config().to_owned());
@@ -120,6 +126,11 @@ pub fn run(opts: Options) -> Result<(), BoxError> {
     // backend and the settings writer have both stopped.
     let _server = server::Server::start(endpoint.clone(), live.clone(), work.clone())
         .map_err(|e| format!("can't start local IPC: {e}"))?;
+    // Quit may have arrived after the first check while the desktop or
+    // listener was being prepared. Once bound, a live Quit uses IPC.
+    if opts.from_manager && endpoint.app_quit_requested() {
+        return Ok(());
+    }
     let settings = Settings::open(path.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
     log::info!("settings: {}", settings.path.display());
     let daemon = Daemon::new(settings, library, endpoint, live, work, inbox);

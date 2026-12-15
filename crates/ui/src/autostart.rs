@@ -45,7 +45,9 @@ pub fn start_daemon(
 ) -> io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command
-        .arg("daemon")
+        .args(["daemon", "--from-manager"])
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .env_remove("DESKTOP_STARTUP_ID")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

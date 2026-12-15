@@ -38,6 +38,9 @@ pub enum Command {
         /// Internal login entry: release only a console allocated for this process.
         #[arg(long, hide = true)]
         login: bool,
+        /// Internal manager launch: cancel if that manager received Quit.
+        #[arg(long, hide = true)]
+        from_manager: bool,
     },
     /// Show a wallpaper, on every screen or on one.
     Set {
@@ -56,6 +59,8 @@ pub enum Command {
     Pause,
     /// Resume drawing.
     Resume,
+    /// Stop this profile's manager and daemon (login preferences are unchanged).
+    Quit,
     /// Check and copy an .asc file into the library without changing the wallpaper.
     ///
     /// Prints the library path. Reuses identical files and adds a numeric
@@ -263,11 +268,18 @@ pub fn main() -> ExitCode {
             asciimural_platform::process::release_manager_console();
             asciimural_ui::run()
         }
-        Some(Command::Daemon { config, login }) => {
+        Some(Command::Daemon {
+            config,
+            login,
+            from_manager,
+        }) => {
             if login {
                 asciimural_platform::process::release_manager_console();
             }
-            return match asciimural_daemon::run(asciimural_daemon::Options { config }) {
+            return match asciimural_daemon::run(asciimural_daemon::Options {
+                config,
+                from_manager,
+            }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("asciimural: {err}");
@@ -344,6 +356,7 @@ pub fn main() -> ExitCode {
         Some(Command::Next) => remote::run(asciimural_ipc::Request::Next),
         Some(Command::Pause) => remote::run(asciimural_ipc::Request::Pause),
         Some(Command::Resume) => remote::run(asciimural_ipc::Request::Resume),
+        Some(Command::Quit) => remote::run(asciimural_ipc::Request::Quit),
         Some(Command::Import { file }) => import(&file),
         Some(Command::List) => remote::run(asciimural_ipc::Request::List),
         Some(Command::Status) => remote::run(asciimural_ipc::Request::Status),

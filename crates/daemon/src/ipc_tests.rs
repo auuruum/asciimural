@@ -155,6 +155,81 @@ async fn rejected(client: &mut Client, request: Request, code: ErrorCode) {
 }
 
 #[tokio::test]
+async fn first_launch_plays_fire_and_profile_quit_preserves_the_saved_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let unrelated_root = tempfile::tempdir().unwrap();
+    let desktop = Desktop::start(root.path());
+    let unrelated = Desktop::start(unrelated_root.path());
+    let app = desktop.endpoint.try_lock_app().unwrap().unwrap();
+    let _other_app = unrelated.endpoint.try_lock_app().unwrap().unwrap();
+    desktop.call(|host| host.screen(&screen(1)));
+    desktop.draw(1, 1).await;
+    let mut client = desktop.connect().await;
+    assert_eq!(
+        status(&mut client).await.screens[0]
+            .wallpaper
+            .as_ref()
+            .unwrap()
+            .selection,
+        "fire"
+    );
+    drop(app); // Closing the manager does not stop or change playback.
+    assert!(!desktop.call(|host| host.should_quit()));
+    ok(
+        &mut client,
+        Request::Set {
+            wallpaper: "moon".into(),
+            screen: None,
+            checked: None,
+        },
+    )
+    .await;
+    ok(&mut client, Request::Pause).await;
+    let saved = fs::read_to_string(root.path().join("config.toml")).unwrap();
+    let (_, mut subscription) = desktop.connect().await.subscribe().await.unwrap();
+    ok(&mut client, Request::Quit).await;
+    assert_eq!(
+        timeout(WAIT, subscription.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        Event::Quit
+    );
+    assert!(desktop.endpoint.app_quit_requested());
+    assert!(desktop.call(|host| host.should_quit()));
+    assert!(!unrelated.endpoint.app_quit_requested());
+    assert!(!unrelated.call(|host| host.should_quit()));
+    assert!(matches!(
+        unrelated
+            .connect()
+            .await
+            .request(Request::Status)
+            .await
+            .unwrap(),
+        Response::Status { .. }
+    ));
+    assert_eq!(
+        fs::read_to_string(root.path().join("config.toml")).unwrap(),
+        saved
+    );
+    drop(client);
+    drop(subscription);
+    drop(desktop);
+
+    let reopened = Desktop::start(root.path());
+    reopened.call(|host| host.screen(&screen(1)));
+    reopened.draw(1, 1).await;
+    assert_eq!(
+        status(&mut reopened.connect().await).await.screens[0]
+            .wallpaper
+            .as_ref()
+            .unwrap()
+            .selection,
+        "moon"
+    );
+}
+
+#[tokio::test]
 async fn library_selection_next_and_live_settings_preserve_hand_edits() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

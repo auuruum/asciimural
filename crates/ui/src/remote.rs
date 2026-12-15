@@ -16,13 +16,16 @@ use asciimural_ipc::{
 };
 use asciimural_script::{Engine, Program};
 use egui::Color32;
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+
+type ChildExit = oneshot::Receiver<std::io::Result<std::process::ExitStatus>>;
 
 use crate::edit::{self, Edit};
 use crate::theme;
 
 /// How often to look for a daemon that isn't running.
 const RETRY: Duration = Duration::from_secs(1);
+const STARTUP_DEADLINE: Duration = Duration::from_secs(10);
 /// Attempts at an edit when the file keeps changing underneath it.
 const EDIT_ATTEMPTS: usize = 3;
 
@@ -95,6 +98,25 @@ pub enum Link {
     Down(String),
 }
 
+impl Link {
+    /// Only absence permits a new daemon, never an occupied endpoint.
+    pub fn can_start(&self) -> bool {
+        matches!(self, Self::Down(reason) if reason == "not running" || reason == "the daemon stopped")
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Up => "running",
+            Self::Down(_) if self.can_start() => "not running",
+            Self::Down(reason) if reason.starts_with("daemon busy") => "daemon busy",
+            Self::Down(reason) if reason.starts_with("Access denied") => "access denied",
+            Self::Down(reason) if reason.contains("version mismatch") => "incompatible daemon",
+            Self::Down(_) => "daemon unavailable",
+        }
+    }
+}
+
 /// What the app asks the background thread to do.
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -142,11 +164,13 @@ enum Update {
     Active(Entry),
     StartFailed(String),
     Failed(String),
+    Activate(String),
 }
 
 /// The daemon's state as last reported, plus the loaded library.
 pub struct Remote {
     pub(crate) profile: Option<Profile>,
+    pub(crate) activation_token: Option<String>,
     pub link: Link,
     pub status: Status,
     pub resources: Option<asciimural_ipc::Resources>,
@@ -178,6 +202,14 @@ pub struct Remote {
 impl Remote {
     /// Connects in the background; `ctx` is repainted when news arrives.
     pub fn connect(ctx: egui::Context, profile: Profile) -> Remote {
+        Self::connect_with(ctx, profile, launch_daemon)
+    }
+
+    fn connect_with(
+        ctx: egui::Context,
+        profile: Profile,
+        launch: impl AsyncFn(&Endpoint) -> Result<Option<ChildExit>, String> + Send + 'static,
+    ) -> Remote {
         let paths = profile.clone();
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (tx, rx) = mpsc::channel();
@@ -185,12 +217,15 @@ impl Remote {
             .name("daemon-link".into())
             .spawn(move || {
                 let notify = Notify { tx, ctx };
+                let _signals = watch_app(paths.endpoint(), notify.clone())
+                    .map_err(|e| log::warn!("can't watch app activation: {e}"));
                 let result = worker(
                     paths.endpoint(),
                     paths.library(),
                     paths.config(),
                     &notify,
                     cmd_rx,
+                    launch,
                 );
                 if let Err(e) = result {
                     notify.send(Update::Link(Link::Down(e)));
@@ -221,6 +256,7 @@ impl Remote {
     fn empty() -> Remote {
         Remote {
             profile: None,
+            activation_token: None,
             link: Link::Connecting,
             resources: None,
             app_usage: None,
@@ -295,6 +331,7 @@ impl Remote {
                 }
                 Update::StartFailed(_) => {}
                 Update::Failed(message) => self.notice = Some(message),
+                Update::Activate(token) => self.activation_token = Some(token),
             }
         }
         if sync_previews {
@@ -573,12 +610,65 @@ fn watch_library(dir: &Path, changed: tokio_mpsc::Sender<()>) -> notify::Result<
     })
 }
 
+fn app_signals(endpoint: &Endpoint, notify: &Notify) {
+    if endpoint.app_quit_requested() {
+        notify.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        notify.ctx.request_repaint();
+        return;
+    }
+    match endpoint.take_app_activation() {
+        Ok(Some(token)) => {
+            notify
+                .ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            notify
+                .ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            notify.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            notify.send(Update::Activate(token));
+        }
+        Ok(None) => {}
+        Err(e) => log::warn!("can't read app activation: {e}"),
+    }
+}
+
+fn watch_app(endpoint: &Endpoint, notify: Notify) -> Result<notify::RecommendedWatcher, String> {
+    use notify::{RecursiveMode, Watcher};
+    // Ensure the private directory exists before installing the watcher.
+    app_signals(endpoint, &notify);
+    let watched = endpoint.clone();
+    let events = notify.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if let Ok(event) = event
+            && !matches!(event.kind, notify::EventKind::Access(_))
+            && event.paths.iter().any(|path| {
+                matches!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("app.activate" | "app.quit")
+                )
+            })
+        {
+            app_signals(&watched, &events);
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    watcher
+        .watch(
+            endpoint.app_signals_directory(),
+            RecursiveMode::NonRecursive,
+        )
+        .map_err(|e| e.to_string())?;
+    app_signals(endpoint, &notify);
+    Ok(watcher)
+}
+
 fn worker(
     endpoint: &Endpoint,
     library: &Path,
     config: &Path,
     notify: &Notify,
     mut commands: tokio_mpsc::UnboundedReceiver<Command>,
+    launch: impl AsyncFn(&Endpoint) -> Result<Option<ChildExit>, String>,
 ) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -597,11 +687,15 @@ fn worker(
     let mut meter = asciimural_daemon::ProcessMeter::default();
     runtime.block_on(async {
         let mut listed_locally = false;
+        let mut start = true;
+        let mut starting: Option<(ChildExit, tokio::time::Instant)> = None;
         loop {
-            let subscription = async {
+            let requested = std::mem::take(&mut start);
+            let subscription = tokio::time::timeout(Duration::from_secs(3), async {
                 Client::connect(endpoint).await?.subscribe().await
-            }
-            .await;
+            })
+            .await
+            .unwrap_or(Err(ClientError::Timeout));
             // The previous daemon may have quit while we were reconnecting.
             if endpoint.app_quit_requested() {
                 notify.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -609,6 +703,7 @@ fn worker(
             }
             match subscription {
                 Ok((status, mut events)) => {
+                    starting = None;
                     listed_locally = false;
                     fetch_settings(endpoint, notify).await;
                     notify.send(Update::Link(Link::Up));
@@ -681,11 +776,47 @@ fn worker(
                     notify.send(Update::Link(Link::Down("the daemon stopped".into())));
                 }
                 Err(e) => {
-                    notify.send(Update::Link(Link::Down(describe(&e))));
                     if !listed_locally {
                         listed_locally = true;
                         list_locally(library, notify, &loader);
                         read_settings_locally(config, notify);
+                    }
+                    let mut failure = None;
+                    if let Some((child, deadline)) = &mut starting {
+                        match child.try_recv() {
+                            Ok(status) => {
+                                starting = None;
+                                failure = Some(start_failure(status).unwrap_or_else(||
+                                    "The daemon exited before it could accept a connection.".into()));
+                            }
+                            Err(oneshot::error::TryRecvError::Closed) => {
+                                starting = None;
+                                failure = Some("Lost the daemon's startup status.".into());
+                            }
+                            Err(oneshot::error::TryRecvError::Empty) if tokio::time::Instant::now() >= *deadline => {
+                                // Keep the child in flight: slow initialization is not
+                                // permission to spawn (or kill) another process.
+                                failure = Some("The daemon did not become ready. Run `asciimural status` to check it.".into());
+                            }
+                            Err(oneshot::error::TryRecvError::Empty) => {}
+                        }
+                    }
+                    if requested && starting.is_none() && absent(&e) && !commands.is_closed() {
+                        notify.send(Update::Link(Link::Connecting));
+                        match launch(endpoint).await {
+                            Ok(Some(child)) => {
+                                starting = Some((child, tokio::time::Instant::now() + STARTUP_DEADLINE));
+                                continue;
+                            }
+                            Ok(None) => continue, // A daemon appeared during the launch probe.
+                            Err(error) => failure = Some(error),
+                        }
+                    }
+                    if starting.is_none() {
+                        notify.send(Update::Link(Link::Down(describe(&e))));
+                    }
+                    if let Some(error) = failure {
+                        notify.send(Update::StartFailed(error));
                     }
                     tokio::select! {
                         () = tokio::time::sleep(RETRY) => {}
@@ -694,18 +825,7 @@ fn worker(
                             list_locally(library, notify, &loader);
                         }
                         command = commands.recv() => match command {
-                            Some(Command::Start) => {
-                                notify.send(Update::Link(Link::Connecting));
-                                let notify_exit = notify.clone();
-                                if let Err(e) = crate::autostart::start_daemon(move |status| {
-                                    if let Some(error) = start_failure(status) {
-                                        notify_exit.send(Update::StartFailed(error));
-                                    }
-                                }) {
-                                    notify.send(Update::StartFailed(format!("Can't start the daemon: {e}")));
-                                }
-                                tokio::time::sleep(Duration::from_millis(300)).await;
-                            }
+                            Some(Command::Start) => start = true,
                             Some(Command::Relist) => list_locally(library, notify, &loader),
                             Some(Command::Request(Request::Source { .. })) => {}
                             Some(command) => notify.finished(
@@ -720,6 +840,34 @@ fn worker(
         }
     });
     Ok(())
+}
+
+async fn launch_daemon(endpoint: &Endpoint) -> Result<Option<ChildExit>, String> {
+    asciimural_platform::manager::check_wallpaper().await?;
+    if endpoint.app_quit_requested() {
+        return Ok(None);
+    }
+    match Client::connect(endpoint).await {
+        Ok(_) => return Ok(None),
+        Err(e) if absent(&e) => {}
+        Err(e) => return Err(describe(&e)),
+    }
+    if endpoint.app_quit_requested() {
+        return Ok(None);
+    }
+    let (exited, child) = oneshot::channel();
+    crate::autostart::start_daemon(move |status| {
+        let _ = exited.send(status);
+    })
+    .map_err(|e| format!("Can't start the daemon: {e}"))?;
+    Ok(Some(child))
+}
+
+fn absent(error: &ClientError) -> bool {
+    matches!(error, ClientError::Connect(e) if matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    ))
 }
 
 fn start_failure(status: std::io::Result<std::process::ExitStatus>) -> Option<String> {
@@ -745,7 +893,13 @@ fn start_failure(status: std::io::Result<std::process::ExitStatus>) -> Option<St
 
 fn describe(e: &ClientError) -> String {
     match e {
-        ClientError::Connect(_) => "not running".into(),
+        e if absent(e) => "not running".into(),
+        ClientError::Rejected(failure) if failure.code == ErrorCode::Busy => {
+            format!("daemon busy: {failure}")
+        }
+        ClientError::Connect(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            format!("Access denied to this profile's daemon: {e}")
+        }
         other => other.to_string(),
     }
 }
@@ -1002,6 +1156,319 @@ pub fn import(paths: &[PathBuf], dir: &Path) -> Result<usize, String> {
 mod tests {
     use super::*;
 
+    fn scratch_profile() -> (tempfile::TempDir, Profile) {
+        // Keep the portable socket below macOS's sockaddr_un path limit.
+        #[cfg(unix)]
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(windows)]
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("asciimural");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(root.path().join("portable.flag"), "").unwrap();
+        let profile = Profile::for_executable(&exe, Some(root.path().join("ipc"))).unwrap();
+        (root, profile)
+    }
+
+    #[test]
+    fn relaunch_restores_the_offline_manager_without_starting_playback() {
+        let (_root, profile) = scratch_profile();
+        let endpoint = profile.endpoint().clone();
+        let _app = endpoint.try_lock_app().unwrap().unwrap();
+        let ctx = egui::Context::default();
+        let mut remote = Remote::connect_with(ctx.clone(), profile, async |_| {
+            Err("Desktop unavailable in this test".into())
+        });
+        endpoint.signal_app_activation("launch-token").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            remote.poll();
+            let output = ctx.run_ui(Default::default(), |_| {});
+            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            let activated = commands.contains(&egui::ViewportCommand::Focus);
+            if activated {
+                assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
+                assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+            }
+            output.drop_without_applying_deltas();
+            if activated {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no activation request"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn an_absent_daemon_is_started_once_then_can_be_retried_explicitly() {
+        let (_root, profile) = scratch_profile();
+        let (attempted, attempts) = mpsc::channel();
+        let mut remote = Remote::connect_with(egui::Context::default(), profile, async move |_| {
+            attempted.send(()).unwrap();
+            Err("Native process example failure".into())
+        });
+        attempts.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            remote.poll();
+            if remote.start_failure.as_deref() == Some("Native process example failure")
+                && !remote.library.is_empty()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no offline result");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            attempts.recv_timeout(RETRY * 2),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        remote.send(Command::Start);
+        attempts.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    async fn peer(endpoint: &Endpoint) -> tokio::task::JoinHandle<()> {
+        use asciimural_ipc::{Lines, Message, RequestFrame, ServerFrame};
+        let listener = endpoint.bind().await.unwrap();
+        tokio::spawn(async move {
+            let mut sessions = tokio::task::JoinSet::new();
+            loop {
+                let stream = listener.accept().await.unwrap();
+                sessions.spawn(async move {
+                    let mut lines = Lines::new(stream);
+                    while let Ok(Some(line)) = lines.read().await {
+                        let request = RequestFrame::decode(&line).unwrap();
+                        let subscribed = matches!(request.request, Request::Subscribe);
+                        let response = match request.request {
+                            Request::Status | Request::Subscribe => Response::Status {
+                                status: Status {
+                                    desktop_error: None,
+                                    paused: false,
+                                    screens: vec![],
+                                },
+                            },
+                            Request::GetSettings => Response::Settings {
+                                toml: "[screens.default]\nwallpaper = 'moon'\n".into(),
+                                disk_error: None,
+                            },
+                            Request::List => Response::Library { wallpapers: vec![] },
+                            other => panic!("unexpected request: {other:?}"),
+                        };
+                        if lines
+                            .write(&ServerFrame::new(
+                                Some(request.id),
+                                Message::Response { response },
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        if subscribed {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                });
+            }
+        })
+    }
+
+    async fn observe(remote: &mut Remote, condition: impl Fn(&Remote) -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                remote.poll();
+                if condition(remote) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("manager state did not settle");
+    }
+
+    #[tokio::test]
+    async fn reconnects_preserve_settings_and_never_restart_a_lost_daemon() {
+        let (_root, profile) = scratch_profile();
+        let endpoint = profile.endpoint().clone();
+        let server = peer(&endpoint).await;
+        let (attempted, attempts) = mpsc::channel();
+        let mut remote = Remote::connect_with(egui::Context::default(), profile, async move |_| {
+            attempted.send(()).unwrap();
+            Err("Unexpected restart".into())
+        });
+        observe(&mut remote, |r| r.is_up()).await;
+        assert_eq!(remote.config.default_screen.wallpaper, "moon");
+        server.abort();
+        let _ = server.await;
+        observe(&mut remote, |r| matches!(r.link, Link::Down(_))).await;
+        tokio::time::sleep(RETRY * 2).await;
+        remote.poll();
+        assert!(
+            attempts.try_recv().is_err(),
+            "reconnect started another daemon"
+        );
+        assert!(!remote.library.is_empty(), "offline previews were lost");
+        let restarted = peer(&endpoint).await;
+        observe(&mut remote, |r| r.is_up()).await;
+        assert_eq!(remote.config.default_screen.wallpaper, "moon");
+        drop(remote);
+        assert!(matches!(
+            Client::connect(&endpoint)
+                .await
+                .unwrap()
+                .request(Request::Status)
+                .await
+                .unwrap(),
+            Response::Status { .. }
+        ));
+        restarted.abort();
+        let _ = restarted.await;
+    }
+
+    #[tokio::test]
+    async fn a_busy_or_incompatible_daemon_is_not_a_start_candidate() {
+        use asciimural_ipc::{Failure, Lines, Message, PROTOCOL_VERSION, ServerFrame};
+        for (version, label) in [
+            (PROTOCOL_VERSION, "daemon busy"),
+            (PROTOCOL_VERSION + 1, "incompatible daemon"),
+        ] {
+            let (_root, profile) = scratch_profile();
+            let listener = profile.endpoint().bind().await.unwrap();
+            let (attempted, attempts) = mpsc::channel();
+            let mut remote =
+                Remote::connect_with(egui::Context::default(), profile, async move |_| {
+                    attempted.send(()).unwrap();
+                    Err("Unexpected launch".into())
+                });
+            let stream = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut lines = Lines::new(stream);
+            assert!(lines.read().await.unwrap().is_some());
+            let mut frame = ServerFrame::new(
+                None,
+                Message::Error {
+                    error: Failure::new(ErrorCode::Busy, "try again shortly"),
+                },
+            );
+            frame.version = version;
+            lines.write(&frame).await.unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                remote.poll();
+                if matches!(remote.link, Link::Down(_)) {
+                    assert_eq!(remote.link.label(), label);
+                    assert!(!remote.link.can_start());
+                    assert!(attempts.try_recv().is_err());
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "no offline result");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_startup_is_not_permission_to_launch_another_child() {
+        let (_root, profile) = scratch_profile();
+        let (spawned, attempts) = mpsc::channel();
+        let mut remote = Remote::connect_with(egui::Context::default(), profile, async move |_| {
+            let (pending, child) = oneshot::channel();
+            spawned.send(pending).unwrap();
+            Ok(Some(child))
+        });
+        let _still_starting = attempts.recv_timeout(Duration::from_secs(5)).unwrap();
+        tokio::time::timeout(STARTUP_DEADLINE + Duration::from_secs(5), async {
+            loop {
+                remote.poll();
+                if remote.start_failure.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !remote.link.can_start(),
+            "Start must stay disabled while the child is in flight"
+        );
+        remote.send(Command::Start);
+        tokio::time::sleep(RETRY * 2).await;
+        assert!(
+            attempts.try_recv().is_err(),
+            "slow startup caused a duplicate daemon"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exited_startup_child_keeps_the_library_open_and_reports_the_failure() {
+        let (_root, profile) = scratch_profile();
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(4 << 8)
+        };
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(4)
+        };
+        let (attempted, attempts) = mpsc::channel();
+        let mut remote = Remote::connect_with(egui::Context::default(), profile, async move |_| {
+            attempted.send(()).unwrap();
+            let (exited, child) = oneshot::channel();
+            exited.send(Ok(status)).unwrap();
+            Ok(Some(child))
+        });
+        observe(&mut remote, |r| {
+            r.start_failure.is_some() && !r.library.is_empty()
+        })
+        .await;
+        assert_eq!(
+            remote.start_failure.as_deref(),
+            Some(
+                "Portable data directory is not writable. Move the portable copy to a writable folder."
+            )
+        );
+        assert!(remote.link.can_start());
+        attempts.try_recv().unwrap();
+        tokio::time::sleep(RETRY * 2).await;
+        assert!(
+            attempts.try_recv().is_err(),
+            "failed startup was automatically retried"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_denied_endpoint_is_not_reported_as_an_absent_daemon() {
+        let (root, profile) = scratch_profile();
+        let _app = profile.endpoint().try_lock_app().unwrap().unwrap();
+        let runtime = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        std::fs::write(runtime.join("ipc.sock"), "not a socket").unwrap();
+
+        let mut remote = Remote::connect(egui::Context::default(), profile);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            remote.poll();
+            if let Link::Down(reason) = &remote.link {
+                assert!(reason.contains("denied"), "{reason}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no connection result");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn set(wallpaper: &str, screen: Option<&str>) -> Command {
         Command::Request(Request::Set {
             wallpaper: wallpaper.into(),
@@ -1142,6 +1609,7 @@ mod tests {
             &dir.path().join("config.toml"),
             &notify,
             rx,
+            async |_| panic!("Quit must not start a daemon"),
         )
         .unwrap();
         let output = ctx.run_ui(Default::default(), |_| {});

@@ -87,10 +87,16 @@ the new copy gets a suffix such as `test-2.asc`.
 `import` doesn't change your wallpaper. Conversely, `set test.asc` displays
 the file directly without adding it to the library.
 
-The app can start the daemon for you and turn on starting at login. The daemon also
-shows a tray icon where your desktop has a tray. Closing the app leaves the
-wallpaper running. Choose **Quit asciimural** in the tray to close the app
-and stop the daemon without changing your login settings.
+On a supported desktop, opening the app connects first and starts the daemon
+once if it is absent. A clean profile starts with Fire; reopening restores your
+saved selections. Launching the same profile again activates its existing
+manager. Failed startup leaves the library usable offline, with an explicit
+Start retry; losing a running daemon never automatically respawns it.
+
+Starting at login is opt-in. The daemon also shows a tray icon where your
+desktop has a tray. Closing the app leaves the wallpaper running. Choose
+**Quit asciimural** in the tray or run `asciimural quit` from the same copy to
+close the app and stop its daemon without changing your login settings.
 
 Or, from a terminal, control the running daemon:
 
@@ -101,6 +107,7 @@ asciimural next
 asciimural pause
 asciimural resume
 asciimural status
+asciimural quit                            # this profile only
 asciimural resources --watch
 asciimural set planet                     # live shader
 ```

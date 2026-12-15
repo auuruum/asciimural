@@ -22,6 +22,15 @@ writes settings; closing a client never stops the wallpaper.
   closes or the daemon restarts. Nothing writes it later, so a window opened
   after that one exits isn't closed by it. Only a new window that acquires
   `app.lock` clears the file; an entry that isn't a file is ignored.
+  The additive `quit` request uses the same marker/event ordering even when
+  no tray is available. The CLI also marks Quit for an offline manager if the
+  daemon is genuinely absent; busy/denied/incompatible endpoints remain errors.
+- Repeated no-argument launches queue a coalesced `app.activate` request in
+  this private directory rather than contacting the daemon. A native file
+  watcher restores the existing viewport without periodic wakeups. The
+  bounded launcher token is forwarded to xdg-activation on Wayland; Windows
+  grants the owning process foreground permission where allowed. OS focus
+  policy can decline activation. These signals never cross profiles.
 - These are the installed endpoints. A portable copy uses a separate
   private runtime directory under the OS runtime location, keyed to its
   executable directory. The state that travels with the copy is in its
@@ -63,6 +72,7 @@ terminal error and close it. Machine-readable codes are `protocol`,
 | `set` | `wallpaper`: built-in name, unique library title, or absolute/`~/` path; `screen`: connected name, omitted or `null` for all screens; `checked` (optional): the revision of the file the client checked; refused with `invalid_wallpaper` if the file changed since | `ok` |
 | `next` | — | `ok` |
 | `pause`, `resume` | — | `ok` |
+| `quit` | — | `ok`, then `quit` on subscribers; stops the owning manager/daemon, leaves settings and login preferences unchanged (additive in v3) |
 | `list` | — | `library`, with `wallpapers`: array of `{name, wallpaper, builtin}`; `wallpaper` is the unambiguous selection |
 | `status` | — | `status`, with `status`: current snapshot |
 | `resources` | — | `resources`, with `resources`: [usage snapshot](#resources) |

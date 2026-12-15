@@ -182,6 +182,48 @@ fn offline_library_previews_imported_wallpapers_without_selecting_them_for_playb
 }
 
 #[test]
+fn connecting_and_occupied_endpoints_disable_start_without_hiding_the_library() {
+    use asciimural_ui::Link;
+    let _gpu = gpu();
+    let mut results = egui_kittest::SnapshotResults::new();
+    for (name, link, status, explanation) in [
+        ("manager_connecting", Link::Connecting, "connecting", None),
+        (
+            "daemon_busy",
+            Link::Down("daemon busy: try again shortly".into()),
+            "daemon busy",
+            Some("daemon busy: try again shortly"),
+        ),
+        (
+            "incompatible_daemon",
+            Link::Down("IPC version mismatch: client speaks 3, daemon speaks 2".into()),
+            "incompatible daemon",
+            Some("IPC version mismatch: client speaks 3, daemon speaks 2"),
+        ),
+    ] {
+        let mut a = app();
+        a.remote.link = link;
+        a.remote.status.screens.clear();
+        let mut h = harness(a);
+        h.run();
+        h.get_by_role_and_label(Role::Status, status);
+        assert!(
+            h.get_by_role_and_label(Role::Button, "Start")
+                .accesskit_node()
+                .is_disabled()
+        );
+        h.get_by_role_and_label(Role::ListItem, "Donut");
+        if let Some(explanation) = explanation {
+            h.get_by_label(explanation);
+        }
+        assert!(h.state().remote.sent.is_empty());
+        snapshot(&mut h, name);
+        results.extend_harness(&mut h);
+    }
+    results.unwrap();
+}
+
+#[test]
 fn desktop_ownership_conflict_keeps_the_library_available() {
     let _gpu = gpu();
     let mut a = app();
