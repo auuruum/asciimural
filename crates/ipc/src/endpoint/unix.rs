@@ -22,6 +22,27 @@ pub(super) fn default_directory() -> io::Result<PathBuf> {
     Ok(PathBuf::from(format!("/tmp/asciimural-{}", uid())))
 }
 
+pub(super) fn portable_directory(base: &Path, name: &str) -> PathBuf {
+    // SAFETY: sockaddr_un contains only integer fields. Read the platform's
+    // path capacity (macOS has a shorter one than Linux).
+    const CAPACITY: usize = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }
+        .sun_path
+        .len();
+    let candidate = base.with_file_name(name);
+    if candidate
+        .join("ipc.sock")
+        .as_os_str()
+        .as_encoded_bytes()
+        .len()
+        < CAPACITY
+    {
+        candidate
+    } else {
+        // Preserve the override in the hash; only shorten the on-disk path.
+        Path::new("/tmp").join(format!("{name}-{}", uid()))
+    }
+}
+
 pub(super) fn private_directory(path: &Path) -> io::Result<()> {
     let info = fs::symlink_metadata(path)?;
     if !info.is_dir() || info.uid() != uid() || info.mode() & 0o077 != 0 {

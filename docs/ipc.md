@@ -29,8 +29,9 @@ writes settings; closing a client never stops the wallpaper.
 - For tests set `ASCIIMURAL_RUNTIME_DIR` to the same **absolute** scratch
   path for clients and daemon. Installed mode uses it directly; portable
   mode derives a private sibling from the override and the copy's path.
-  Use `daemon --config` with a scratch config too. The IPC override does
-  not bypass desktop ownership.
+  If a Unix socket path would be too long, the same portable key selects a
+  short private directory under `/tmp` instead. Use `daemon --config` with
+  a scratch config too. The IPC override does not bypass desktop ownership.
 - Each message is one UTF-8 JSON object, terminated by LF (CRLF is accepted).
   A line is at most 1 MiB, excluding LF. Requests carry a `version`, an
   unsigned 64-bit `id`, and a `request` string. Every reply carries the

@@ -101,7 +101,7 @@ fn portable_sibling(base: &Path, data: &Path) -> PathBuf {
         use std::fmt::Write;
         write!(&mut name, "{byte:02x}").expect("writing to a String");
     }
-    base.with_file_name(name)
+    os::portable_directory(base, &name)
 }
 
 impl Endpoint {

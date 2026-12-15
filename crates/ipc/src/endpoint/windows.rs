@@ -42,6 +42,10 @@ pub(super) fn portable_runtime_base() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("can't find the user runtime directory"))
 }
 
+pub(super) fn portable_directory(base: &Path, name: &str) -> PathBuf {
+    base.with_file_name(name)
+}
+
 pub(super) fn open_lock_file(dir: &Path, name: &str) -> io::Result<File> {
     fs::create_dir_all(dir)?;
     OpenOptions::new()
