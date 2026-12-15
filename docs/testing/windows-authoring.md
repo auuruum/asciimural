@@ -8,8 +8,10 @@ and #35 acceptance criteria, building on the #21 console contract.
 - `new` followed immediately by file access, `check`, and `render`: catches
   an unusable unchanged shader, incomplete local instructions/embedded skill,
   missing or invalid PNGs, missing cost verdicts, and incorrect exit/JSON
-  contracts. Uses space/Unicode paths and an isolated offline endpoint.
-  Misses live wallpaper presentation, hardware accuracy and shell waiting.
+  contracts. Uses space/Unicode paths, a clean portable profile and an isolated
+  offline endpoint. Asserts authoring does not initialize settings/library data.
+  Misses installed-profile home resolution, live presentation, hardware
+  accuracy and shell waiting.
 - Real cmd, Windows PowerShell, optional PowerShell 7, and POSIX sh: catches
   ordering, path quoting, redirected JSON, stderr separation and exit status.
   Misses visible Explorer behavior and manual keyboard Ctrl+C delivery.
@@ -52,7 +54,8 @@ On the Linux implementation host, using default Cargo settings, the worktree's
 local target directory and the milestone's shared `flock` build lock:
 
 - Passed `cargo test -p asciimural-cli` (12 unit tests), and the binary
-  `authoring`, `shells` and `script_build` tests (5 tests). The unchanged
+  `authoring`, `shells` and `script_build` tests (5 tests). After integrating
+  profiles, these passed again alongside all 6 `portable` tests. The unchanged
   generated shader is checked before any edit; it is never replaced by a
   static fixture. Script coverage includes both source packaging modes,
   removal of the author's source, PNG decoding and offline script cost checks.
@@ -82,6 +85,13 @@ local target directory and the milestone's shared `flock` build lock:
   macOS runner with Metal is still needed. No Windows machine is connected
   to this implementation host, so no Windows native or client-desktop result
   is claimed. The tests require usable compute; they do not silently skip it.
+
+The ticket branch also incorporates local `feat/windows` through `c71e3eb`
+(#20 profiles and the #23 process-lookup cfg follow-up). Authoring, real-shell,
+watch and script profile isolation are checked using copied shipped executables
+with `portable.flag`, not platform-dependent HOME overrides. Each flow asserts
+that no profile data directory was initialized. This exercises the shared #20
+contract without modifying profile or display implementation.
 
 Full workspace/prepush validation belongs to the milestone coordinator.
 

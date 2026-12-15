@@ -8,6 +8,12 @@ fn build_and_render_without_shipping_the_source() {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path().join("author café 日本");
     fs::create_dir(&work).unwrap();
+    let source = std::path::Path::new(env!("CARGO_BIN_EXE_asciimural"));
+    let exe = work.join(source.file_name().unwrap());
+    fs::hard_link(source, &exe)
+        .or_else(|_| fs::copy(source, &exe).map(|_| ()))
+        .unwrap();
+    fs::write(work.join("portable.flag"), "").unwrap();
     let script = work.join("hello café 日本.rs");
     let packed = work.join("hello café 日本.asc");
     let png = work.join("hello café 日本.png");
@@ -28,7 +34,7 @@ wallpaper!(Hello);
     )
     .unwrap();
 
-    let status = Command::new(env!("CARGO_BIN_EXE_asciimural"))
+    let status = Command::new(&exe)
         .arg("build")
         .env("ASCIIMURAL_RUNTIME_DIR", work.join("ipc"))
         .arg(&script)
@@ -41,7 +47,7 @@ wallpaper!(Hello);
     assert!(text.contains("@wasm\n"));
     assert!(!text.contains("@source"));
 
-    let status = Command::new(env!("CARGO_BIN_EXE_asciimural"))
+    let status = Command::new(&exe)
         .arg("render")
         .env("ASCIIMURAL_RUNTIME_DIR", work.join("ipc"))
         .arg(&packed)
@@ -58,7 +64,7 @@ wallpaper!(Hello);
     reader.next_frame(&mut pixels).unwrap();
 
     let sources = work.join("with sources café 日本.asc");
-    let output = Command::new(env!("CARGO_BIN_EXE_asciimural"))
+    let output = Command::new(&exe)
         .env("ASCIIMURAL_RUNTIME_DIR", work.join("ipc"))
         .arg("build")
         .arg(&script)
@@ -78,7 +84,7 @@ wallpaper!(Hello);
     // Both modules remain usable after the author's source has gone away.
     fs::remove_file(script).unwrap();
     for file in [packed, sources] {
-        let output = Command::new(env!("CARGO_BIN_EXE_asciimural"))
+        let output = Command::new(&exe)
             .env("ASCIIMURAL_RUNTIME_DIR", work.join("ipc"))
             .arg("check")
             .arg(file)
@@ -96,4 +102,8 @@ wallpaper!(Hello);
         );
     }
     assert!(!work.join("ipc").exists());
+    assert!(
+        !work.join("data").exists(),
+        "script authoring initialized the profile"
+    );
 }

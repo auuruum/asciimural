@@ -14,6 +14,7 @@ fn exercise(shell: &str, script: &str, args: &[&str], bom: bool) {
     std::fs::hard_link(env!("CARGO_BIN_EXE_asciimural"), &exe)
         .or_else(|_| std::fs::copy(env!("CARGO_BIN_EXE_asciimural"), &exe).map(|_| ()))
         .unwrap();
+    std::fs::write(dir.join("portable.flag"), "").unwrap();
     std::fs::write(dir.join("broken.asc"), "not a wallpaper").unwrap();
     let file = dir.join(if shell == "cmd.exe" {
         "test.cmd"
@@ -101,6 +102,10 @@ fn exercise(shell: &str, script: &str, args: &[&str], bom: bool) {
             .contains("daemon not running")
     );
     assert!(std::fs::read(dir.join("check.err")).unwrap().is_empty());
+    assert!(
+        !dir.join("data").exists(),
+        "offline shell commands initialized the profile"
+    );
 }
 
 #[cfg(unix)]
@@ -184,9 +189,15 @@ fn watch_rechecks_after_a_save_and_exits_on_interrupt() {
         }
     }
     let scratch = tempfile::tempdir().unwrap();
+    let source = std::path::Path::new(env!("CARGO_BIN_EXE_asciimural"));
+    let exe = scratch.path().join(source.file_name().unwrap());
+    std::fs::hard_link(source, &exe)
+        .or_else(|_| std::fs::copy(source, &exe).map(|_| ()))
+        .unwrap();
+    std::fs::write(scratch.path().join("portable.flag"), "").unwrap();
     let project = "watch café 日本";
     assert!(
-        Command::new(env!("CARGO_BIN_EXE_asciimural"))
+        Command::new(&exe)
             .current_dir(scratch.path())
             .env("ASCIIMURAL_RUNTIME_DIR", scratch.path().join("ipc"))
             .args(["new", project])
@@ -199,7 +210,7 @@ fn watch_rechecks_after_a_save_and_exits_on_interrupt() {
     let original = std::fs::read_to_string(&file).unwrap();
     let report = scratch.path().join("report.json");
     let errors = scratch.path().join("watch.err");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_asciimural"));
+    let mut command = Command::new(&exe);
     command
         .arg("check")
         .arg(&file)
@@ -285,6 +296,18 @@ fn watch_rechecks_after_a_save_and_exits_on_interrupt() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(
+        Command::new(&exe)
+            .arg("--version")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !scratch.path().join("data").exists(),
+        "watch initialized the profile"
+    );
 }
 
 #[cfg(windows)]

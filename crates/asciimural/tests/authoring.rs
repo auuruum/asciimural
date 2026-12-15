@@ -6,8 +6,16 @@ use std::process::Command;
 #[test]
 fn new_check_and_install_work_offline() {
     let tmp = tempfile::tempdir().unwrap();
+    // Select a genuinely empty profile on every OS, including Windows where
+    // known-folder APIs need not honor HOME/XDG environment overrides.
+    let source = std::path::Path::new(env!("CARGO_BIN_EXE_asciimural"));
+    let exe = tmp.path().join(source.file_name().unwrap());
+    std::fs::hard_link(source, &exe)
+        .or_else(|_| std::fs::copy(source, &exe).map(|_| ()))
+        .unwrap();
+    std::fs::write(tmp.path().join("portable.flag"), "").unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_asciimural"))
+        Command::new(&exe)
             .current_dir(tmp.path())
             .env("ASCIIMURAL_RUNTIME_DIR", tmp.path().join("ipc"))
             .args(args)
@@ -166,6 +174,10 @@ fn new_check_and_install_work_offline() {
     assert!(
         !tmp.path().join("ipc").exists(),
         "offline authoring must not bind IPC"
+    );
+    assert!(
+        !tmp.path().join("data").exists(),
+        "authoring must not initialize the profile"
     );
 }
 
