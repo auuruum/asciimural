@@ -185,6 +185,7 @@ struct Daemon {
     config: Config,
     on_battery: bool,
     paused: bool,
+    suspended: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     live: Arc<Live>,
@@ -219,6 +220,7 @@ impl Daemon {
             config: settings.config.clone(),
             on_battery: power::on_battery(),
             paused: false,
+            suspended: false,
             tx,
             rx,
             live,
@@ -523,8 +525,31 @@ impl Host for Daemon {
         self.live.quitting()
     }
 
+    fn suspended(&mut self, suspended: bool) {
+        if self.suspended == suspended {
+            return;
+        }
+        self.suspended = suspended;
+        if !suspended {
+            return;
+        }
+        for (&id, output) in &mut self.outputs {
+            output.rate.clear();
+            output.idle = true;
+            output.meter.interrupt();
+            self.live.idle(id);
+            if let Some(view) = &mut output.view {
+                view.clear_input();
+            }
+        }
+    }
+
     fn mouse_mode(&self) -> MouseMode {
-        self.config.mouse
+        if self.suspended {
+            MouseMode::Off
+        } else {
+            self.config.mouse
+        }
     }
 
     fn renderer_mode(&self, id: ScreenId) -> RendererMode {
@@ -637,6 +662,9 @@ impl Host for Daemon {
     }
 
     fn pointer(&mut self, id: ScreenId, event: PointerEvent, now: Instant) {
+        if self.suspended {
+            return;
+        }
         let t = self.seconds(now);
         if let Some(v) = self.view_mut(id) {
             v.pointer(event, t);
@@ -644,7 +672,7 @@ impl Host for Daemon {
     }
 
     fn wants_keyboard(&self, id: ScreenId) -> bool {
-        self.config.mouse != MouseMode::Off
+        self.mouse_mode() != MouseMode::Off
             && self
                 .outputs
                 .get(&id)
@@ -666,8 +694,9 @@ impl Host for Daemon {
         let t = self.seconds(now);
         let limit = self.config.fps_limit(self.on_battery);
         let output = self.outputs.get_mut(&id)?;
-        let paused =
-            self.paused || (self.config.playback.pause_behind_fullscreen && output.covered);
+        let paused = self.suspended
+            || self.paused
+            || (self.config.playback.pause_behind_fullscreen && output.covered);
         let next = output
             .view
             .as_ref()?
@@ -683,6 +712,9 @@ impl Host for Daemon {
     }
 
     fn frame(&mut self, id: ScreenId, now: Instant) -> Option<Frame<'_>> {
+        if self.suspended {
+            return None;
+        }
         let t = self.seconds(now);
         Some(self.view_mut(id)?.frame(now, t))
     }

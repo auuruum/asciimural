@@ -2,6 +2,7 @@
 //! child can wait on Explorer. At most one canvas per output is in flight.
 
 mod recovery;
+mod session;
 #[cfg(windows)]
 mod shell;
 #[cfg(test)]
@@ -24,6 +25,7 @@ use topology::{DisplayPath, Outputs};
 enum Event {
     Wake,
     Ready(Pump),
+    Suspended(bool),
     Screen(Screen),
     Removed(ScreenId),
     Detached(ScreenId),
@@ -38,6 +40,7 @@ enum Event {
 
 struct Submission {
     id: ScreenId,
+    session: u64,
     attachment: u64,
     canvas: Canvas,
 }
@@ -101,6 +104,7 @@ impl Output {
         host: &mut dyn Host,
         renderer: &mut Renderer,
         pump: &Pump,
+        session: u64,
     ) -> Result<(), &'static str> {
         if host.renderer_mode(id) == RendererMode::Gpu {
             host.wallpaper_failed(
@@ -143,6 +147,7 @@ impl Output {
         }
         pump.send(Some(Submission {
             id,
+            session,
             attachment: self.attachment.unwrap(),
             canvas: self.canvas.take().unwrap(),
         }))
@@ -181,12 +186,14 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
     let mut outputs = BTreeMap::<ScreenId, Output>::new();
     let mut renderer = Renderer::new(Font::bundled());
     let mut pump = None;
+    let mut suspended = false;
+    let mut session = 0;
     let mut probe_deadline = Some(Instant::now() + Duration::from_secs(3));
     while !host.should_quit() {
         let now = Instant::now();
         let next = outputs
             .iter()
-            .filter(|(_, out)| out.attachment.is_some() && out.canvas.is_some())
+            .filter(|(_, out)| !suspended && out.attachment.is_some() && out.canvas.is_some())
             .filter_map(|(&id, out)| {
                 host.next_frame(id, now)
                     .map(|time| (out.deadline(time), id))
@@ -195,32 +202,45 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
         let due = next.map(|(time, _)| time).or(probe_deadline);
         let event = match due {
             None => events.recv().ok(),
-            Some(deadline) => match events
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
-                Ok(event) => Some(event),
-                Err(RecvTimeoutError::Disconnected) => None,
-                Err(RecvTimeoutError::Timeout) => {
-                    let Some((_, id)) = next else {
-                        host.desktop_error(Some(
+            Some(deadline) => {
+                match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(event) => Some(event),
+                    Err(RecvTimeoutError::Disconnected) => None,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let Some((_, id)) = next else {
+                            host.desktop_error(Some(
                             "Explorer isn't responding. Restart Windows Explorer to restore wallpapers.",
                         ));
-                        probe_deadline = None;
-                        continue;
-                    };
-                    let out = outputs.get_mut(&id).unwrap();
-                    if let Err(message) = out.draw(id, host, &mut renderer, pump.as_ref().unwrap())
-                    {
-                        Some(Event::Failed(message))
-                    } else {
-                        continue;
+                            probe_deadline = None;
+                            continue;
+                        };
+                        let out = outputs.get_mut(&id).unwrap();
+                        if let Err(message) =
+                            out.draw(id, host, &mut renderer, pump.as_ref().unwrap(), session)
+                        {
+                            Some(Event::Failed(message))
+                        } else {
+                            continue;
+                        }
                     }
                 }
-            },
+            }
         };
         match event {
             Some(Event::Wake) => host.woken(),
             Some(Event::Ready(worker)) => pump = Some(worker),
+            Some(Event::Suspended(value)) => {
+                suspended = value;
+                probe_deadline = None;
+                host.suspended(value);
+                if !value {
+                    session += 1;
+                    for (&id, output) in &mut outputs {
+                        output.repaint = true;
+                        host.redraw(id);
+                    }
+                }
+            }
             Some(Event::Screen(screen)) => {
                 probe_deadline = None;
                 host.screen(&screen);
@@ -280,6 +300,7 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
                 Submission {
                     id,
                     attachment,
+                    session: submitted,
                     canvas,
                 },
                 presented,
@@ -294,7 +315,11 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
                     continue;
                 }
                 d.canvas = Some(canvas);
-                if presented && d.attachment == Some(attachment) {
+                if !suspended
+                    && submitted == session
+                    && presented
+                    && d.attachment == Some(attachment)
+                {
                     host.shown(id, Instant::now(), d.drawn(true));
                 } else {
                     d.started = None;

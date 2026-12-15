@@ -2,6 +2,7 @@
 //! docs/research/windows/desktop.md. Never reposition a shell window.
 
 mod displays;
+mod session;
 
 use std::cell::Cell;
 use std::ptr::{null, null_mut};
@@ -15,9 +16,6 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
-};
 use windows_sys::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::*;
@@ -206,17 +204,12 @@ thread_local! {
 // A hidden top-level window receives broadcasts even with no wallpaper
 // children or tray. Keep the callback nonblocking; rescan on the pump.
 unsafe extern "system" fn listen(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    session::broadcast(msg, wp as u32);
     if msg == TASKBAR_CREATED.get() && msg != 0
         || matches!(
             msg,
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DEVICECHANGE | WM_DPICHANGED
         )
-        || msg == WM_WTSSESSION_CHANGE
-            && matches!(
-                wp as u32,
-                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT
-            )
-        || msg == WM_POWERBROADCAST && wp as u32 == PBT_APMRESUMEAUTOMATIC
     {
         RECHECK.set(true);
         RESCAN.set(true);
@@ -304,7 +297,7 @@ impl Drop for ShellWatch {
     }
 }
 
-struct Listener(HWND, HDEVNOTIFY, bool);
+struct Listener(HWND, HDEVNOTIFY);
 
 impl Listener {
     fn new() -> Result<Self> {
@@ -357,22 +350,7 @@ impl Listener {
                 DestroyWindow(hwnd);
                 return Err("Can't watch monitor changes. Restart the daemon.");
             }
-            let mut listener = Self(hwnd, subscription, false);
-            listener.subscribe_session();
-            if !listener.2 {
-                log::warn!(
-                    "Can't watch session unlock; using shell, display and power notifications."
-                );
-            }
-            Ok(listener)
-        }
-    }
-
-    fn subscribe_session(&mut self) {
-        if !self.2 {
-            // SAFETY: the listener's HWND remains valid until Drop.
-            self.2 =
-                unsafe { WTSRegisterSessionNotification(self.0, NOTIFY_FOR_THIS_SESSION) } != 0;
+            Ok(Self(hwnd, subscription))
         }
     }
 }
@@ -381,9 +359,6 @@ impl Drop for Listener {
     fn drop(&mut self) {
         // SAFETY: the pump owns both handles.
         unsafe {
-            if self.2 {
-                WTSUnRegisterSessionNotification(self.0);
-            }
             UnregisterDeviceNotification(self.1);
             DestroyWindow(self.0);
         }
@@ -718,7 +693,12 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
         }
         GetCurrentThreadId()
     };
-    let mut listener = Listener::new()?;
+    let listener = Listener::new()?;
+    // Drop subscriptions before their HWND.
+    let mut notifications = session::Notifications::new(listener.0);
+    let mut suspended = false;
+    let mut generation = 0;
+    let mut was_inactive = false;
     let mut watch = ShellWatch::default();
     let mut outputs = Outputs::<Surface>::default();
     let (send, frames) = mpsc::channel();
@@ -746,14 +726,27 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
                 if msg.message == WM_QUIT {
                     return Ok(());
                 }
+                session::message(&msg);
                 DispatchMessageW(&msg);
             }
         }
         let now = Instant::now();
+        notifications.refresh_if_due(now);
+        let inactive = session::suspended();
+        let interrupted = session::interrupted();
+        if (interrupted || inactive) && !suspended {
+            suspended = true;
+            events.send(Event::Suspended(true)).map_err(|_| LOST)?;
+        }
+        if (interrupted || was_inactive) && !inactive {
+            retry.request(now);
+        }
+        was_inactive = inactive;
         if RESCAN.replace(false) {
             retry.request(now + Duration::from_millis(150));
         }
-        if SLOT_SHOWN.replace(false)
+        if !inactive
+            && SLOT_SHOWN.replace(false)
             && retry.deadline().is_none()
             && Explorer::find()
                 .and_then(|explorer| explorer.slot())
@@ -763,7 +756,7 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
         }
         // Hide an unsafe child immediately, even while the topology rescan
         // is debounced or backing off. Keep unaffected views running.
-        if RECHECK.replace(false) || now >= checked {
+        if !inactive && (RECHECK.replace(false) || now >= checked) {
             for view in outputs.views.values_mut() {
                 let Some(surface) = view.surface.as_mut() else {
                     continue;
@@ -783,14 +776,22 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
             }
             checked = Instant::now() + CHECK_INTERVAL;
         }
-        if retry
-            .deadline()
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        if !inactive
+            && retry
+                .deadline()
+                .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            listener.subscribe_session();
             match reconcile(&mut outputs, &mut watch, events) {
                 Ok(slot) => {
                     retry.succeeded(|id| outputs.views.contains_key(&id));
+                    // Apply removals and changed sizes before redrawing.
+                    if suspended && !session::suspended() {
+                        // Even a very short lock can leave a pre-lock frame
+                        // in the render queue after the desktop is available.
+                        generation += 1;
+                        suspended = false;
+                        events.send(Event::Suspended(false)).map_err(|_| LOST)?;
+                    }
                     let raised = slot.after != 0;
                     if problem.is_some() || last_layout != Some(raised) {
                         log::info!(
@@ -816,14 +817,18 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
             }
         }
         for (id, view) in &outputs.views {
-            if view.surface.as_ref().is_some_and(Surface::damaged) {
+            if !suspended && view.surface.as_ref().is_some_and(Surface::damaged) {
                 events.send(Event::Invalidate(*id)).map_err(|_| LOST)?;
             }
         }
         loop {
             match frames.try_recv() {
                 Ok(Some(frame)) => {
-                    if let Some(view) = outputs.views.get_mut(&frame.id) {
+                    if suspended || session::suspended() || frame.session != generation {
+                        events
+                            .send(Event::Returned(frame, false))
+                            .map_err(|_| LOST)?;
+                    } else if let Some(view) = outputs.views.get_mut(&frame.id) {
                         let presented = match view.present(&frame, Surface::present) {
                             Ok(presented) => presented,
                             Err(reason) => {
@@ -860,6 +865,8 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
             .deadline()
             .into_iter()
             .chain(verify)
+            .filter(|_| !inactive)
+            .chain(notifications.deadline())
             .min()
             .map_or(INFINITE, |deadline| {
                 deadline

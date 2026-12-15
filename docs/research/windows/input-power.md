@@ -12,8 +12,8 @@ Source audit only; no builds, runtime tests or desktop access. Scope: [Windows 1
 - [Mouse modes](../../config.md#mouse) default to desktop. The [Windows checklist](../../platforms.md#windows-10-and-11) says desktop-only forwarding; [Hyprland everywhere](../../../crates/platform/src/wayland.rs#L726-L762) adds cursor positions, not global button/scroll forwarding.
   [Scene input](../../../crates/daemon/src/scene.rs#L481-L524) affects effects, shaders and opted-in scripts; [Host::pointer](../../../crates/daemon/src/lib.rs#L605-L610) does not enforce mode.
 - [ADR 0012](../../adr/0012-saving-resources.md) calls for configurable per-screen fullscreen savings. [Daemon scheduling](../../../crates/daemon/src/lib.rs#L595-L647) honors `covered` only with `pause_behind_fullscreen` and redraws on uncover.
-  [Host](../../../crates/platform/src/lib.rs#L214-L254) has no lock/display gate; [live status](../../../crates/daemon/src/live.rs#L268-L290) distinguishes manual pause and coverage, not system suspension.
-- [Windows battery detection](../../../crates/platform/src/power.rs#L1-L17) returns false. The daemon [samples at startup](../../../crates/daemon/src/lib.rs#L184-L193) and [polls every 10 s](../../../crates/daemon/src/watch.rs); [save_battery](../../../crates/core/src/config.rs#L385-L391) caps at [10 fps](../../../crates/core/src/config.rs#L21-L22) without raising a lower cap.
+  [Host](../../../crates/platform/src/lib.rs) now gates playback and input on system suspension (#28); [live status](../../../crates/daemon/src/live.rs#L268-L290) distinguishes manual pause and coverage, not system suspension.
+- [Windows battery detection](../../../crates/platform/src/power.rs) now checks the system battery and AC line (#28). The daemon [samples at startup](../../../crates/daemon/src/lib.rs#L184-L193) and [polls every 10 s](../../../crates/daemon/src/watch.rs); [save_battery](../../../crates/core/src/config.rs#L385-L391) caps at [10 fps](../../../crates/core/src/config.rs#L21-L22) without raising a lower cap.
 
 ## Proposals, not verified behavior
 

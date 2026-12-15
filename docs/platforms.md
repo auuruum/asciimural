@@ -269,6 +269,34 @@ The automated Host tests simulate coverage; native fullscreen, session and
 power events are verified separately. The offscreen checks do not measure
 Windows timer jitter or GDI/Explorer performance.
 
+#### Lock, sleep and display power (#28; native verification pending)
+
+The Windows listener checks the current session at startup and after wake
+or reconnect. A lock, disconnect, suspend or confirmed display-off stops
+drawing and wallpaper input independently of manual pause and fullscreen
+coverage. If session state can't be confirmed, playback waits and retries.
+Windows reports display power for the **session**, not individual panels.
+Dim is not off. After the last reason clears, the daemon reconciles displays
+before repainting retained scenes. IPC stays available.
+
+Check Windows 10 and 11 separately, with an animation and an idle Moon on
+different screens when possible. Use logs and `asciimural resources --watch`,
+not screenshots. Record OS build, display arrangement and power source.
+
+- [ ] Lock, unlock, disconnect and reconnect a remote session. Also start a
+  daemon while locked. Verify zero presentations while unavailable and one
+  repaint of Moon on return. Check mouse input is ignored during suspension.
+- [ ] Let displays dim, then turn off. Wake with the session still locked;
+  automatic resume must not override lock. Unlock and check playback resumes
+  without catching up missed frames. Turning off one panel alone is not
+  proof the entire desktop is dark.
+- [ ] Pause manually, sleep, unplug one screen and wake. Check the surviving
+  assignment and paused status. Resume, reconnect and check for duplicate
+  windows. Repeat with a fullscreen application when coverage is enabled.
+- [ ] Unplug AC during animation. With `save_battery` on, allow one polling
+  interval (10 s); check at most 10 FPS, then at most 5 with `fps_cap = 5`.
+  Reconnect AC and check the configured limit returns.
+
 ### macOS 13+
 
 | Note | Verified |

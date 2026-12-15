@@ -238,6 +238,8 @@ pub trait Host {
     fn woken(&mut self);
     /// Return from the event loop successfully when the user requests Quit.
     fn should_quit(&self) -> bool;
+    /// System-wide loss of the desktop, independent of user pause and coverage.
+    fn suspended(&mut self, suspended: bool);
     /// How the backend should handle the mouse. Read after every call.
     fn mouse_mode(&self) -> MouseMode;
     /// The renderer setting for this screen.

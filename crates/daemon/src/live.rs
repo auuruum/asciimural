@@ -47,7 +47,7 @@ impl Rate {
         slot.store((bucket << 16) | u64::from(count), Relaxed);
     }
 
-    fn clear(&self) {
+    pub fn clear(&self) {
         for slot in &self.counts {
             slot.store(0, Relaxed);
         }
