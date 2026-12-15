@@ -11,7 +11,8 @@ use std::time::Duration;
 use asciimural_core::asc::Content;
 use asciimural_core::{Config, Wallpaper, builtin};
 use asciimural_ipc::{
-    Client, ClientError, Endpoint, ErrorCode, Event, LibraryEntry, Request, Response, Status,
+    Client, ClientError, Endpoint, ErrorCode, Event, LibraryEntry, Profile, Request, Response,
+    Status,
 };
 use asciimural_script::{Engine, Program};
 use egui::Color32;
@@ -137,11 +138,13 @@ enum Update {
     EditFinished(Result<(), String>),
     Library(Vec<Entry>),
     Active(Entry),
+    StartFailed(String),
     Failed(String),
 }
 
 /// The daemon's state as last reported, plus the loaded library.
 pub struct Remote {
+    pub(crate) profile: Option<Profile>,
     pub link: Link,
     pub status: Status,
     pub resources: Option<asciimural_ipc::Resources>,
@@ -160,6 +163,8 @@ pub struct Remote {
     /// A file selected from the CLI need not be in the library.
     active: Vec<Entry>,
     requested: HashSet<String>,
+    /// Failed launch, kept visible during offline reconnects.
+    pub start_failure: Option<String>,
     /// The last command that failed, for the header.
     pub notice: Option<String>,
     /// Commands sent, kept only without a background thread (tests).
@@ -170,21 +175,27 @@ pub struct Remote {
 
 impl Remote {
     /// Connects in the background; `ctx` is repainted when news arrives.
-    pub fn connect(ctx: egui::Context) -> Remote {
+    pub fn connect(ctx: egui::Context, profile: Profile) -> Remote {
+        let paths = profile.clone();
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("daemon-link".into())
             .spawn(move || {
                 let notify = Notify { tx, ctx };
-                let result = Endpoint::current()
-                    .map_err(|e| format!("no IPC endpoint: {e}"))
-                    .and_then(|endpoint| worker(endpoint, &notify, cmd_rx));
+                let result = worker(
+                    paths.endpoint(),
+                    paths.library(),
+                    paths.config(),
+                    &notify,
+                    cmd_rx,
+                );
                 if let Err(e) = result {
                     notify.send(Update::Link(Link::Down(e)));
                 }
             });
         let mut remote = Remote::empty();
+        remote.profile = Some(profile);
         match spawned {
             Ok(_) => {
                 remote.tx = Some(cmd_tx);
@@ -207,6 +218,7 @@ impl Remote {
 
     fn empty() -> Remote {
         Remote {
+            profile: None,
             link: Link::Connecting,
             resources: None,
             app_usage: None,
@@ -224,6 +236,7 @@ impl Remote {
             library: Vec::new(),
             active: Vec::new(),
             requested: HashSet::new(),
+            start_failure: None,
             notice: None,
             sent: Vec::new(),
             tx: None,
@@ -254,6 +267,9 @@ impl Remote {
                         self.sampled = None;
                         self.status.paused = false;
                     }
+                    if matches!(link, Link::Up | Link::Connecting) {
+                        self.start_failure = None;
+                    }
                     self.link = link;
                 }
                 Update::Status(status) => self.status = status,
@@ -272,6 +288,10 @@ impl Remote {
                     self.active.retain(|e| e.spec != entry.spec);
                     self.active.push(entry);
                 }
+                Update::StartFailed(message) if !self.is_up() => {
+                    self.start_failure = Some(message);
+                }
+                Update::StartFailed(_) => {}
                 Update::Failed(message) => self.notice = Some(message),
             }
         }
@@ -541,7 +561,9 @@ fn watch_library(dir: &Path, changed: tokio_mpsc::Sender<()>) -> notify::Result<
 }
 
 fn worker(
-    endpoint: Endpoint,
+    endpoint: &Endpoint,
+    library: &Path,
+    config: &Path,
     notify: &Notify,
     mut commands: tokio_mpsc::UnboundedReceiver<Command>,
 ) -> Result<(), String> {
@@ -551,8 +573,7 @@ fn worker(
         .map_err(|e| format!("can't start: {e}"))?;
     let loader = Loader::start(notify.clone())?;
     let (changed, mut changes) = tokio_mpsc::channel(1);
-    let mut watch = asciimural_daemon::library_dir()
-        .and_then(|dir| Ok(watch_library(&dir, changed)?))
+    let mut watch = watch_library(library, changed)
         .map_err(|e| log::warn!("can't watch library: {e}"))
         .ok();
     let mut rewatch = move || {
@@ -565,7 +586,7 @@ fn worker(
         let mut listed_locally = false;
         loop {
             let subscription = async {
-                Client::connect(&endpoint).await?.subscribe().await
+                Client::connect(endpoint).await?.subscribe().await
             }
             .await;
             // The previous daemon may have quit while we were reconnecting.
@@ -576,7 +597,7 @@ fn worker(
             match subscription {
                 Ok((status, mut events)) => {
                     listed_locally = false;
-                    fetch_settings(&endpoint, notify).await;
+                    fetch_settings(endpoint, notify).await;
                     notify.send(Update::Link(Link::Up));
                     // A host probe can finish after we subscribed, without
                     // ever producing a screen event. Refresh only while pending.
@@ -584,13 +605,13 @@ fn worker(
                     let mut probing = cfg!(windows) && status.screens.is_empty() && status.desktop_error.is_none();
                     notify.send(Update::Status(status.clone()));
                     for w in status.screens.into_iter().filter_map(|s| s.wallpaper) {
-                        active(&endpoint, &loader, w).await;
+                        active(endpoint, &loader, w).await;
                     }
-                    list(&endpoint, notify, &loader).await;
+                    list(endpoint, notify, &loader).await;
                     loop {
                         tokio::select! {
                             _ = probe.tick(), if probing => {
-                                if let Ok(Response::Status { status }) = request(&endpoint, Request::Status).await
+                                if let Ok(Response::Status { status }) = request(endpoint, Request::Status).await
                                     && status.desktop_error.is_some()
                                 {
                                     probing = false;
@@ -599,7 +620,7 @@ fn worker(
                             }
                             Some(()) = changes.recv() => {
                                 rewatch();
-                                list(&endpoint, notify, &loader).await;
+                                list(endpoint, notify, &loader).await;
                             }
                             event = events.next_event() => match event {
                                 Ok(Event::Quit) => {
@@ -613,11 +634,11 @@ fn worker(
                                         _ => {}
                                     }
                                     if matches!(event, Event::SettingsChanged { .. }) {
-                                        fetch_settings(&endpoint, notify).await;
+                                        fetch_settings(endpoint, notify).await;
                                     }
                                     if let Event::WallpaperChanged {id, wallpaper} = event {
                                         notify.send(Update::Event(Event::WallpaperChanged { id, wallpaper: wallpaper.clone() }));
-                                        active(&endpoint, &loader, wallpaper).await;
+                                        active(endpoint, &loader, wallpaper).await;
                                     } else {
                                         notify.send(Update::Event(event));
                                     }
@@ -627,12 +648,12 @@ fn worker(
                             command = commands.recv() => match command {
                                 Some(Command::Request(Request::Resources)) => {
                                     use asciimural_platform::process;
-                                    if let Ok(Response::Resources { resources }) = request(&endpoint, Request::Resources).await {
+                                    if let Ok(Response::Resources { resources }) = request(endpoint, Request::Resources).await {
                                         let app = process::process(process::own_pid()).map(|p| meter.sample(&p));
                                         notify.send(Update::Resources(resources, app));
                                     }
                                 }
-                                Some(command) => run(&endpoint, notify, &loader, command).await,
+                                Some(command) => run(endpoint, notify, &loader, command).await,
                                 None => return,
                             },
                         }
@@ -643,24 +664,29 @@ fn worker(
                     notify.send(Update::Link(Link::Down(describe(&e))));
                     if !listed_locally {
                         listed_locally = true;
-                        list_locally(notify, &loader);
-                        read_settings_locally(notify);
+                        list_locally(library, notify, &loader);
+                        read_settings_locally(config, notify);
                     }
                     tokio::select! {
                         () = tokio::time::sleep(RETRY) => {}
                         Some(()) = changes.recv() => {
                             rewatch();
-                            list_locally(notify, &loader);
+                            list_locally(library, notify, &loader);
                         }
                         command = commands.recv() => match command {
                             Some(Command::Start) => {
-                                if let Err(e) = crate::autostart::start_daemon() {
-                                    notify.send(Update::Failed(format!("can't start the daemon: {e}")));
-                                }
                                 notify.send(Update::Link(Link::Connecting));
+                                let notify_exit = notify.clone();
+                                if let Err(e) = crate::autostart::start_daemon(move |status| {
+                                    if let Some(error) = start_failure(status) {
+                                        notify_exit.send(Update::StartFailed(error));
+                                    }
+                                }) {
+                                    notify.send(Update::StartFailed(format!("Can't start the daemon: {e}")));
+                                }
                                 tokio::time::sleep(Duration::from_millis(300)).await;
                             }
-                            Some(Command::Relist) => list_locally(notify, &loader),
+                            Some(Command::Relist) => list_locally(library, notify, &loader),
                             Some(Command::Request(Request::Source { .. })) => {}
                             Some(command) => notify.finished(
                                 command.edits_settings(),
@@ -674,6 +700,27 @@ fn worker(
         }
     });
     Ok(())
+}
+
+fn start_failure(status: std::io::Result<std::process::ExitStatus>) -> Option<String> {
+    let status = match status {
+        Ok(status) => status,
+        Err(e) => return Some(format!("Can't wait for the daemon: {e}")),
+    };
+    if status.success() {
+        return None;
+    }
+    let error = match status.code().and_then(|code| u8::try_from(code).ok()) {
+        Some(asciimural_daemon::DESKTOP_OWNED_EXIT) => {
+            asciimural_platform::Error::DesktopOwned.to_string()
+        }
+        Some(asciimural_daemon::PORTABLE_UNWRITABLE_EXIT) => {
+            "Portable data directory is not writable. Move the portable copy to a writable folder."
+                .into()
+        }
+        _ => format!("The daemon exited ({status}). Run `asciimural daemon` for details."),
+    };
+    Some(error)
 }
 
 fn describe(e: &ClientError) -> String {
@@ -787,22 +834,16 @@ async fn list(endpoint: &Endpoint, notify: &Notify, loader: &Loader) {
     }
 }
 
-fn list_locally(notify: &Notify, loader: &Loader) {
-    let entries = asciimural_daemon::library_dir()
-        .map_err(|e| e.to_string())
-        .and_then(|dir| asciimural_daemon::library(&dir).map_err(|e| e.to_string()));
-    match entries {
+fn list_locally(library: &Path, notify: &Notify, loader: &Loader) {
+    match asciimural_daemon::library(library) {
         Ok(entries) => loader.send(Load::Library(entries)),
         Err(e) => notify.send(Update::Failed(format!("can't list wallpapers: {e}"))),
     }
 }
 
 /// Shows the settings file read-only while the daemon is down.
-fn read_settings_locally(notify: &Notify) {
-    let Ok(path) = asciimural_daemon::default_config_path() else {
-        return;
-    };
-    if let Ok(toml) = std::fs::read_to_string(&path) {
+fn read_settings_locally(path: &Path, notify: &Notify) {
+    if let Ok(toml) = std::fs::read_to_string(path) {
         let disk_error = Config::parse(&toml).err().map(|e| e.to_string());
         notify.send(Update::Settings { toml, disk_error });
     }
@@ -1065,7 +1106,14 @@ mod tests {
         };
         let (commands, rx) = tokio_mpsc::unbounded_channel();
         drop(commands);
-        worker(endpoint, &notify, rx).unwrap();
+        worker(
+            &endpoint,
+            &dir.path().join("wallpapers"),
+            &dir.path().join("config.toml"),
+            &notify,
+            rx,
+        )
+        .unwrap();
         let output = ctx.run_ui(Default::default(), |_| {});
         assert!(
             output.viewport_output[&egui::ViewportId::ROOT]

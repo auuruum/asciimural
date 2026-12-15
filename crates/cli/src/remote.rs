@@ -1,10 +1,11 @@
 use std::path::Path;
 
-use asciimural_ipc::{Client, ClientError, Endpoint, Renderer, Request, Response};
+use asciimural_ipc::{Client, ClientError, Profile, Renderer, Request, Response};
 
 use crate::BoxError;
 
-pub(crate) fn set(
+fn set(
+    profile: &Profile,
     mut wallpaper: String,
     screen: Option<String>,
     force: bool,
@@ -24,7 +25,7 @@ pub(crate) fn set(
     }
     let mut checked = None;
     if !force {
-        wallpaper = asciimural_daemon::resolve(wallpaper, &asciimural_daemon::library_dir()?)?;
+        wallpaper = asciimural_daemon::resolve(wallpaper, profile.library())?;
         let source = asciimural_daemon::load_source(&wallpaper)?;
         asciimural_daemon::budget::validate(&source.wallpaper).map_err(|e| {
             format!("{wallpaper}: {e}. Run `asciimural check` for details, or add --force to skip the cost check")
@@ -39,15 +40,28 @@ pub(crate) fn set(
     })
 }
 
-pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
-    let request = request?;
-    let endpoint = Endpoint::current()?;
+pub(crate) fn run_set(
+    wallpaper: String,
+    screen: Option<String>,
+    force: bool,
+) -> Result<(), BoxError> {
+    let profile = Profile::current()?;
+    let request = set(&profile, wallpaper, screen, force)?;
+    run_in(profile, request)
+}
+
+pub(crate) fn run(request: Request) -> Result<(), BoxError> {
+    run_in(Profile::current()?, request)
+}
+
+fn run_in(profile: Profile, request: Request) -> Result<(), BoxError> {
+    let endpoint = profile.endpoint();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let listing = matches!(request, Request::List);
     let response =
-        runtime.block_on(async { Client::connect(&endpoint).await?.request(request).await });
+        runtime.block_on(async { Client::connect(endpoint).await?.request(request).await });
     let response = match response {
         Err(ClientError::Connect(e))
             if listing
@@ -56,9 +70,8 @@ pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                 ) =>
         {
-            let dir = asciimural_daemon::library_dir()?;
             Response::Library {
-                wallpapers: asciimural_daemon::library(&dir)?,
+                wallpapers: asciimural_daemon::library(profile.library())?,
             }
         }
         other => other?,

@@ -1,7 +1,7 @@
 # Starting asciimural at login
 
-Run **one** of these, not several. (A second daemon refuses to start: "the
-daemon is already running".)
+Run **one** of these, not several. A second daemon cannot take over the
+same desktop.
 
 ## The app's switch
 
@@ -15,9 +15,10 @@ Settings → System → "Start at login" does this for you on Linux:
   running daemon.
 
 Hyprland without uwsm reads neither; the switch says so. Use the Lua snippet
-below instead. The app's "Start" button (shown while the daemon isn't
-running) uses `systemctl --user start` when the unit is installed, and
-otherwise starts `asciimural daemon` in the background.
+below instead. The app's "Start" button starts the daemon from
+the same executable, with the same profile and runtime override as the app.
+This does not change login settings. A portable copy cannot enable Start at
+login.
 
 The examples assume `cargo install --path crates/asciimural`, which puts the
 binary in `~/.cargo/bin`.
@@ -51,8 +52,8 @@ systemctl --user enable --now asciimural.service
 ```
 
 The unit starts with `graphical-session.target`, restarts the daemon if it
-fails, and logs to the journal (`journalctl --user -u asciimural`). It needs
-a session that starts `graphical-session.target` and passes
+fails (except when another profile owns the desktop), and logs to the
+journal (`journalctl --user -u asciimural`). It needs a session that starts `graphical-session.target` and passes
 `WAYLAND_DISPLAY` to systemd; KDE Plasma, COSMIC and uwsm do both. Edit
 `ExecStart` if your binary isn't in `~/.cargo/bin`.
 

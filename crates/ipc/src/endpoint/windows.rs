@@ -36,6 +36,16 @@ pub(super) fn default_directory() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("can't find the user data directory"))
 }
 
+pub(super) fn portable_runtime_base() -> io::Result<PathBuf> {
+    directories::BaseDirs::new()
+        .map(|dirs| dirs.data_local_dir().join("asciimural"))
+        .ok_or_else(|| io::Error::other("can't find the user runtime directory"))
+}
+
+pub(super) fn portable_directory(base: &Path, name: &str) -> PathBuf {
+    base.with_file_name(name)
+}
+
 pub(super) fn open_lock_file(dir: &Path, name: &str) -> io::Result<File> {
     fs::create_dir_all(dir)?;
     OpenOptions::new()

@@ -129,6 +129,10 @@ fonts.
     same place, which starts it
   - when a command fails: one line of `error` text left of the status, until
     the next action
+  - if another profile owns the desktop or this profile can't start, show a
+    wrapping `error` line below the header, aligned with the page content.
+    Keep the local library and previews usable; leave Start available for a
+    retry. Clear the message on retry or on connecting to this profile's daemon.
 - **Hero** (Library):
   - a full-width `well`, height 330, radius 10, showing the live preview of the
     selected wallpaper
@@ -263,7 +267,8 @@ fonts.
      - MOUSE · KEYBOARD: Desktop/Everywhere/Off, with a hint per choice; allow
        keyboard input
      - SYSTEM: start at login (the app installs or removes the autostart
-       entry, `docs/autostart.md`), tray icon (`[system] tray`), config
+       entry, `docs/autostart.md`; disabled with an explanation in portable
+       mode), tray icon (`[system] tray`), config
        file path + "Open folder"
    - while the daemon isn't running, or the file on disk is broken, the
      controls are disabled and a line under the subtitle says why (`error`
@@ -292,7 +297,10 @@ fonts.
   notion of a primary monitor.
 - If the daemon isn't running, the app still shows the library (read from
   disk) and its previews, says "not running" in the header and offers
-  Start. It looks for the daemon again every second.
+  Start. It looks for the daemon again every second. If Start fails, show a
+  wrapping error strip below the header without hiding the library or previews.
+  A desktop ownership conflict explains that the other profile must quit first.
+  Clear the strip on retry or successful connection.
 - No modal dialogs except to confirm deleting a wallpaper.
 - No animations longer than 150ms. Selection and hover changes are instant
   or 100ms fades.

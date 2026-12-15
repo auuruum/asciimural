@@ -20,6 +20,8 @@ Requisite=graphical-session.target
 # `cargo install` puts the binary here; change the path if yours differs.
 ExecStart=%h/.cargo/bin/asciimural daemon
 Restart=on-failure
+# Another profile owns the desktop. Leave it alone until asked to start.
+RestartPreventExitStatus=3
 RestartSec=2
 
 [Install]

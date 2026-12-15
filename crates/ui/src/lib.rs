@@ -15,7 +15,7 @@ mod widgets;
 
 pub use app::{App, Tab};
 pub use preview::Clock;
-pub use remote::{Command, Entry, Remote};
+pub use remote::{Command, Entry, Link, Remote};
 
 /// Window size (`docs/design.md`).
 pub const DEFAULT_SIZE: [f32; 2] = [1280.0, 800.0];
@@ -23,8 +23,9 @@ pub const MIN_SIZE: [f32; 2] = [960.0, 640.0];
 
 /// Opens the app window unless it is already running.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let endpoint = asciimural_ipc::Endpoint::current()?;
-    let Some(_app_lock) = endpoint
+    let profile = asciimural_ipc::Profile::current()?;
+    let Some(_app_lock) = profile
+        .endpoint()
         .try_lock_app()
         .map_err(|e| format!("can't reserve the app window: {e}"))?
     else {
@@ -54,9 +55,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     eframe::run_native(
         "asciimural",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             setup(&cc.egui_ctx);
-            let remote = Remote::connect(cc.egui_ctx.clone());
+            let remote = Remote::connect(cc.egui_ctx.clone(), profile);
             Ok(Box::new(App::new(remote, Clock::Real)))
         }),
     )

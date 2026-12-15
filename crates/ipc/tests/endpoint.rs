@@ -87,6 +87,31 @@ async fn unix_only_reclaims_a_stale_socket_in_a_private_directory() {
     assert!(matches!(endpoint.bind().await, Err(e) if e.kind() == ErrorKind::PermissionDenied));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_portable_copy_can_use_a_long_scratch_root_without_sharing_its_endpoint() {
+    use asciimural_ipc::Profile;
+    use std::fs;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch_root = scratch.path().join("long-directory-".repeat(7));
+    fs::create_dir(&scratch_root).unwrap();
+    let runtime = scratch_root.join("ipc");
+    let copy = |name| {
+        let dir = scratch.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("portable.flag"), "").unwrap();
+        let exe = dir.join("asciimural");
+        fs::write(&exe, "").unwrap();
+        Profile::for_executable(&exe, Some(runtime.clone())).unwrap()
+    };
+    let (a, b) = (copy("one"), copy("two"));
+    let _a = a.endpoint().bind().await.unwrap();
+    assert!(a.endpoint().connect().await.is_ok());
+    assert!(matches!(b.endpoint().connect().await, Err(e) if e.kind() == ErrorKind::NotFound));
+    assert!(b.endpoint().bind().await.is_ok());
+}
+
 #[test]
 fn the_app_lock_publishes_its_process_identity_for_its_lifetime() {
     use asciimural_ipc::AppIdentity;
