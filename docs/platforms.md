@@ -88,7 +88,8 @@ See `docs/autostart.md`.
 | Mouse: buttons and scroll only on the bare desktop. `everywhere` also tracks motion over apps. Never consume Explorer clicks. | [Source audit](research/windows/input-power.md); native tests pending. |
 | No wallpaper keyboard acquisition, even with an enabled config from another OS. Preserve the settings for supported backends. | [Deferred](roadmap.md) pending a safe focus mechanism. |
 | Fullscreen detection: the foreground window covers a monitor, or `SHQueryUserNotificationState`. | not yet |
-| Autostart: the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key. Tray: `tray-icon`. | not yet |
+| Opt-in login startup: owned per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry, daemon only. | Policy and offscreen Settings tests; native sign-in pending. See [checklist](testing/windows-login.md). |
+| Tray: `tray-icon`. | not yet |
 
 #### One executable: Explorer and terminals (#21)
 
@@ -103,6 +104,19 @@ Offline commands do not start playback. Shell and native verification steps,
 including the remaining client-desktop checks, are in
 [windows-console.md](testing/windows-console.md). Cross-compilation does not
 verify console visibility.
+
+#### Opt-in login startup (#31)
+
+Settings → System reads the actual per-user login registration; it does not
+store an autostart preference in TOML. It enables only the current installed
+copy's daemon (`daemon --login`), without elevation, and never claims or removes
+a foreign/stale entry. Portable copies cannot register or read installed startup.
+The internal login invocation releases only a newly allocated console on older
+Windows; ordinary terminal commands retain #21's synchronous console behavior.
+Windows-disabled registrations have an explicit hint, and native failures remain
+visible independently of daemon/config errors. See [autostart](autostart.md) for
+the contract and [windows-login](testing/windows-login.md) for test evidence and
+the unverified Windows 10/11 native checklist.
 
 #### Static CPU desktop check (#22)
 

@@ -198,7 +198,9 @@ fonts.
    - double-click or Enter opens Customize
    - dropping `.asc` files onto the window imports them: valid files are
      copied into the library folder (never overwriting; files already
-     there are skipped), and the Library tab opens
+     there are skipped), and the Library tab opens. A bad file doesn't discard
+     other files in the drop; report failures and the number successfully added
+     next to the library count using the existing error treatment.
    - check scripts and shaders against the authoring budget before copying
    - script and shader previews use a fixed character size: 10 px in the hero, 8 in
      tiles, 7 in the screen diagram and 6 in the strip. At the real size a
@@ -258,8 +260,20 @@ fonts.
        what differs from `[screens.default]` to `[screens."<screen>"]`
 4. **Settings**:
    - a centered column, max width 780
-   - "Settings" title, then the subtitle "Changes apply instantly. The daemon
-     never restarts."
+   - "Settings" title with a right-aligned ghost "Run diagnostics" button,
+     then the subtitle "Changes apply instantly. The daemon never restarts."
+   - Diagnostics stays available offline and with broken settings. Run it on
+     demand, off the UI thread, and show progress while collecting. Show the
+     shared doctor results in a `surface-1` card below the subtitle and settings
+     warning: OS and architecture, check states (including unavailable), and
+     wrapping summaries and next steps. Use mono captions for check IDs and
+     states, `error` for errors, and neutral text for other results.
+   - The report card has explicit "Copy report" and "Export report" ghost
+     buttons and can be closed. Both actions use the same sanitized text as
+     `doctor`; never include UI warnings or the displayed config path. Export
+     asks for a full destination file path in a styled dialog, with Cancel and
+     an explicit Save. Don't overwrite a file. Show success or a useful error
+     without discarding the report.
    - sections:
      - PLAYBACK: pause behind fullscreen apps, save battery, frame rate cap
        (30/60/120/144)
@@ -274,12 +288,23 @@ fonts.
      - MOUSE · KEYBOARD: Desktop/Everywhere/Off, with a hint per choice; allow
        keyboard input
      - SYSTEM: start at login (the app installs or removes the autostart
-       entry, `docs/autostart.md`; disabled with an explanation in portable
-       mode), tray icon (`[system] tray`), config
+       entry, `docs/autostart.md`; daemon only, independent of playback).
+       On Windows, read the actual per-user entry on opening Settings and
+       while it is visible. Show off/on, portable, foreign or stale entry,
+       Windows-disabled, and read/write failure states. The switch reflects
+       ownership of the Run registration; when Windows disables execution, keep
+       the registered switch on so it can still be removed, and explicitly say
+       "Registered, but Windows disabled startup" in its hint. Never silently replace
+       another copy's entry. Keep explanatory hints in the styled row; show
+       native failures in a wrapping error-colored paragraph above the System
+       card. Login startup stays usable with an offline daemon or broken config.
+       Portable mode disables it without reading the installed entry.
+       Tray icon (`[system] tray`), config
        file path + "Open folder"
    - while the daemon isn't running, or the file on disk is broken, the
-     controls are disabled and a line under the subtitle says why (`error`
-     for a broken file)
+     playback/input/config-backed controls are disabled and a line under the
+     subtitle says why (`error` for a broken file). Login startup is independent
+     of these controls.
 5. **Playlists**: no design yet. Design it, get approval, and add it here
    before building it.
 
@@ -296,7 +321,7 @@ fonts.
   0% CPU with egui, and it must stay that way.
 - Only previews that are on screen are rendered.
 - Every change in the app is sent to the daemon immediately and saved to the
-  config. There is no Save button anywhere, with one exception: Customize's
+  config. No Save button is needed for settings; Customize has its own
   "Apply to <screen>". Settings in `config.toml` belong to screens, not to
   wallpapers, and Customize can edit a wallpaper that no screen shows yet,
   so its controls change the preview until Apply puts them on the screen.
@@ -309,7 +334,8 @@ fonts.
   wrapping error strip below the header without hiding the library or previews.
   A desktop ownership conflict explains that the other profile must quit first.
   Clear the strip on retry or successful connection.
-- No modal dialogs except to confirm deleting a wallpaper.
+- No modal dialogs except to confirm deleting a wallpaper or choose the
+  file destination for a diagnostics export.
 - No animations longer than 150ms. Selection and hover changes are instant
   or 100ms fades.
 - Keyboard:

@@ -6,6 +6,13 @@ you want to check: an installed copy inspects the installed profile, and a
 copy with `portable.flag` inspects its own profile, not the current working
 directory.
 
+In the app, open **Settings → Run diagnostics** even if playback is offline
+or `config.toml` is broken. Use **Copy report** to paste the sanitized text
+into a bug report, or **Export report** to save and attach it. Export asks
+for the full path to a new file in an existing folder; it does not overwrite.
+Copy and export contain the same readable report as `asciimural doctor`,
+not other messages shown in Settings.
+
 Doctor does not start the app or daemon, create missing files or
 directories, try writing to test permissions, fix settings, or make
 Internet requests. It reads local profile metadata and settings and, if

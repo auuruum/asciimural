@@ -11,7 +11,7 @@ use asciimural_core::{Config, builtin};
 use asciimural_ipc::{Request, ScreenArea, ScreenStatus, Status, WallpaperStatus};
 use asciimural_ui::{App, Clock, Command, Entry, Remote, Tab};
 use egui::accesskit::Role;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, SnapshotOptions};
 
 fn screen(
@@ -149,6 +149,36 @@ fn library() {
     let _gpu = gpu();
     let mut h = harness(app());
     snapshot(&mut h, "library");
+}
+
+#[test]
+fn offline_library_previews_imported_wallpapers_without_selecting_them_for_playback() {
+    let _gpu = gpu();
+    let mut a = app();
+    a.remote.link = asciimural_ui::Link::Down("not running".into());
+    a.remote.status.screens.clear();
+    let text = include_str!("../../../examples/moon.asc").replace("Moon", "Imported Moon");
+    // Stable across OSes; this is a fixed library entry, not a path we open.
+    let spec = "portable library/月 moon.asc";
+    a.remote.library.insert(
+        0,
+        Entry::new(
+            spec.into(),
+            false,
+            asciimural_core::Wallpaper::parse(&text).unwrap().wallpaper,
+        ),
+    );
+    let settings = a.remote.settings.clone();
+    let mut h = harness(a);
+    h.run();
+    h.get_by_role_and_label(Role::ListItem, "Imported Moon")
+        .click();
+    h.run();
+    assert_eq!(h.state().selected.as_deref(), Some(spec));
+    assert!(h.state().remote.sent.is_empty());
+    assert_eq!(h.state().remote.settings, settings);
+    h.get_by_role_and_label(Role::Button, "Start");
+    snapshot(&mut h, "offline_imported_library");
 }
 
 #[test]
@@ -386,6 +416,214 @@ fn settings() {
     a.tab = Tab::Settings;
     let mut h = harness(a);
     snapshot(&mut h, "settings");
+}
+
+fn offline_diagnostics() -> (
+    tempfile::TempDir,
+    Harness<'static, App>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    use std::{fs, thread};
+
+    #[cfg(unix)]
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let exe = path.join("private-user 墨.exe");
+    fs::write(&exe, []).unwrap();
+    fs::write(path.join("portable.flag"), []).unwrap();
+    let profile = asciimural_ipc::Profile::for_executable(&exe, Some(path.join("ipc"))).unwrap();
+    fs::create_dir(profile.config().parent().unwrap()).unwrap();
+    fs::write(profile.config(), "renderer = 'private-setting'").unwrap();
+    // A file where the directory belongs makes the library check unavailable.
+    fs::write(profile.library(), "private-wallpaper").unwrap();
+    let mut a = app().with_diagnostics_profile(profile);
+    a.tab = Tab::Settings;
+    a.remote.link = asciimural_ui::Link::Down("not running".into());
+    a.remote.status.screens.clear();
+    a.remote.disk_error = Some("invalid TOML".into());
+    let (wake, ready) = std::sync::mpsc::channel();
+    let ui_thread = thread::current().id();
+    let mut h = Harness::builder()
+        .with_size([1280.0, 800.0])
+        .allow_missing_glyphs() // Match the native app for user-selected paths.
+        .with_render_cursor(false)
+        .with_context_setup(move |ctx| {
+            asciimural_ui::setup(ctx);
+            ctx.set_repaint_observer(move |_| {
+                if thread::current().id() != ui_thread {
+                    let _ = wake.send(());
+                }
+            });
+        })
+        .wgpu()
+        .build_eframe(|_| a);
+    h.run();
+    let run = h.get_by_role_and_label(Role::Button, "Run diagnostics");
+    assert!(!run.accesskit_node().is_disabled());
+    run.click();
+    h.step();
+    ready
+        .recv_timeout(std::time::Duration::from_secs(8))
+        .unwrap();
+    h.run();
+    (dir, h, ready)
+}
+
+fn diagnostics_snapshot(h: &mut Harness<'_, App>, name: &str) {
+    h.run();
+    // The report shows the real OS and architecture. Allow for those glyphs
+    // to change on the Windows and macOS CI runners, but not the layout.
+    h.snapshot_options(
+        name,
+        &SnapshotOptions::new()
+            .threshold(1.5)
+            .max_failed_pixels(egui_kittest::OsThreshold::new(200).windows(400).macos(400)),
+    );
+}
+
+#[test]
+fn diagnostics_are_available_without_a_daemon_or_valid_config() {
+    let _gpu = gpu();
+    let (dir, mut h, _) = offline_diagnostics();
+    h.get_by_label("config · invalid · error");
+    h.get_by_label("library · unavailable · warning");
+    h.get_by_label("ipc · offline · info");
+    h.get_by_label("Review config.toml for invalid values or TOML syntax. Use a regular UTF-8 file of at most 128 KiB.");
+    assert!(!dir.path().join("ipc").exists());
+    diagnostics_snapshot(&mut h, "diagnostics_offline");
+}
+
+#[test]
+fn export_only_writes_a_new_file_after_confirmation() {
+    use std::{fs, path::Path, time::Duration};
+
+    fn enter_destination(h: &mut Harness<'_, App>, path: &Path) {
+        h.get_by_role_and_label(Role::TextInput, "Report destination")
+            .set_text_value_accesskit(path.to_str().unwrap());
+        h.run();
+    }
+
+    let _gpu = gpu();
+    let (dir, mut h, ready) = offline_diagnostics();
+    let path = dir.path().join("sanitized report 墨.txt");
+    h.get_by_label("Export report").click();
+    diagnostics_snapshot(&mut h, "diagnostics_export");
+    enter_destination(&mut h, &path);
+    assert!(!path.exists());
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert!(!path.exists());
+    assert!(h.query_by_label("Save report").is_none());
+
+    fs::write(&path, "Keep my existing file").unwrap();
+    h.get_by_label("Export report").click();
+    h.run();
+    enter_destination(&mut h, &path);
+    h.get_by_label("Save report").click();
+    h.step();
+    ready.recv_timeout(Duration::from_secs(8)).unwrap();
+    h.run();
+    h.get_by_label("That file already exists. Choose a new filename.");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "Keep my existing file");
+
+    diagnostics_snapshot(&mut h, "diagnostics_export_failed");
+    let new_path = dir.path().join("new report 墨.txt");
+    h.get_by_label("Export report").click();
+    h.run();
+    enter_destination(&mut h, &new_path);
+    h.get_by_label("Save report").click();
+    h.step();
+    ready.recv_timeout(Duration::from_secs(8)).unwrap();
+    h.run();
+    h.get_by_label("Report exported.");
+    h.get_by_label("Copy report").click();
+    h.step();
+    let [egui::OutputCommand::CopyText(copied)] = h.output().platform_output.commands.as_slice()
+    else {
+        panic!("expected one explicit clipboard write");
+    };
+    assert_eq!(fs::read_to_string(new_path).unwrap(), *copied);
+    assert!(!copied.contains("private-"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
+}
+
+#[test]
+fn windows_login_states_are_visible_without_a_daemon_or_valid_config() {
+    use asciimural_platform::login::State;
+    let _gpu = gpu();
+    let mut results = egui_kittest::SnapshotResults::new();
+    for (name, state, on, available, explanation) in [
+        (
+            "off",
+            Ok(State::Off),
+            false,
+            true,
+            "Runs the wallpaper daemon when you sign in",
+        ),
+        (
+            "on",
+            Ok(State::On),
+            true,
+            true,
+            "Runs the wallpaper daemon when you sign in",
+        ),
+        (
+            "portable",
+            Ok(State::Portable),
+            false,
+            false,
+            "Start at login isn't available in portable mode.",
+        ),
+        (
+            "foreign",
+            Ok(State::Foreign),
+            false,
+            false,
+            "Another copy or a stale entry owns Start at login. Disable it from that copy or inspect the Windows Run entry.",
+        ),
+        (
+            "blocked",
+            Ok(State::Blocked),
+            true,
+            true,
+            "Registered, but Windows disabled startup. Enable asciimural in Windows Settings → Apps → Startup.",
+        ),
+        (
+            "failure",
+            Err("Can't read Start at login: access denied".to_owned()),
+            false,
+            false,
+            "Can't read Start at login: access denied",
+        ),
+    ] {
+        let mut a = app();
+        a.tab = Tab::Settings;
+        a.remote.link = asciimural_ui::Link::Down("not running".into());
+        a.remote.disk_error = Some("invalid TOML".into());
+        a.apply_login_state(state);
+        assert_eq!(a.autostart, on, "{name}");
+        assert_eq!(a.autostart_supported, available, "{name}");
+        let mut h = harness(a);
+        h.run();
+        h.get_by_label("Start at login").scroll_to_me();
+        h.run();
+        let login = h.get_by_label("Start at login");
+        assert_eq!(login.accesskit_node().is_disabled(), !available, "{name}");
+        if name == "failure" {
+            h.get_by_label(explanation);
+        } else {
+            assert_eq!(
+                login.accesskit_node().description().as_deref(),
+                Some(explanation),
+                "{name}"
+            );
+        }
+        snapshot(&mut h, &format!("windows_login_{name}"));
+        results.extend_harness(&mut h);
+    }
+    results.unwrap();
 }
 
 #[test]

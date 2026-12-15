@@ -980,15 +980,22 @@ fn load(
 }
 
 /// Copies `.asc` files into the library folder `dir`. Returns how many
-/// were added, or why one wasn't. Files already there are left alone.
+/// were added, or the added count and failures. A bad file doesn't discard
+/// the rest of the drop. Files already there are left alone.
 pub fn import(paths: &[PathBuf], dir: &Path) -> Result<usize, String> {
     let mut added = 0;
+    let mut errors = Vec::new();
     for path in paths {
-        if asciimural_daemon::import(path, dir)?.added {
-            added += 1;
+        match asciimural_daemon::import(path, dir) {
+            Ok(result) => added += usize::from(result.added),
+            Err(error) => errors.push(error),
         }
     }
-    Ok(added)
+    if errors.is_empty() {
+        Ok(added)
+    } else {
+        Err(format!("Added {added} wallpapers; {}", errors.join("; ")))
+    }
 }
 
 #[cfg(test)]
@@ -1279,6 +1286,92 @@ mod tests {
                 .iter()
                 .any(|e| Path::new(&e.wallpaper) == imported.path)
         );
+    }
+
+    #[test]
+    fn a_bad_drop_does_not_discard_the_remaining_valid_wallpapers() {
+        let source = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let bad = source.path().join("broken.asc");
+        let moon = source.path().join("月 moon.asc");
+        std::fs::write(&bad, "not a wallpaper").unwrap();
+        let text = include_str!("../../../examples/moon.asc");
+        std::fs::write(&moon, text).unwrap();
+        let error = import(&[bad, moon.clone()], library.path()).unwrap_err();
+        assert!(error.contains("broken.asc"), "{error}");
+        let entries = asciimural_daemon::library(library.path()).unwrap();
+        assert!(entries.iter().any(|e| !e.builtin && e.name == "Moon"));
+        assert_eq!(std::fs::read_to_string(moon).unwrap(), text);
+    }
+
+    #[test]
+    fn offline_app_drop_imports_into_its_profile_without_changing_playback() {
+        #[derive(Debug)]
+        struct DropFile(PathBuf);
+        impl egui::DroppedFile for DropFile {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|e| e.to_string())
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("asciimural.exe");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(root.path().join("portable.flag"), "").unwrap();
+        let profile = Profile::for_executable(&exe, None).unwrap();
+        let text = include_str!("../../../examples/moon.asc");
+        let source = root.path().join("月 moon.ASC");
+        std::fs::write(&source, text).unwrap();
+        let mut remote = Remote::fixed(
+            Status {
+                desktop_error: None,
+                paused: false,
+                screens: vec![],
+            },
+            Config::STARTER,
+            vec![],
+        );
+        remote.link = Link::Down("not running".into());
+        remote.profile = Some(profile.clone());
+        let settings = remote.settings.clone();
+        let mut app = crate::App::new(remote, crate::Clock::Frozen(std::time::Instant::now()));
+        app.tab = crate::Tab::Screens;
+        let ctx = egui::Context::default();
+        crate::setup(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            dropped_files: vec![Arc::new(DropFile(source.clone()))],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.show(ui))
+            .drop_without_applying_deltas();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while app
+            .import_note
+            .as_ref()
+            .is_none_or(|note| matches!(note, Ok(s) if s == "Checking wallpapers…"))
+        {
+            assert!(std::time::Instant::now() < deadline, "drop didn't finish");
+            ctx.run_ui(egui::RawInput::default(), |ui| app.show(ui))
+                .drop_without_applying_deltas();
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            app.import_note,
+            Some(Ok("Added 1 wallpaper to the library".into()))
+        );
+        assert_eq!(app.tab, crate::Tab::Library);
+        let entries = asciimural_daemon::library(profile.library()).unwrap();
+        assert!(entries.iter().any(|e| !e.builtin && e.name == "Moon"));
+        assert_eq!(std::fs::read_to_string(source).unwrap(), text);
+        assert_eq!(app.remote.settings, settings);
+        assert!(!profile.config().exists());
+        assert!(app.remote.sent.iter().all(|c| matches!(c, Command::Relist)));
     }
 
     #[test]

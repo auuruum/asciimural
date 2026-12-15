@@ -10,7 +10,10 @@ use crate::remote::{Command, Link};
 use crate::theme::{self, Weight};
 use crate::widgets::{self, ButtonKind, SEGMENTS_SETTINGS};
 
+mod diagnostics;
 mod resources;
+
+pub(crate) use diagnostics::Diagnostics;
 
 const MAX_W: f32 = 780.0;
 const FPS_CAPS: [u32; 4] = [30, 60, 120, 144];
@@ -45,12 +48,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 }
 
 fn column(app: &mut App, ui: &mut Ui) {
-    widgets::label(
-        ui,
-        "Settings",
-        theme::inter(32.0, Weight::ExtraBold),
-        theme::TEXT,
-    );
+    ui.horizontal(|ui| {
+        widgets::label(
+            ui,
+            "Settings",
+            theme::inter(32.0, Weight::ExtraBold),
+            theme::TEXT,
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            app.diagnostics.run_button(ui);
+        });
+    });
     ui.add_space(6.0);
     widgets::paragraph(
         ui,
@@ -77,6 +85,7 @@ fn column(app: &mut App, ui: &mut Ui) {
         };
         widgets::paragraph(ui, p, theme::inter(13.0, Weight::Regular), color);
     }
+    app.diagnostics.show(ui, app.accent);
     let editable = up && app.remote.disk_error.is_none();
     let c = app.remote.config.clone();
 
@@ -187,6 +196,17 @@ fn column(app: &mut App, ui: &mut Ui) {
         ui.add_space(28.0);
         widgets::overline(ui, title, 11.0, theme::TEXT_3);
         ui.add_space(8.0);
+        if title == "System"
+            && let Some(error) = app
+                .autostart_error
+                .as_ref()
+                .or(app.autostart_change_error.as_ref())
+        {
+            let response =
+                widgets::paragraph(ui, error, theme::inter(13.0, Weight::Regular), theme::ERROR);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, error));
+            ui.add_space(8.0);
+        }
         let picked = card(ui, &rows, app.accent);
         if title == "Rendering" {
             resources::show(ui, &app.remote);
@@ -264,6 +284,10 @@ fn row_ui(ui: &mut Ui, row: &Row, accent: egui::Color32) -> Option<Picked> {
             row.enabled,
             widgets::ROW_SETTINGS,
         );
+        if row.label == "Start at login" {
+            ui.ctx()
+                .accesskit_node_builder(r.id, |node| node.set_description(row.hint.as_str()));
+        }
         ui.add_space(PAD_Y - 9.0);
         return r.clicked().then_some((row.label, None));
     }
@@ -411,10 +435,20 @@ fn change(app: &mut App, label: &str, value: Option<usize>) {
         ("Allow keyboard input", _) => Edit::KeyboardEnabled(!c.keyboard.enabled),
         ("Tray icon", _) => Edit::Tray(!c.system.tray),
         ("Start at login", _) if app.autostart_supported => {
+            // Fixed/offscreen apps have no native profile to mutate.
+            if app.remote.profile.is_none() {
+                return;
+            }
             let on = !app.autostart;
-            match crate::autostart::set(on) {
-                Ok(()) => app.autostart = crate::autostart::enabled(),
-                Err(e) => app.remote.notice = Some(e),
+            let result = crate::autostart::set(on);
+            #[cfg(windows)]
+            app.refresh_login();
+            match result {
+                Ok(()) => {
+                    app.autostart = crate::autostart::enabled();
+                    app.autostart_change_error = None;
+                }
+                Err(e) => app.autostart_change_error = Some(e),
             }
             return;
         }
