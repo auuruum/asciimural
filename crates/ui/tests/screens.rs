@@ -22,6 +22,8 @@ fn screen(
     wallpaper: &str,
 ) -> ScreenStatus {
     ScreenStatus {
+        primary: false,
+        assignment_warning: None,
         id,
         name: name.into(),
         description: String::new(),
@@ -173,6 +175,94 @@ fn screens() {
     });
     let mut h = harness(a);
     snapshot(&mut h, "screens");
+}
+
+#[test]
+fn windows_picker_follows_output_names_across_primary_changes() {
+    let _gpu = gpu();
+    let mut a = app();
+    a.tab = Tab::Screens;
+    let left = "W-559aead08264d579";
+    let right = "W-df7e70e5021544f4";
+    a.remote.status.screens = vec![
+        screen(1, left, (1080, 1920), (-1080, 0), "fire"),
+        screen(2, right, (1920, 1080), (0, 0), "fire"),
+    ];
+    a.remote.status.screens[1].primary = true;
+    let mut h = harness(a);
+    h.run();
+    assert_eq!(h.state().screen.as_deref(), Some(right));
+    h.get_by_label(left).click();
+    h.run();
+    h.get_by_label(&format!("Show Moon on {left}")).click();
+    h.run();
+    assert!(matches!(h.state().remote.sent.last(),
+        Some(Command::Request(Request::Set {screen:Some(name),wallpaper,..})) if name==left && wallpaper=="moon"));
+    let screens = &mut h.state_mut().remote.status.screens;
+    screens[0].primary = true;
+    screens[1].primary = false;
+    screens.swap(0, 1);
+    h.run();
+    assert_eq!(h.state().screens_showing("moon"), [left]);
+    assert_eq!(h.state().primary().unwrap().name, left);
+    h.get_by_label(right).click();
+    h.run();
+    assert_eq!(h.state().screen.as_deref(), Some(right));
+    h.state_mut().remote.status.screens.remove(0);
+    h.run();
+    assert_eq!(h.state().screen.as_deref(), Some(left));
+}
+
+#[test]
+fn ambiguous_monitor_uses_defaults_and_only_allows_global_assignment() {
+    let _gpu = gpu();
+    let mut a = app();
+    a.tab = Tab::Screens;
+    let mut unknown = screen(1, "Unknown-1", (1920, 1080), (0, 0), "fire");
+    unknown.primary = true;
+    unknown.assignment_warning = Some(
+        "Windows couldn't identify this display uniquely. Using defaults; reconnect the display to assign a wallpaper.".into(),
+    );
+    a.remote.status.screens = vec![
+        unknown,
+        screen(2, "W-df7e70e5021544f4", (1080, 1920), (-1080, 0), "fire"),
+    ];
+    a.remote = Remote::fixed(
+        a.remote.status,
+        "[screens.default]\nwallpaper='fire'\n[screens.Unknown-1]\nwallpaper='moon'",
+        a.remote.library,
+    );
+    let mut h = harness(a);
+    h.run();
+    assert!(h.state().screens_showing("moon").is_empty());
+    snapshot(&mut h, "ambiguous_monitor");
+    h.get_by_label("Show Moon on Unknown-1").click();
+    h.run();
+    h.get_by_label("Customize").click();
+    h.run();
+    assert!(h.state().customize.is_none());
+    assert!(h.state().remote.sent.is_empty());
+    h.get_by_label("Use on all screens").click();
+    h.run();
+    assert!(matches!(
+        h.state().remote.sent.last(),
+        Some(Command::Request(Request::Set { wallpaper, screen: None, .. })) if wallpaper == "fire"
+    ));
+}
+
+#[test]
+fn library_cannot_customize_an_ambiguous_primary() {
+    let _gpu = gpu();
+    let mut a = app();
+    let primary = &mut a.remote.status.screens[1];
+    primary.primary = true;
+    primary.name = "Unknown-1".into();
+    primary.assignment_warning = Some("Using defaults".into());
+    let mut h = harness(a);
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Customize").click();
+    h.run();
+    assert!(h.state().customize.is_none());
 }
 
 #[test]

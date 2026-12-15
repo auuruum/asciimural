@@ -489,6 +489,158 @@ async fn set_all_reaches_a_covered_screen_when_it_becomes_visible() {
 }
 
 #[tokio::test]
+async fn unidentified_displays_warn_and_ignore_even_hand_written_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let settings = "[screens.default]\nwallpaper='moon'\n[screens.Unknown-1]\nwallpaper='planet'\nrenderer='gpu'\n";
+    fs::write(&config, settings).unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| {
+        host.screen(&Screen {
+            name: "Unknown-1".into(),
+            assignment_warning: Some("Ambiguous display; using defaults".into()),
+            ..screen(1)
+        })
+    });
+    let mut client = desktop.connect().await;
+    desktop.draw(1, 1).await;
+    let snapshot = status(&mut client).await;
+    let view = &snapshot.screens[0];
+    assert_eq!(
+        view.assignment_warning.as_deref(),
+        Some("Ambiguous display; using defaults")
+    );
+    assert_eq!(view.wallpaper.as_ref().unwrap().selection, "moon");
+    assert_eq!(
+        desktop.call(|host| host.renderer_mode(1)),
+        asciimural_platform::RendererMode::Auto
+    );
+    rejected(
+        &mut client,
+        Request::Set {
+            wallpaper: "fire".into(),
+            screen: Some(view.name.clone()),
+            checked: None,
+        },
+        ErrorCode::UnknownScreen,
+    )
+    .await;
+    assert_eq!(fs::read_to_string(config).unwrap(), settings);
+}
+
+#[tokio::test]
+async fn primary_switch_and_redocking_keep_assignments_by_output_not_connection() {
+    const A: &str = "W-559aead08264d579";
+    const B: &str = "W-df7e70e5021544f4";
+    fn panel(id: u32, name: &str, primary: bool) -> Screen {
+        Screen {
+            name: name.into(),
+            primary,
+            ..screen(id)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Desktop::start(dir.path());
+    let mut client = desktop.connect().await;
+    desktop.call(|host| {
+        host.screen(&panel(1, A, true));
+        host.screen(&panel(2, B, false));
+    });
+    let set = |name: &str, wallpaper: &str| Request::Set {
+        wallpaper: wallpaper.into(),
+        screen: Some(name.into()),
+        checked: None,
+    };
+    ok(&mut client, set(A, "moon")).await;
+    ok(&mut client, set(B, "planet")).await;
+    desktop.call(|host| {
+        host.screen(&panel(1, A, false));
+        host.screen(&Screen {
+            width: 1080,
+            height: 1920,
+            refresh_mhz: Some(120_000),
+            area: Some(asciimural_platform::Area {
+                x: 0,
+                y: 0,
+                width: 720,
+                height: 1280,
+            }),
+            ..panel(2, B, true)
+        });
+    });
+    desktop.draw(1, 1).await;
+    desktop.draw(2, 1).await;
+    let snapshot = status(&mut client).await;
+    let [first, second] = snapshot.screens.as_slice() else {
+        panic!()
+    };
+    assert_eq!(first.name, B);
+    assert_eq!(
+        (first.width, first.height, first.refresh_mhz),
+        (1080, 1920, Some(120_000))
+    );
+    assert_eq!(first.area.unwrap().width, 720);
+    assert_eq!(first.wallpaper.as_ref().unwrap().selection, "planet");
+    assert_eq!(second.wallpaper.as_ref().unwrap().selection, "moon");
+    desktop.call(|host| host.screen_removed(1));
+    rejected(&mut client, set(A, "fire"), ErrorCode::UnknownScreen).await;
+    ok(&mut client, set(B, "donut")).await;
+    drop(client);
+    drop(desktop);
+
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| {
+        host.screen(&panel(8, B, true));
+        host.screen(&panel(9, A, false));
+    });
+    desktop.draw(8, 1).await;
+    desktop.draw(9, 1).await;
+    let snapshot = status(&mut desktop.connect().await).await;
+    let selections: Vec<_> = snapshot
+        .screens
+        .iter()
+        .map(|s| {
+            (
+                s.name.as_str(),
+                s.wallpaper.as_ref().unwrap().selection.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(selections, [(B, "donut"), (A, "moon")]);
+}
+
+#[tokio::test]
+async fn global_selection_while_undocked_preserves_disconnected_windows_assignments() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    fs::write(&config, "[screens.W-559aead08264d579]\nwallpaper='moon'\n[screens.W-df7e70e5021544f4]\nwallpaper='planet'\n").unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| {
+        host.screen(&Screen {
+            name: "W-559aead08264d579".into(),
+            ..screen(1)
+        })
+    });
+    let mut client = desktop.connect().await;
+    ok(
+        &mut client,
+        Request::Set {
+            wallpaper: "fire".into(),
+            screen: None,
+            checked: None,
+        },
+    )
+    .await;
+    let Response::Settings { toml, .. } = client.request(Request::GetSettings).await.unwrap()
+    else {
+        panic!()
+    };
+    let config = Config::parse(&toml).unwrap().config;
+    assert_eq!(config.screen("W-559aead08264d579").wallpaper, "fire");
+    assert_eq!(config.screen("W-df7e70e5021544f4").wallpaper, "planet");
+}
+
+#[tokio::test]
 async fn static_cpu_screen_sleeps_until_invalidated() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(

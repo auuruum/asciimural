@@ -85,8 +85,12 @@ pub type ScreenId = u32;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Screen {
     pub id: ScreenId,
-    /// Connector name such as `DP-1`, used to pick per-screen settings.
+    /// True for the desktop's primary output, if the OS designates one.
+    pub primary: bool,
+    /// A connector or stable output key, or a temporary label if ambiguous.
     pub name: String,
+    /// When present, only the defaults apply. Never persist by this label.
+    pub assignment_warning: Option<String>,
     /// Make and model, when the desktop reports them.
     pub description: String,
     /// Size of the image to draw, in pixels.
@@ -96,6 +100,16 @@ pub struct Screen {
     pub area: Option<Area>,
     /// Refresh rate in millihertz, when known.
     pub refresh_mhz: Option<u32>,
+}
+
+impl Screen {
+    pub fn settings_key(&self) -> &str {
+        if self.assignment_warning.is_some() {
+            "default"
+        } else {
+            &self.name
+        }
+    }
 }
 
 /// A rectangle in the desktop's logical (scaled) coordinates.

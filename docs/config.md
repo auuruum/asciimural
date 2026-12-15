@@ -140,6 +140,20 @@ screen's connector (`[screens."DP-1"]`) overrides any of these settings for
 that screen; anything it leaves out comes from `[screens.default]`. The
 daemon logs each screen's name when it starts ("DP-1: 1920 × 1080").
 
+On Windows, copy the `W-…` name from Screens or `asciimural status` into
+`--screen` or the table header. It identifies the Windows monitor device
+path, not the current display number, primary role, resolution or model.
+Reconnecting through the same port/dock restores the assignment if Windows
+reports the same path. A different port, driver or dock can give a monitor
+a new path. No attempt is made to guess a match by model. Mirroring uses
+one separate key for that combination of monitors. Extending again restores
+their individual settings. Disconnecting a screen doesn't erase its table.
+
+A missing or non-unique device path gives a temporary `Unknown-…` label
+and a warning. Only defaults apply; per-screen changes are unavailable
+until the display can be identified. Reconnect it and check Windows
+Display settings.
+
 | Setting | Default | Meaning |
 |---|---|---|
 | `renderer` | inherited | `auto`, `gpu` or `cpu`, just for this screen. |
@@ -182,8 +196,10 @@ not the daemon. If the file can't be loaded, the command fails without changing
 settings. The CLI and app import also [check cost](authoring.md) for
 shaders and scripts; `set --force` skips the preflight, not the live guard.
 `--screen DP-1` changes just one connected screen. Without it, `set`
-changes `screens.default.wallpaper` and clears wallpaper overrides, including
-for disconnected screens, but keeps other screen settings. `next` uses the
+changes `screens.default.wallpaper` and clears wallpaper overrides but keeps
+other screen settings. Disconnected Windows `W-…` assignments are preserved
+(including the individual outputs while mirrored). Connector-name overrides
+are cleared even when disconnected, as before. `next` uses the
 current default wallpaper's selection to cycle through `list` in order, wraps
 at the end, and changes all screens. A selection outside the list starts at
 the first entry.

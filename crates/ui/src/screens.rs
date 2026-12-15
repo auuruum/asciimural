@@ -81,6 +81,9 @@ fn matching_status<'a>(screen: &'a ScreenStatus, spec: &str) -> Option<&'a Wallp
 }
 
 fn warning<'a>(screen: &'a ScreenStatus, spec: &str) -> Option<&'a str> {
+    if let Some(reason) = &screen.assignment_warning {
+        return Some(reason);
+    }
     matching_status(screen, spec)?
         .warning
         .as_deref()
@@ -165,7 +168,7 @@ fn diagram(app: &mut App, ui: &mut Ui, width: f32) {
             egui::StrokeKind::Outside,
         );
         if let Some(entry) = app.entry(&spec).cloned() {
-            let mut look = app.remote.config.screen(&s.name);
+            let mut look = app.remote.look(s);
             look.character_size = SCREEN_FONT;
             let params = entry.params(&app.remote.config);
             app.previews.show(
@@ -320,7 +323,7 @@ fn sentence(app: &mut App, ui: &mut Ui, width: f32) {
                     ButtonKind::Primary(app.accent),
                     44.0,
                     0.0,
-                    entry.is_some(),
+                    entry.is_some() && screen.assignment_warning.is_none(),
                 );
                 ui.add_space(10.0);
                 let all =
@@ -360,7 +363,7 @@ fn strip(app: &mut App, ui: &mut Ui, width: f32) {
     let rows = entries.len().div_ceil(cols);
     let height = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * gap_y;
     let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let up = app.remote.is_up();
+    let up = app.remote.is_up() && screen.assignment_warning.is_none();
     for (i, entry) in entries.iter().enumerate() {
         let (c, r) = (i % cols, i / cols);
         let min = pos2(
@@ -417,8 +420,18 @@ fn strip(app: &mut App, ui: &mut Ui, width: f32) {
             name_color,
             0.0,
         );
-        let users = app.screens_showing(&entry.spec).join(" ");
-        let where_ = widgets::galley(ui, &users, theme::mono(10.0), theme::TEXT_3, 0.0);
+        let users = app.screens_showing(&entry.spec);
+        let names = users.join(" ");
+        let mut where_ = widgets::galley(ui, &names, theme::mono(10.0), theme::TEXT_3, 0.0);
+        if !users.is_empty() && name.size().x + where_.size().x + 14.0 > tile.width() {
+            response.on_hover_text(names);
+            let count = if users.len() == 1 {
+                "1 screen".into()
+            } else {
+                format!("{} screens", users.len())
+            };
+            where_ = widgets::galley(ui, &count, theme::mono(10.0), theme::TEXT_3, 0.0);
+        }
         let y = preview.bottom() + 8.0;
         let ww = where_.size().x;
         let p = ui.painter();

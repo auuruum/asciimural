@@ -92,14 +92,14 @@ See `docs/autostart.md`.
 
 #### Static CPU desktop check (#22)
 
-This first slice targets **one primary display**, using the normal Explorer
+This targets one child per Windows desktop view using the normal Explorer
 shell, not a particular Windows build number. The daemon asks Explorer for
 its wallpaper host (`0x052C`, one-second timeout), validates the shell process
 and hierarchy, and creates a hidden, disabled, click-through child. It checks
 the order before and after showing it and periodically while idle. It never
 sets the system wallpaper. A failed check removes our surface; see
 `asciimural status` or the Screens tab. Restart the daemon after restoring
-Explorer. Automatic reattachment, independent monitors, GPU presentation,
+Explorer. Automatic reattachment after shell loss, GPU presentation,
 tray Quit and wallpaper input are separate tickets.
 
 Run this checklist **separately on Windows 10 (1809+) and 11** as a normal
@@ -120,7 +120,7 @@ effects = []
 
 - [ ] The moon appears behind icons. The terminal keeps focus; no wallpaper
   taskbar button or Alt+Tab entry appears. From another terminal check
-  `.\asciimural.exe status`: primary, CPU, then 0 fps at rest.
+  `.\asciimural.exe status`: primary first, CPU, then 0 fps at rest.
 - [ ] Select an icon and drag a selection rectangle. Drag a disposable file
   onto a desktop folder, double-click to open it and right-click both an
   icon and empty space. Explorer alone handles each action.
@@ -132,6 +132,30 @@ effects = []
   Repeat with tray Quit when available. Remove the scratch file.
 - [ ] If the host is unsupported, verify no overlay appears and status gives
   a recovery hint. Pause, resume and status must still respond.
+
+#### Independent monitors (#24; native verification pending)
+
+With the scratch setup above, repeat on each client OS and Explorer layout.
+Use two displays in Extend mode, different scales (100% and 150%) and, if
+possible, identical model names. Record display settings, CLI output and
+observations, not screenshots.
+
+- [ ] In Screens select Moon for one, then run
+  `asciimural set donut --screen W-…` with the other's actual name.
+  Check status and the app agree. Compare full display dimensions, not
+  the work area or scaled UI size; check all four edges behind icons.
+- [ ] Move a screen left of and above the primary, rotate it, change
+  resolution, refresh and scaling. Check the diagram and displayed Hz,
+  then switch primary. Library → Customize should target the new primary;
+  each screen still shows its own assignment.
+- [ ] Unplug, change the remaining screen alone, dock again, restart the
+  daemon and reboot. Check the [output keys](config.md#screensdefault-and-screensname)
+  and restored settings. In Duplicate mode check one shared view; switch
+  back to Extend and repeat. Count one wallpaper child per view (Spy++
+  or equivalent), never stale or duplicate surfaces. Return to the static
+  Moon on both and check 0 fps when idle.
+- [ ] For missing/ambiguous identities check the warning and defaults in
+  the app and CLI. Confirm that targeting a temporary label is refused.
 
 ### macOS 13+
 

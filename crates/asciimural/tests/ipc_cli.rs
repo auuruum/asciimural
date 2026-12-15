@@ -118,11 +118,15 @@ async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
     let listener = endpoint.bind().await.unwrap();
     for (args, expected) in [
         (&["set", "relative.asc", "--screen", "DP-1"][..], ""),
+        (&["set", "moon", "--screen", "W-559aead08264d579"][..], ""),
         (&["next"][..], ""),
         (&["pause"][..], ""),
         (&["resume"][..], ""),
         (&["list"][..], "moon"),
-        (&["status"][..], "DP-1 (1920x1080): moon, cpu, 0.0 fps"),
+        (
+            &["status"][..],
+            "W-559aead08264d579 (1080x1920): moon, cpu, 0.0 fps\nUnknown-2 (1920x1080): moon, cpu, 0.0 fps\n  warning: Ambiguous display; using defaults",
+        ),
     ] {
         let mut cmd = command(dir.path());
         cmd.args(args);
@@ -145,18 +149,23 @@ async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
                     wallpaper, screen, ..
                 },
             ) => {
-                assert_eq!(screen.as_deref(), Some("DP-1"));
-                // The CLI resolves relative paths against its own directory.
-                // The OS may return the physical path for a symlinked cwd.
-                let actual = Path::new(&wallpaper);
-                assert!(
-                    actual.is_absolute(),
-                    "expected an absolute path: {actual:?}"
-                );
-                assert_eq!(
-                    actual.canonicalize().unwrap(),
-                    wallpaper_path.canonicalize().unwrap()
-                );
+                if args[1] == "moon" {
+                    assert_eq!(screen.as_deref(), Some("W-559aead08264d579"));
+                    assert_eq!(wallpaper, "moon");
+                } else {
+                    assert_eq!(screen.as_deref(), Some("DP-1"));
+                    // The CLI resolves relative paths against its own directory.
+                    // The OS may return the physical path for a symlinked cwd.
+                    let actual = Path::new(&wallpaper);
+                    assert!(
+                        actual.is_absolute(),
+                        "expected an absolute path: {actual:?}"
+                    );
+                    assert_eq!(
+                        actual.canonicalize().unwrap(),
+                        wallpaper_path.canonicalize().unwrap()
+                    );
+                }
                 Response::Ok
             }
             ("next", Request::Next) | ("pause", Request::Pause) | ("resume", Request::Resume) => {
@@ -173,26 +182,37 @@ async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
                 status: Status {
                     desktop_error: None,
                     paused: false,
-                    screens: vec![ScreenStatus {
-                        id: 1,
-                        name: "DP-1".into(),
-                        description: "".into(),
-                        width: 1920,
-                        height: 1080,
-                        area: None,
-                        refresh_mhz: None,
-                        wallpaper: Some(WallpaperStatus {
-                            selection: "moon".into(),
-                            name: "moon".into(),
-                            error: false,
-                            kind: Some("static".into()),
-                            warning: None,
-                        }),
-                        renderer: Some(Renderer::Cpu),
-                        covered: false,
-                        fps: 0.0,
-                        heavy: None,
-                    }],
+                    screens: [true, false]
+                        .into_iter()
+                        .map(|primary| ScreenStatus {
+                            primary,
+                            assignment_warning: (!primary)
+                                .then(|| "Ambiguous display; using defaults".into()),
+                            id: if primary { 1 } else { 2 },
+                            name: if primary {
+                                "W-559aead08264d579"
+                            } else {
+                                "Unknown-2"
+                            }
+                            .into(),
+                            description: "".into(),
+                            width: if primary { 1080 } else { 1920 },
+                            height: if primary { 1920 } else { 1080 },
+                            area: None,
+                            refresh_mhz: None,
+                            wallpaper: Some(WallpaperStatus {
+                                selection: "moon".into(),
+                                name: "moon".into(),
+                                error: false,
+                                kind: Some("static".into()),
+                                warning: None,
+                            }),
+                            renderer: Some(Renderer::Cpu),
+                            covered: false,
+                            fps: 0.0,
+                            heavy: None,
+                        })
+                        .collect(),
                 },
             },
             pair => panic!("wrong command: {pair:?}"),
@@ -207,11 +227,7 @@ async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .trim_end()
-                .ends_with(expected)
-        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.trim_end().ends_with(expected), "{args:?}: {text}");
     }
 }

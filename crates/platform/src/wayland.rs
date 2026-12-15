@@ -864,6 +864,8 @@ fn screen_of(outputs: &OutputState, v: &View) -> Screen {
         .and_then(|m| u32::try_from(m.refresh_rate).ok())
         .filter(|&r| r > 0);
     Screen {
+        primary: false,
+        assignment_warning: None,
         id: v.id,
         name: v.name.clone(),
         description: describe(outputs, &v.output),
