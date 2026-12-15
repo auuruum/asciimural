@@ -56,6 +56,7 @@ impl std::error::Error for NotSupported {}
 /// Why a backend stopped or could not start.
 #[derive(Debug)]
 pub enum Error {
+    DesktopOwned,
     NotSupported(NotSupported),
     /// Something went wrong talking to the desktop.
     Failed(String),
@@ -64,6 +65,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::DesktopOwned => f.write_str("Another asciimural profile owns this desktop. Quit that profile before starting this one. Offline work is still available."),
             Error::NotSupported(n) => n.fmt(f),
             Error::Failed(msg) => f.write_str(msg),
         }
@@ -254,30 +256,55 @@ pub trait Host {
     fn shown(&mut self, id: ScreenId, now: Instant, drawn: Drawn);
 }
 
-/// Runs the wallpaper until the host requests exit or an error stops it.
-pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
+/// A desktop reserved for this daemon's lifetime, independently of profile IPC.
+pub struct Desktop {
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            wayland::run(host)
-        } else {
-            x11::run(host)
-        }
-    }
+    wayland: Option<wayland::Desktop>,
     #[cfg(windows)]
-    {
-        windows::run(host)
+    _windows: std::os::windows::io::OwnedHandle,
+}
+
+impl Desktop {
+    /// Reserve before writing settings or accepting commands. Unsupported
+    /// backends still report their existing errors from `run`.
+    pub fn reserve() -> Result<Self, Error> {
+        Ok(Self {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            wayland: if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                Some(wayland::Desktop::reserve()?)
+            } else {
+                None
+            },
+            #[cfg(windows)]
+            _windows: windows::reserve()?,
+        })
     }
-    #[cfg(target_os = "macos")]
-    {
-        macos::run(host)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = host;
-        Err(Error::NotSupported(NotSupported {
-            what: "this operating system",
-            when: "not planned",
-        }))
+
+    /// Runs the wallpaper until the host requests exit or an error stops it.
+    pub fn run(&self, host: Box<dyn Host>) -> Result<(), Error> {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Some(desktop) = &self.wayland {
+                desktop.run(host)
+            } else {
+                x11::run(host)
+            }
+        }
+        #[cfg(windows)]
+        {
+            windows::run(host)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos::run(host)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = host;
+            Err(Error::NotSupported(NotSupported {
+                what: "this operating system",
+                when: "not planned",
+            }))
+        }
     }
 }

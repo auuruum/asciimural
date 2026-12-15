@@ -34,7 +34,7 @@ are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
 | `render-gpu` | core, shader, render-cpu (font) | grid → GPU texture with wgpu: glyph atlas + one instance per cell |
 | `script` | core, sdk | loads a script's WASM module in wasmtime and calls it each frame |
 | `sdk` | | the script author's API; builds for `wasm32-unknown-unknown` |
-| `ipc` | | request/response/event types, line framing and local transport |
+| `ipc` | | profile discovery, request/response/event types, line framing and local transport |
 | `platform` | core, shader, sdk, render-cpu/gpu | draws and presents frames for each desktop backend, behind `cfg` |
 | `daemon` | core, shader, render-cpu (font metrics), script, ipc, platform | the background process |
 | `ui` | core, daemon (scenes, library), platform, render-cpu, script, shader, ipc | the egui app; previews run the daemon's scene code (ADR 0023) |
@@ -66,7 +66,9 @@ are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Daemon and backends
 
-A backend (`asciimural_platform::run`) owns the event loop and the screens.
+A backend (`asciimural_platform::Desktop`) reserves the desktop and owns the
+event loop and the screens. The reservation is independent of the app lock
+and IPC listener, and is held until the daemon has stopped.
 The daemon implements `asciimural_platform::Host`, and the backend calls it:
 
 - `screen` / `screen_removed`: monitors come and go or change size.
@@ -108,7 +110,7 @@ the screen drops back to the wallpaper's own rate (`core::input::Tracker`).
 ## IPC
 
 - Transport: a Unix socket (Linux, macOS) or a named pipe (Windows), via
-  `interprocess`, at a per-user path.
+  `interprocess`, scoped to the current user and profile.
 - Framing: one JSON object per line, UTF-8.
 - Every message carries the protocol version (`asciimural_ipc::PROTOCOL_VERSION`).
   A client with a different major version gets a clear error.
@@ -120,8 +122,9 @@ the screen drops back to the wallpaper's own rate (`core::input::Tracker`).
 
 ## Config
 
-- `config.toml` in the OS config folder (the `directories` crate), for example
-  `~/.config/asciimural/config.toml`.
+- App, CLI and daemon resolve the same profile before accessing settings,
+  library or IPC. The installed profile uses OS directories; a portable
+  copy keeps config and library beside the executable (ADR 0029).
 - The daemon watches the file and applies changes live. The app and CLI
   change settings by asking the daemon, which writes the file.
 - A broken file is reported and the last good config stays in use.

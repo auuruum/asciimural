@@ -5,7 +5,19 @@ without a restart. (Decision: `docs/adr/0013-config.md`.)
 
 - **Where:** the OS config folder. On Linux that's
   `~/.config/asciimural/config.toml`. `asciimural daemon --config FILE` uses
-  another file.
+  another file, without changing the library or IPC endpoint.
+- **Portable:** create an empty file named `portable.flag` beside the binary
+  (or keep the one supplied in a portable package). All three roles use
+  `data/config.toml` and `data/wallpapers/` beside that binary, regardless of
+  the working directory. App and daemon control stay separate from the
+  installed profile and from other portable copies. No Start at login or
+  system registration is set by portable mode. Stop the copy before adding
+  or removing the marker, moving the directory, or replacing the binary.
+  See the [native profile checklist](testing/portable-profiles.md).
+- **Read-only media:** move the portable copy to a writable folder to start
+  wallpaper playback or add library files. Offline reads still use the
+  portable library. An unwritable directory is never a reason to use the
+  installed profile.
 - **First run:** if the file doesn't exist, the daemon writes a commented
   starter file (`crates/core/src/config-starter.toml`) with the defaults.
 - **Mistakes:** a broken file is reported in the daemon's log with the file
@@ -166,7 +178,7 @@ drawing. Saving the config starts a new instance.
 followed by valid `.asc` files directly inside the OS data directory's
 `asciimural/wallpapers` folder (on Linux, `~/.local/share/asciimural/wallpapers`
 by default). If the daemon isn't running, `list` reads the same folder
-directly. Files are listed by path order, with their wallpaper titles and
+directly. Portable mode instead uses the folder described above. Files are listed by path order, with their wallpaper titles and
 paths. Invalid and non-UTF-8 files are skipped with a log warning. The
 library scan is limited to 512 `.asc` files.
 
@@ -192,6 +204,10 @@ the first entry.
 leaves the last shown frame in place and does not change `config.toml`.
 The [IPC protocol](ipc.md) also supports reading and replacing settings and
 subscribing to updates.
+
+If another profile owns the desktop, the daemon exits with status **3** and
+explains the conflict. The app can still browse or import into its own library.
+Quit the owner and then start the other profile; there is no takeover.
 
 ## Logs
 

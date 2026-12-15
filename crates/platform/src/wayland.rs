@@ -95,11 +95,32 @@ const COST_WINDOW: Duration = Duration::from_secs(3);
 /// CPU; the GPU device closes when no screen uses it.
 const GPU_IDLE: Duration = Duration::from_secs(30);
 
+mod ownership;
+
+pub(crate) struct Desktop {
+    conn: Connection,
+    _reservation: std::fs::File,
+}
+
+impl Desktop {
+    pub(crate) fn reserve() -> Result<Self, Error> {
+        let conn = Connection::connect_to_env()
+            .map_err(|e| Error::Failed(format!("can't reach the Wayland compositor: {e}")))?;
+        let reservation = ownership::reserve(&conn)?;
+        Ok(Self {
+            conn,
+            _reservation: reservation,
+        })
+    }
+
+    pub(crate) fn run(&self, host: Box<dyn Host>) -> Result<(), Error> {
+        run(self.conn.clone(), host)
+    }
+}
+
 /// Runs the wallpaper until the compositor goes away.
-pub fn run(host: Box<dyn Host>) -> Result<(), Error> {
+fn run(conn: Connection, host: Box<dyn Host>) -> Result<(), Error> {
     let failed = |what: &str, e: &dyn std::fmt::Display| Error::Failed(format!("{what}: {e}"));
-    let conn = Connection::connect_to_env()
-        .map_err(|e| failed("can't reach the Wayland compositor", &e))?;
     let (globals, queue) =
         registry_queue_init::<State>(&conn).map_err(|e| failed("Wayland registry", &e))?;
     let qh = queue.handle();

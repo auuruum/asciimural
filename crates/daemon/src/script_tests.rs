@@ -74,6 +74,7 @@ fn with_screens(dir: &Path, config: Config, ids: std::ops::RangeInclusive<Screen
     let mut daemon = Daemon::new(
         settings,
         dir.join("wallpapers"),
+        Endpoint::in_directory(dir.join("ipc")).unwrap(),
         Arc::new(Live::new()),
         work,
         inbox,

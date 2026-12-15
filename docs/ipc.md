@@ -22,10 +22,16 @@ writes settings; closing a client never stops the wallpaper.
   closes or the daemon restarts. Nothing writes it later, so a window opened
   after that one exits isn't closed by it. Only a new window that acquires
   `app.lock` clears the file; an entry that isn't a file is ignored.
-- Tests can set `ASCIIMURAL_RUNTIME_DIR` to the same **absolute, private**
-  scratch path for clients and daemon. Use `daemon --config` with a scratch
-  config too. This changes the IPC endpoint, not the desktop backend; it
-  does **not** make a second wallpaper safe on the same display.
+- These are the installed endpoints. A portable copy uses a separate
+  private runtime directory under the OS runtime location, keyed to its
+  executable directory. The state that travels with the copy is in its
+  own `data/` folder; socket and app lock paths need not travel with it.
+- For tests set `ASCIIMURAL_RUNTIME_DIR` to the same **absolute** scratch
+  path for clients and daemon. Installed mode uses it directly; portable
+  mode derives a private sibling from the override and the copy's path.
+  If a Unix socket path would be too long, the same portable key selects a
+  short private directory under `/tmp` instead. Use `daemon --config` with
+  a scratch config too. The IPC override does not bypass desktop ownership.
 - Each message is one UTF-8 JSON object, terminated by LF (CRLF is accepted).
   A line is at most 1 MiB, excluding LF. Requests carry a `version`, an
   unsigned 64-bit `id`, and a `request` string. Every reply carries the
