@@ -21,6 +21,10 @@ pub struct Report {
 }
 
 impl Report {
+    pub fn platform(&self) -> (&'static str, &'static str) {
+        (self.os, self.arch)
+    }
+
     pub fn checks(&self) -> &[Check] {
         &self.checks
     }
@@ -65,6 +69,19 @@ pub enum State {
     Unavailable,
 }
 
+impl fmt::Display for State {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Ok => "ok",
+            Self::Missing => "missing",
+            Self::Offline => "offline",
+            Self::Invalid => "invalid",
+            Self::Incompatible => "incompatible",
+            Self::Unavailable => "unavailable",
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
@@ -86,8 +103,13 @@ impl fmt::Display for Severity {
 /// Inspect the selected profile on a worker, with Tokio I/O and time enabled.
 /// Local file inspection is synchronous. Nothing prepares or starts a profile.
 pub async fn collect() -> Report {
-    let checks = match Profile::current() {
-        Ok(profile) => vec![
+    collect_profile(Profile::current().ok().as_ref()).await
+}
+
+/// Check a profile the caller has already selected, without opening it for writing.
+pub async fn collect_profile(profile: Option<&Profile>) -> Report {
+    let checks = match profile {
+        Some(profile) => vec![
             check(
                 "profile",
                 State::Ok,
@@ -103,7 +125,7 @@ pub async fn collect() -> Report {
             library(profile.library()),
             ipc(profile.endpoint()).await,
         ],
-        Err(_) => vec![
+        None => vec![
             check(
                 "profile",
                 State::Unavailable,

@@ -13,6 +13,9 @@ asciimural-cli.workspace = true
 
 [dev-dependencies]
 asciimural-ipc.workspace = true
+asciimural-ui.workspace = true
+egui.workspace = true
+egui_kittest.workspace = true
 png.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

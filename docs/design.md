@@ -260,8 +260,20 @@ fonts.
        what differs from `[screens.default]` to `[screens."<screen>"]`
 4. **Settings**:
    - a centered column, max width 780
-   - "Settings" title, then the subtitle "Changes apply instantly. The daemon
-     never restarts."
+   - "Settings" title with a right-aligned ghost "Run diagnostics" button,
+     then the subtitle "Changes apply instantly. The daemon never restarts."
+   - Diagnostics stays available offline and with broken settings. Run it on
+     demand, off the UI thread, and show progress while collecting. Show the
+     shared doctor results in a `surface-1` card below the subtitle and settings
+     warning: OS and architecture, check states (including unavailable), and
+     wrapping summaries and next steps. Use mono captions for check IDs and
+     states, `error` for errors, and neutral text for other results.
+   - The report card has explicit "Copy report" and "Export report" ghost
+     buttons and can be closed. Both actions use the same sanitized text as
+     `doctor`; never include UI warnings or the displayed config path. Export
+     asks for a full destination file path in a styled dialog, with Cancel and
+     an explicit Save. Don't overwrite a file. Show success or a useful error
+     without discarding the report.
    - sections:
      - PLAYBACK: pause behind fullscreen apps, save battery, frame rate cap
        (30/60/120/144)
@@ -309,7 +321,7 @@ fonts.
   0% CPU with egui, and it must stay that way.
 - Only previews that are on screen are rendered.
 - Every change in the app is sent to the daemon immediately and saved to the
-  config. There is no Save button anywhere, with one exception: Customize's
+  config. No Save button is needed for settings; Customize has its own
   "Apply to <screen>". Settings in `config.toml` belong to screens, not to
   wallpapers, and Customize can edit a wallpaper that no screen shows yet,
   so its controls change the preview until Apply puts them on the screen.
@@ -322,7 +334,8 @@ fonts.
   wrapping error strip below the header without hiding the library or previews.
   A desktop ownership conflict explains that the other profile must quit first.
   Clear the strip on retry or successful connection.
-- No modal dialogs except to confirm deleting a wallpaper.
+- No modal dialogs except to confirm deleting a wallpaper or choose the
+  file destination for a diagnostics export.
 - No animations longer than 150ms. Selection and hover changes are instant
   or 100ms fades.
 - Keyboard:
