@@ -152,6 +152,36 @@ fn library() {
 }
 
 #[test]
+fn offline_library_previews_imported_wallpapers_without_selecting_them_for_playback() {
+    let _gpu = gpu();
+    let mut a = app();
+    a.remote.link = asciimural_ui::Link::Down("not running".into());
+    a.remote.status.screens.clear();
+    let text = include_str!("../../../examples/moon.asc").replace("Moon", "Imported Moon");
+    // Stable across OSes; this is a fixed library entry, not a path we open.
+    let spec = "portable library/月 moon.asc";
+    a.remote.library.insert(
+        0,
+        Entry::new(
+            spec.into(),
+            false,
+            asciimural_core::Wallpaper::parse(&text).unwrap().wallpaper,
+        ),
+    );
+    let settings = a.remote.settings.clone();
+    let mut h = harness(a);
+    h.run();
+    h.get_by_role_and_label(Role::ListItem, "Imported Moon")
+        .click();
+    h.run();
+    assert_eq!(h.state().selected.as_deref(), Some(spec));
+    assert!(h.state().remote.sent.is_empty());
+    assert_eq!(h.state().remote.settings, settings);
+    h.get_by_role_and_label(Role::Button, "Start");
+    snapshot(&mut h, "offline_imported_library");
+}
+
+#[test]
 fn desktop_ownership_conflict_keeps_the_library_available() {
     let _gpu = gpu();
     let mut a = app();
