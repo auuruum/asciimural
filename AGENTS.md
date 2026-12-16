@@ -126,7 +126,9 @@ vocabulary and ADR conventions.
 - **Keyboard input stays off by default and focus-gated**: only when the
   wallpaper declares `keyboard`, the user enabled it globally and for that
   wallpaper, and the bare desktop has focus. Keys typed in other apps are
-  never read.
+  never read. Windows does not acquire wallpaper keystrokes at all. Its mouse
+  hook must always call the next hook; keep cross-process accessibility and
+  renderer work off the hook thread. See `docs/testing/windows-input.md`.
 - Scripts run sandboxed (no WASI, host API only, memory and time limits). A bad
   script is replaced by an error wallpaper; the daemon never crashes.
 - **Never take screenshots of the user's screen.** Render offscreen instead

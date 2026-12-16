@@ -5,6 +5,7 @@ mod displays;
 
 use std::cell::Cell;
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SESSION, WTSActive, WTSConnectState, WTSFreeMemory,
+    WTSQuerySessionInformationW, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -25,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
 use super::super::layout::{self, Kind, Slot, Window};
-use super::{DisplayPath, Event, Outputs, Pump, recovery::Retry};
+use super::{DisplayPath, Event, Outputs, Pump, pointer, recovery::Retry};
 use crate::Area;
 
 const LOST: &str =
@@ -193,6 +195,19 @@ impl Explorer {
     }
 }
 
+/// Read-only input probe: no WorkerW creation or wallpaper attachment.
+#[cfg(test)]
+pub(super) fn probe_icons() -> Result<(u32, usize, usize)> {
+    let explorer = Explorer::find()?;
+    let tree = explorer.tree(null_mut())?;
+    let mut icons = tree.iter().filter(|w| w.2 == Kind::Icons);
+    let &(icons_hwnd, host, _) = icons.next().ok_or(LOST)?;
+    if icons.next().is_some() {
+        return Err(LOST);
+    }
+    Ok((explorer.pid, icons_hwnd, host))
+}
+
 thread_local! {
     static RESCAN: Cell<bool> = const { Cell::new(false) };
     static RECHECK: Cell<bool> = const { Cell::new(false) };
@@ -201,11 +216,25 @@ thread_local! {
     static WAITING_FOR_SLOT: Cell<bool> = const { Cell::new(false) };
     static SLOT_SHOWN: Cell<bool> = const { Cell::new(false) };
     static SURFACE_TOKEN: Cell<isize> = const { Cell::new(0) };
+    static LOCKED: Cell<bool> = const { Cell::new(false) };
+    static SLEEPING: Cell<bool> = const { Cell::new(false) };
 }
 
 // A hidden top-level window receives broadcasts even with no wallpaper
 // children or tray. Keep the callback nonblocking; rescan on the pump.
 unsafe extern "system" fn listen(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_WTSSESSION_CHANGE {
+        match wp as u32 {
+            WTS_SESSION_LOCK | WTS_SESSION_UNLOCK => LOCKED.set(wp as u32 == WTS_SESSION_LOCK),
+            _ => (),
+        }
+    }
+    if msg == WM_POWERBROADCAST {
+        match wp as u32 {
+            PBT_APMSUSPEND | PBT_APMRESUMEAUTOMATIC => SLEEPING.set(wp as u32 == PBT_APMSUSPEND),
+            _ => (),
+        }
+    }
     if msg == TASKBAR_CREATED.get() && msg != 0
         || matches!(
             msg,
@@ -214,9 +243,15 @@ unsafe extern "system" fn listen(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         || msg == WM_WTSSESSION_CHANGE
             && matches!(
                 wp as u32,
-                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT
+                WTS_SESSION_LOCK
+                    | WTS_SESSION_UNLOCK
+                    | WTS_CONSOLE_CONNECT
+                    | WTS_REMOTE_CONNECT
+                    | WTS_CONSOLE_DISCONNECT
+                    | WTS_REMOTE_DISCONNECT
+                    | WTS_SESSION_LOGOFF
             )
-        || msg == WM_POWERBROADCAST && wp as u32 == PBT_APMRESUMEAUTOMATIC
+        || msg == WM_POWERBROADCAST && matches!(wp as u32, PBT_APMSUSPEND | PBT_APMRESUMEAUTOMATIC)
     {
         RECHECK.set(true);
         RESCAN.set(true);
@@ -374,6 +409,33 @@ impl Listener {
             self.2 =
                 unsafe { WTSRegisterSessionNotification(self.0, NOTIFY_FOR_THIS_SESSION) } != 0;
         }
+    }
+}
+
+fn active_session(listener: &Listener) -> bool {
+    if !listener.2 || LOCKED.get() || SLEEPING.get() {
+        return false;
+    }
+    // SAFETY: WTS allocates the response. Read only the documented session
+    // connection-state enum (no usernames or other session metadata).
+    unsafe {
+        let mut data = null_mut();
+        let mut size = 0;
+        if WTSQuerySessionInformationW(
+            null_mut(),
+            WTS_CURRENT_SESSION,
+            WTSConnectState,
+            &mut data,
+            &mut size,
+        ) == 0
+        {
+            return false;
+        }
+        let active = !data.is_null()
+            && size as usize == size_of::<i32>()
+            && data.cast::<i32>().read() == WTSActive;
+        WTSFreeMemory(data.cast());
+        active
     }
 }
 
@@ -660,7 +722,7 @@ fn reconcile(
     outputs: &mut Outputs<Surface>,
     watch: &mut ShellWatch,
     events: &Sender<Event>,
-) -> Result<Slot> {
+) -> Result<(Explorer, Slot)> {
     WAITING_FOR_SLOT.set(true);
     let explorer = Explorer::find()?;
     watch.bind(explorer, None);
@@ -684,7 +746,7 @@ fn reconcile(
             surface.place(pixels)
         },
     )?;
-    Ok(slot)
+    Ok((explorer, slot))
 }
 
 fn report_problem(
@@ -701,7 +763,7 @@ fn report_problem(
     Ok(())
 }
 
-pub(super) fn run(events: &Sender<Event>) -> Result<()> {
+pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<()> {
     // SAFETY: this dedicated thread creates and pumps all of its own HWNDs.
     let thread_id = unsafe {
         if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null() {
@@ -719,6 +781,7 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
         GetCurrentThreadId()
     };
     let mut listener = Listener::new()?;
+    pointer::win32::start(Arc::clone(&input));
     let mut watch = ShellWatch::default();
     let mut outputs = Outputs::<Surface>::default();
     let (send, frames) = mpsc::channel();
@@ -751,6 +814,7 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
         }
         let now = Instant::now();
         if RESCAN.replace(false) {
+            input.unavailable();
             retry.request(now + Duration::from_millis(150));
         }
         if SLOT_SHOWN.replace(false)
@@ -771,10 +835,13 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
                 let old = surface.slot;
                 match surface.verify() {
                     Ok(()) if surface.slot != old => {
-                        watch.bind(surface.explorer, Some(surface.slot))
+                        input.unavailable();
+                        watch.bind(surface.explorer, Some(surface.slot));
+                        retry.request(now);
                     }
                     Ok(()) => (),
                     Err(reason) => {
+                        input.unavailable();
                         view.detach(events)?;
                         report_problem(events, &mut problem, reason)?;
                         retry.request(now);
@@ -789,7 +856,27 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
         {
             listener.subscribe_session();
             match reconcile(&mut outputs, &mut watch, events) {
-                Ok(slot) => {
+                Ok((explorer, slot)) => {
+                    if active_session(&listener) {
+                        let [_, icons, worker] = slot.watched();
+                        // SAFETY: use the verified DefView's top-level host,
+                        // distinct from the classic wallpaper WorkerW.
+                        let host = unsafe { GetAncestor(icons as HWND, GA_ROOT) } as usize;
+                        if host != 0 {
+                            input.desktop(
+                                explorer.pid,
+                                icons,
+                                host,
+                                worker,
+                                outputs
+                                    .views
+                                    .iter()
+                                    .filter(|(_, view)| view.surface.is_some())
+                                    .map(|(&id, view)| (id, view.pixels))
+                                    .collect(),
+                            );
+                        }
+                    }
                     retry.succeeded(|id| outputs.views.contains_key(&id));
                     let raised = slot.after != 0;
                     if problem.is_some() || last_layout != Some(raised) {
@@ -827,6 +914,7 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
                         let presented = match view.present(&frame, Surface::present) {
                             Ok(presented) => presented,
                             Err(reason) => {
+                                input.unavailable();
                                 view.detach(events)?;
                                 report_problem(events, &mut problem, reason)?;
                                 retry.presentation_failed(frame.id, Instant::now());

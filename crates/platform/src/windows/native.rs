@@ -1,6 +1,7 @@
 //! Keep cross-process window operations off the Host thread. Even creating a
 //! child can wait on Explorer. At most one canvas per output is in flight.
 
+mod pointer;
 mod recovery;
 #[cfg(windows)]
 mod shell;
@@ -9,6 +10,8 @@ mod tests;
 mod topology;
 
 use std::collections::BTreeMap;
+#[cfg(windows)]
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 #[cfg(windows)]
 use std::thread;
@@ -23,6 +26,7 @@ use topology::{DisplayPath, Outputs};
 
 enum Event {
     Wake,
+    Mouse,
     Ready(Pump),
     Screen(Screen),
     Removed(ScreenId),
@@ -156,11 +160,13 @@ pub fn run(mut host: Box<dyn Host>) -> Result<(), Error> {
     host.started(Waker::new(move || {
         let _ = wake.send(Event::Wake);
     }))?;
+    let input = Arc::new(pointer::Input::new(host.mouse_mode(), send.clone()));
+    let shell_input = Arc::clone(&input);
     let (finished, stopped) = mpsc::channel();
     let worker = thread::Builder::new()
         .name("Explorer wallpaper".into())
         .spawn(move || {
-            let result = shell::run(&send);
+            let result = shell::run(&send, shell_input);
             let _ = finished.send(());
             let _ = send.send(match result {
                 Ok(()) => Event::Quit,
@@ -168,7 +174,8 @@ pub fn run(mut host: Box<dyn Host>) -> Result<(), Error> {
             });
         })
         .map_err(|e| Error::Failed(format!("can't start desktop thread: {e}")))?;
-    serve(&mut *host, events);
+    serve_with_input(&mut *host, events, Some(&input));
+    input.stop();
     // Never hold shutdown hostage to a hung shell. Windows destroys the
     // thread's windows on process exit even if it can't pump messages.
     if stopped.recv_timeout(Duration::from_millis(250)).is_ok() {
@@ -177,7 +184,17 @@ pub fn run(mut host: Box<dyn Host>) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(test)]
 fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
+    serve_with_input(host, events, None);
+}
+
+fn serve_with_input(
+    host: &mut dyn Host,
+    events: mpsc::Receiver<Event>,
+    input: Option<&pointer::Input>,
+) {
+    let mut delivery = pointer::Delivery::default();
     let mut outputs = BTreeMap::<ScreenId, Output>::new();
     let mut renderer = Renderer::new(Font::bundled());
     let mut pump = None;
@@ -219,7 +236,17 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
             },
         };
         match event {
-            Some(Event::Wake) => host.woken(),
+            Some(Event::Wake) => {
+                host.woken();
+                if let Some(input) = input {
+                    input.set_mode(host.mouse_mode());
+                }
+            }
+            Some(Event::Mouse) => {
+                if let Some(input) = input {
+                    input.dispatch(host, &mut delivery);
+                }
+            }
             Some(Event::Ready(worker)) => pump = Some(worker),
             Some(Event::Screen(screen)) => {
                 probe_deadline = None;
@@ -307,6 +334,10 @@ fn serve(host: &mut dyn Host, events: mpsc::Receiver<Event>) {
                 host.desktop_error(problem);
             }
             Some(Event::Failed(message)) => {
+                delivery.leave(&mut |id, event| host.pointer(id, event, Instant::now()));
+                if let Some(input) = input {
+                    input.stop();
+                }
                 for id in outputs.keys() {
                     host.screen_removed(*id);
                 }

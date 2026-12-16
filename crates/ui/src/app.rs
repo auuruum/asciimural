@@ -30,6 +30,9 @@ pub enum Filter {
     Shader,
 }
 
+pub(crate) const WINDOWS_KEYBOARD_HINT: &str =
+    "Windows never sends keys to wallpapers. Saved permissions are kept.";
+
 pub struct App {
     pub remote: Remote,
     pub previews: Previews,
@@ -46,6 +49,8 @@ pub struct App {
     pub autostart: bool,
     /// Whether login startup can currently be changed safely.
     pub autostart_supported: bool,
+    /// Show the Windows-specific input controls (also set by fixed-state tests).
+    pub windows_input: bool,
     pub autostart_hint: Option<&'static str>,
     /// A native login read/write failure, independent of daemon/config errors.
     pub autostart_error: Option<String>,
@@ -83,6 +88,7 @@ impl App {
             screen: None,
             autostart: installed && crate::autostart::enabled(),
             autostart_supported: installed && crate::autostart::supported(),
+            windows_input: cfg!(windows),
             autostart_hint: if installed {
                 crate::autostart::hint()
             } else {

@@ -178,6 +178,24 @@ fn toml_path(path: &str) -> String {
     format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_ignores_imported_keyboard_permissions_even_for_an_opted_in_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = fixture(dir.path(), "opts-in", COUNT_FRAMES, vec![Input::Keyboard]);
+    let spec_toml = toml_path(&spec);
+    let settings = format!(
+        "[screens.default]\nwallpaper = {spec_toml}\n[keyboard]\nenabled = true\nallow = [{spec_toml}]\n"
+    );
+    let mut daemon = with_screens(dir.path(), Config::parse(&settings).unwrap().config, 1..=1);
+    assert!(daemon.config.keyboard.allows(&spec));
+    assert!(!daemon.wants_keyboard(1));
+    daemon.keyboard(1, KeyboardEvent::Down(Key::Char('x')));
+    daemon.keyboard(1, KeyboardEvent::Text('x'));
+    assert_eq!(draw(&mut daemon, 1, Instant::now())[2], 1);
+    assert!(daemon.config.keyboard.allows(&spec));
+}
+
 #[test]
 fn script_input_needs_the_header_and_keyboard_permissions() {
     let dir = tempfile::tempdir().unwrap();
@@ -206,10 +224,13 @@ fn script_input_needs_the_header_and_keyboard_permissions() {
     assert_eq!(draw(&mut daemon, 1, now)[2], 1, "disabled globally");
     let now = now + Duration::from_secs(1);
     daemon.config.keyboard.enabled = true;
-    assert!(daemon.wants_keyboard(1));
+    assert_eq!(daemon.wants_keyboard(1), !cfg!(windows));
     assert!(!daemon.wants_keyboard(2));
     daemon.keyboard(1, KeyboardEvent::Down(Key::Char('x')));
-    assert_eq!(draw(&mut daemon, 1, now)[2], 7, "6 = ABI key down");
+    assert_eq!(
+        draw(&mut daemon, 1, now)[2],
+        if cfg!(windows) { 2 } else { 7 }
+    );
     daemon.keyboard(2, KeyboardEvent::Down(Key::Char('x')));
     assert_eq!(draw(&mut daemon, 2, now)[2], 1, "no keyboard declaration");
     let now = now + Duration::from_secs(1);
