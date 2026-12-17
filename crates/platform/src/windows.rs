@@ -4,6 +4,8 @@ mod layout;
 
 mod native;
 #[cfg(windows)]
+pub(crate) use native::diagnose_desktop;
+#[cfg(windows)]
 pub use native::run;
 
 #[cfg(windows)]

@@ -31,6 +31,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    #[command(hide = true)]
+    NativeDoctor { probe: String },
     /// Run the wallpaper in the background (started at login).
     Daemon {
         /// Settings file to use instead of the default one.
@@ -345,6 +347,12 @@ pub fn main() -> ExitCode {
             force,
         }) => remote::run_set(wallpaper, screen, force),
         Some(Command::Doctor { json }) => return doctor::run(json),
+        Some(Command::NativeDoctor { probe }) => {
+            return match asciimural_daemon::doctor::run_native_probe(&probe) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
         Some(Command::Path { action }) => path::run(action.unwrap_or(PathAction::Status)),
         Some(Command::Resources { watch, json }) => resources::run(watch, json),
         Some(Command::Check {

@@ -192,12 +192,12 @@ impl Drop for Notifications {
     }
 }
 
-struct Snapshot {
-    locked: bool,
-    disconnected: bool,
+pub(super) struct Snapshot {
+    pub(super) locked: bool,
+    pub(super) disconnected: bool,
 }
 
-fn query() -> Option<Snapshot> {
+pub(super) fn query() -> Option<Snapshot> {
     let mut buffer = null_mut();
     let mut bytes = 0;
     // SAFETY: WTS allocates the requested structure. Check its size and

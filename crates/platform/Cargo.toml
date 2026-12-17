@@ -16,21 +16,20 @@ asciimural-core.workspace = true
 asciimural-sdk.workspace = true
 asciimural-shader.workspace = true
 log.workspace = true
+serde.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
 
 [dev-dependencies]
-wgpu.workspace = true
 sha2.workspace = true
 asciimural-render-cpu.workspace = true
 tempfile.workspace = true
-pollster.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 sha2.workspace = true
 asciimural-render-cpu.workspace = true
 asciimural-render-gpu.workspace = true
-pollster.workspace = true
 raw-window-handle.workspace = true
-wgpu.workspace = true
 windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_System_Com", "Win32_UI_Accessibility"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Devices_Display",
@@ -60,22 +59,22 @@ windows = { version = "0.62", features = ["Win32_Graphics_Direct3D12"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGSession", "CGDirectDisplay", "CGError"] }
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 serde_json.workspace = true
+directories.workspace = true
 smithay-client-toolkit = { workspace = true, features = ["xkbcommon"] }
 asciimural-render-cpu.workspace = true
 asciimural-render-gpu.workspace = true
-pollster.workspace = true
 raw-window-handle.workspace = true
-wgpu.workspace = true
 wayland-client = { workspace = true, features = ["system", "dlopen"] }
 wayland-protocols-wlr.workspace = true
 xkbcommon.workspace = true
+x11rb = { version = "0.13", features = ["randr"] }
 tokio = { workspace = true, features = ["rt"] }
 zbus.workspace = true

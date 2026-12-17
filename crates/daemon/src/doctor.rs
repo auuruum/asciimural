@@ -6,11 +6,14 @@ use std::path::Path;
 use std::time::Duration;
 use std::{fmt, fs, io};
 
-use asciimural_core::Config;
+use asciimural_core::{Config, config::GpuPreference};
 use asciimural_ipc::{
     Client, ClientError, Endpoint, ErrorCode, Failure, Profile, Request, Response,
 };
 use serde::Serialize;
+
+mod native;
+pub use native::run_native_probe;
 
 #[derive(Debug, Serialize)]
 pub struct Report {
@@ -18,6 +21,8 @@ pub struct Report {
     os: &'static str,
     arch: &'static str,
     checks: Vec<Check>,
+    #[serde(skip)]
+    native_start: usize,
 }
 
 impl Report {
@@ -27,6 +32,14 @@ impl Report {
 
     pub fn checks(&self) -> &[Check] {
         &self.checks
+    }
+
+    pub fn profile_checks(&self) -> &[Check] {
+        &self.checks[..self.native_start]
+    }
+
+    pub fn native_checks(&self) -> &[Check] {
+        &self.checks[self.native_start..]
     }
 
     pub fn has_errors(&self) -> bool {
@@ -40,7 +53,11 @@ impl fmt::Display for Report {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "asciimural doctor — {} ({})", self.os, self.arch)?;
         for check in &self.checks {
-            writeln!(out, "[{}] {}: {}", check.severity, check.id, check.summary)?;
+            writeln!(
+                out,
+                "[{}] {}: ({}) {}",
+                check.severity, check.id, check.state, check.summary
+            )?;
             if let Some(suggestion) = check.suggestion {
                 writeln!(out, "  {suggestion}")?;
             }
@@ -67,6 +84,10 @@ pub enum State {
     Invalid,
     Incompatible,
     Unavailable,
+    Unsupported,
+    Failed,
+    TimedOut,
+    Denied,
 }
 
 impl fmt::Display for State {
@@ -78,6 +99,10 @@ impl fmt::Display for State {
             Self::Invalid => "invalid",
             Self::Incompatible => "incompatible",
             Self::Unavailable => "unavailable",
+            Self::Unsupported => "unsupported",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+            Self::Denied => "denied",
         })
     }
 }
@@ -108,43 +133,55 @@ pub async fn collect() -> Report {
 
 /// Check a profile the caller has already selected, without opening it for writing.
 pub async fn collect_profile(profile: Option<&Profile>) -> Report {
-    let checks = match profile {
-        Some(profile) => vec![
-            check(
-                "profile",
-                State::Ok,
-                Severity::Info,
-                if profile.portable() {
-                    "Portable profile selected."
-                } else {
-                    "Installed profile selected."
-                },
-                None,
-            ),
-            config(profile.config()),
-            library(profile.library()),
-            ipc(profile.endpoint()).await,
-        ],
-        None => vec![
-            check(
-                "profile",
-                State::Unavailable,
-                Severity::Error,
-                "Could not locate the profile.",
-                Some(
-                    "Check the executable directory, portable.flag and the absolute runtime directory override, if set.",
+    let (config_check, preferred) = profile
+        .map(|p| config(p.config()))
+        .unwrap_or_else(|| (not_checked("config"), None));
+    let profile_checks = async {
+        match profile {
+            Some(profile) => vec![
+                check(
+                    "profile",
+                    State::Ok,
+                    Severity::Info,
+                    if profile.portable() {
+                        "Portable profile selected."
+                    } else {
+                        "Installed profile selected."
+                    },
+                    None,
                 ),
-            ),
-            not_checked("config"),
-            not_checked("library"),
-            not_checked("ipc"),
-        ],
+                config_check,
+                library(profile.library()),
+                ipc(profile.endpoint()).await,
+            ],
+            None => vec![
+                check(
+                    "profile",
+                    State::Unavailable,
+                    Severity::Error,
+                    "Could not locate the profile.",
+                    Some(
+                        "Check the executable directory, portable.flag and the absolute runtime directory override, if set.",
+                    ),
+                ),
+                config_check,
+                not_checked("library"),
+                not_checked("ipc"),
+            ],
+        }
     };
+    let (mut checks, native) = tokio::join!(
+        profile_checks,
+        native::collect(profile, preferred.as_deref())
+    );
+    let native_start = checks.len();
+    checks.extend(native);
     Report {
         version: 1,
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         checks,
+        native_start,
     }
 }
 
@@ -174,7 +211,7 @@ fn not_checked(id: &'static str) -> Check {
     )
 }
 
-fn config(path: &Path) -> Check {
+fn config(path: &Path) -> (Check, Option<String>) {
     use crate::settings::MAX_SETTINGS;
 
     let read = || -> io::Result<Vec<u8>> {
@@ -188,18 +225,28 @@ fn config(path: &Path) -> Check {
             .read_to_end(&mut bytes)?;
         Ok(bytes)
     };
-    match read() {
-        Ok(bytes)
-            if bytes.len() <= MAX_SETTINGS
-                && std::str::from_utf8(&bytes).is_ok_and(|text| Config::parse(text).is_ok()) =>
-        {
-            check(
-                "config",
-                State::Ok,
-                Severity::Info,
-                "Settings file is valid.",
-                None,
-            )
+    let status = match read() {
+        Ok(bytes) => {
+            let parsed = (bytes.len() <= MAX_SETTINGS)
+                .then(|| std::str::from_utf8(&bytes).ok())
+                .flatten()
+                .and_then(|text| Config::parse(text).ok());
+            return match parsed {
+                Some(settings) => (
+                    check(
+                        "config",
+                        State::Ok,
+                        Severity::Info,
+                        "Settings file is valid.",
+                        None,
+                    ),
+                    match settings.config.gpu {
+                        GpuPreference::Named(name) => Some(name),
+                        _ => None,
+                    },
+                ),
+                None => (invalid_config(), None),
+            };
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => check(
             "config",
@@ -208,7 +255,6 @@ fn config(path: &Path) -> Check {
             "No settings file; defaults apply on first run.",
             Some("No action is needed for a new profile."),
         ),
-        Ok(_) => invalid_config(),
         Err(e) if e.kind() == io::ErrorKind::InvalidData => invalid_config(),
         Err(_) => check(
             "config",
@@ -217,7 +263,8 @@ fn config(path: &Path) -> Check {
             "Could not read the settings file.",
             Some("Check that config.toml and its parent directory are readable."),
         ),
-    }
+    };
+    (status, None)
 }
 
 fn invalid_config() -> Check {

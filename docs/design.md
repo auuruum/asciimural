@@ -288,7 +288,11 @@ fonts.
      shared doctor results in a `surface-1` card below the subtitle and settings
      warning: OS and architecture, check states (including unavailable), and
      wrapping summaries and next steps. Use mono captions for check IDs and
-     states, `error` for errors, and neutral text for other results.
+     states, `error` for errors, and neutral text for other results. Keep the
+     profile and IPC checks visible. A ghost "Show native checks" button
+     reveals the longer desktop, graphics and login results in the same card;
+     collapse them by default for each new report. Copy and export always
+     include all checks, regardless of what is expanded.
    - The report card has explicit "Copy report" and "Export report" ghost
      buttons and can be closed. Both actions use the same sanitized text as
      `doctor`; never include UI warnings or the displayed config path. Export

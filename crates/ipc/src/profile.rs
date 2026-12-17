@@ -7,6 +7,7 @@ use crate::{Endpoint, endpoint};
 
 #[derive(Clone, Debug)]
 pub struct Profile {
+    executable: PathBuf,
     config: PathBuf,
     library: PathBuf,
     portable_data: Option<PathBuf>,
@@ -37,6 +38,7 @@ impl Profile {
                     library: data.join("wallpapers"),
                     endpoint: endpoint::for_profile(Some(&data), override_dir)?,
                     portable_data: Some(data),
+                    executable: exe,
                     cli_path_record: None,
                 })
             }
@@ -49,6 +51,7 @@ impl Profile {
                     config: dirs.config_dir().join("config.toml"),
                     library: dirs.data_dir().join("wallpapers"),
                     portable_data: None,
+                    executable: exe,
                     endpoint: endpoint::for_profile(None, override_dir)?,
                     cli_path_record: Some(dirs.data_dir().join("cli-path.json")),
                 })
@@ -78,6 +81,11 @@ impl Profile {
             "portable data directory {} is not writable: {e}. Move the portable copy to a writable folder.",
             data.display()
         )))
+    }
+
+    /// The executable belonging to this copy.
+    pub fn executable(&self) -> &Path {
+        &self.executable
     }
 
     pub fn config(&self) -> &Path {
