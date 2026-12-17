@@ -17,6 +17,34 @@ fn first_sample_has_no_cpu_rate_but_has_resident_memory() {
     assert_eq!(sample.memory_bytes, Some(4096));
 }
 
+/// A process measures itself everywhere; another one only where the OS
+/// attributes GPU memory to it, and never with this process's numbers.
+#[test]
+fn gpu_memory_belongs_to_the_process_that_was_asked_about() {
+    use asciimural_ipc::VideoState;
+    let own = ProcessMeter::default().sample_own();
+    assert_eq!(own.pid, std::process::id());
+    // No GPU is open in this test process.
+    if cfg!(any(target_os = "linux", windows, target_os = "macos")) {
+        assert_eq!(own.video_driver_bytes, Some(0), "{:?}", own.video);
+    }
+    let gone = ProcessMeter::default().sample(&Process {
+        pid: u32::MAX,
+        started: 1,
+        cpu: Duration::ZERO,
+        memory: 4096,
+    });
+    assert_eq!(gone.video_driver_bytes, None);
+    let state = if cfg!(target_os = "linux") {
+        VideoState::Unavailable
+    } else {
+        VideoState::Unsupported
+    };
+    let video = gone.video.unwrap();
+    assert_eq!(video.state, state);
+    assert!(video.detail.is_some() && video.adapters.is_empty());
+}
+
 #[test]
 fn measured_delta_is_one_core_relative_and_idle_is_zero() {
     let mut meter = ProcessMeter::default();

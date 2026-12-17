@@ -6,6 +6,7 @@ use asciimural_ipc::{
     Client, ClientError, ErrorCode, Event, Lines, MAX_LINE_BYTES, Message, Request, Response,
     ServerFrame, Status, Subscription,
 };
+use asciimural_platform::{AdapterId, GpuBackend, GpuClass};
 use std::{fs, path::Path};
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
@@ -1067,17 +1068,132 @@ async fn desktop_recovery_keeps_pause_and_assignments_on_the_same_ipc_connection
     );
 }
 
+fn gpu(name: &str, backend: GpuBackend, class: GpuClass) -> AdapterId {
+    AdapterId {
+        name: name.into(),
+        backend,
+        class,
+    }
+}
+
+async fn resources(client: &mut Client) -> asciimural_ipc::Resources {
+    match client.request(Request::Resources).await.unwrap() {
+        Response::Resources { resources } => resources,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Two screens on one GPU and one on the software adapter; then the GPU is
+/// lost, screens go, and nothing of them stays.
+#[tokio::test]
+async fn resources_name_each_screens_adapter_and_forget_what_is_gone() {
+    use asciimural_platform::{Drawn, ScreenGpu};
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Desktop::start(dir.path());
+    let mut client = desktop.connect().await;
+    let geforce = || gpu("GeForce", GpuBackend::Dx12, GpuClass::DiscreteGpu);
+    let warp = || gpu("WARP", GpuBackend::Dx12, GpuClass::Cpu);
+    desktop.call(move |host| {
+        for id in [1, 2, 3, 4] {
+            host.screen(&screen(id));
+        }
+        for id in [1, 2] {
+            host.gpu_changed(id, ScreenGpu::Used(geforce()));
+            host.renderer_changed(id, Some(ActiveRenderer::Gpu));
+        }
+        for id in [3, 4] {
+            host.renderer_changed(id, Some(ActiveRenderer::Cpu));
+        }
+        host.adapters(Adapters {
+            gpu: Some(geforce().to_string()),
+            gpu_memory: 5,
+            software: Some(warp()),
+        });
+        for (id, software, video_memory) in [(1, false, 100), (2, false, 30), (3, true, 0)] {
+            let drawn = Drawn {
+                presented: true,
+                software,
+                video_memory,
+                ..Drawn::default()
+            };
+            host.shown(id, Instant::now(), drawn);
+        }
+    });
+    let all = resources(&mut client).await;
+    let adapters: Vec<_> = all
+        .screens
+        .iter()
+        .map(|s| s.adapter.as_ref().map(ToString::to_string))
+        .collect();
+    let on_gpu = Some("GeForce · DirectX 12 · discrete".to_owned());
+    assert_eq!(
+        adapters,
+        [
+            on_gpu.clone(),
+            on_gpu,
+            Some("WARP · DirectX 12 · software".into()),
+            None
+        ]
+    );
+    let adapter = all.screens[0].adapter.as_ref().unwrap();
+    assert_eq!((&*adapter.backend, &*adapter.kind), ("dx12", "discrete"));
+    assert!(all.screens[0].fps > 0.0);
+    assert_eq!(all.video_bytes, 135, "the shared device counts once");
+    let video = all.daemon.video.as_ref().unwrap();
+    assert_eq!(all.daemon.video_driver_bytes, video.local());
+
+    // The GPU is lost. Both screens wait for another path.
+    desktop.call(|host| {
+        for id in [1, 2] {
+            host.gpu_changed(id, ScreenGpu::Unused);
+            host.renderer_changed(id, None);
+        }
+        host.adapters(Adapters::default());
+    });
+    let lost = resources(&mut client).await;
+    assert_eq!((lost.gpu, lost.software, lost.video_bytes), (None, None, 0));
+    for s in &lost.screens {
+        assert_eq!((&s.adapter, s.video_bytes), (&None, 0), "{}", s.name);
+    }
+    assert_eq!(lost.screens[0].fps, 0.0);
+
+    // An unplugged screen takes its numbers along, and a late report about
+    // it doesn't bring them back.
+    desktop.call(move |host| {
+        host.gpu_changed(1, ScreenGpu::Used(geforce()));
+        host.renderer_changed(1, Some(ActiveRenderer::Gpu));
+        host.screen_removed(1);
+        host.gpu_changed(1, ScreenGpu::Used(geforce()));
+        host.shown(
+            1,
+            Instant::now(),
+            Drawn {
+                presented: true,
+                video_memory: 100,
+                ..Drawn::default()
+            },
+        );
+        host.screen(&screen(1));
+        host.renderer_changed(1, Some(ActiveRenderer::Gpu));
+    });
+    let back = resources(&mut client).await;
+    let first = back.screens.iter().find(|s| s.id == 1).unwrap();
+    assert_eq!((&first.adapter, first.video_bytes), (&None, 0));
+    assert_eq!(first.video_estimate(), None, "unknown until it draws");
+}
+
 #[tokio::test]
 async fn the_gpu_setting_reaches_the_host_and_status_says_what_really_runs() {
     use asciimural_platform::{GpuPreference, ScreenGpu};
+    let iris = || ScreenGpu::Used(gpu("Iris", GpuBackend::Vulkan, GpuClass::IntegratedGpu));
     let dir = tempfile::tempdir().unwrap();
     let desktop = Desktop::start(dir.path());
     let (_, mut sub) = desktop.connect().await.subscribe().await.unwrap();
     let mut client = desktop.connect().await;
-    desktop.call(|host| {
+    desktop.call(move |host| {
         assert_eq!(*host.gpu_preference(), GpuPreference::Auto);
         host.screen(&screen(1));
-        host.gpu_changed(1, ScreenGpu::Used("Iris (Vulkan, IntegratedGpu)".into()));
+        host.gpu_changed(1, iris());
         host.renderer_changed(1, Some(ActiveRenderer::Gpu));
     });
     let current = status(&mut client).await;

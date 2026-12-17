@@ -141,12 +141,49 @@ fn software(found: &[(wgpu::AdapterInfo, bool)]) -> Result<Vec<usize>, OpenError
     Err(OpenError::NoSoftware(install_hint()))
 }
 
-/// "Name (Backend, class)", for logs and reports.
-pub(crate) fn describe(info: &wgpu::AdapterInfo) -> String {
-    match info.device_type {
-        wgpu::DeviceType::Cpu => format!("{} ({:?}, software)", info.name, info.backend),
-        class => format!("{} ({:?}, {class:?})", info.name, info.backend),
+/// The adapter that really runs something, for logs and reports. Displays as
+/// "Name (Backend, class)".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterId {
+    pub name: String,
+    pub backend: wgpu::Backend,
+    pub class: wgpu::DeviceType,
+}
+
+impl AdapterId {
+    /// A stable name of the class, for machines.
+    pub fn kind(&self) -> &'static str {
+        match self.class {
+            wgpu::DeviceType::IntegratedGpu => "integrated",
+            wgpu::DeviceType::DiscreteGpu => "discrete",
+            wgpu::DeviceType::VirtualGpu => "virtual",
+            wgpu::DeviceType::Cpu => "software",
+            wgpu::DeviceType::Other => "other",
+        }
     }
+}
+
+impl From<&wgpu::AdapterInfo> for AdapterId {
+    fn from(info: &wgpu::AdapterInfo) -> AdapterId {
+        AdapterId {
+            name: info.name.clone(),
+            backend: info.backend,
+            class: info.device_type,
+        }
+    }
+}
+
+impl fmt::Display for AdapterId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.class {
+            wgpu::DeviceType::Cpu => write!(f, "{} ({:?}, software)", self.name, self.backend),
+            class => write!(f, "{} ({:?}, {class:?})", self.name, self.backend),
+        }
+    }
+}
+
+pub(crate) fn describe(info: &wgpu::AdapterInfo) -> String {
+    AdapterId::from(info).to_string()
 }
 
 /// What to install for a software adapter on this system.

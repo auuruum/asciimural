@@ -261,8 +261,128 @@ pub struct ProcessUsage {
     pub cpu_percent: Option<f64>,
     /// Resident memory in bytes, or unavailable.
     pub memory_bytes: Option<u64>,
-    /// Video memory the driver reports for the process, when it does.
+    /// Local video memory the driver reports for the process, on all
+    /// adapters: the sum of `video.adapters[].local`. Zero is measured;
+    /// `null` means that any part of it is unknown.
     pub video_driver_bytes: Option<u64>,
+    /// The same measurement in detail. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoMemory>,
+}
+
+/// What the OS or the driver counts as one process's video memory. Never an
+/// estimate.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VideoMemory {
+    pub state: VideoState,
+    /// Why there is no measurement, for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The adapters the process holds memory on, each once. Empty with
+    /// `measured`: it holds none.
+    #[serde(default)]
+    pub adapters: Vec<AdapterMemory>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoState {
+    Measured,
+    /// This can't be measured from here, now or later.
+    Unsupported,
+    /// Measuring failed this time, or the driver lacks the counter.
+    #[default]
+    Unavailable,
+}
+
+/// One process on one adapter, shared by all its devices and screens there.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdapterMemory {
+    /// Tells adapters of the same name apart until the computer restarts.
+    pub id: String,
+    pub name: String,
+    /// The counter: `dxgi`, `drm`, `nvml` or `metal`.
+    pub source: String,
+    /// The adapter's own memory, or system memory on one without any;
+    /// `null` when the counter is missing.
+    pub local: Option<MemorySegment>,
+    /// System memory it uses besides that; `null` when the counter is missing.
+    pub non_local: Option<MemorySegment>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemorySegment {
+    pub used_bytes: u64,
+    /// What the OS lets the process use at the moment, when it says.
+    pub budget_bytes: Option<u64>,
+}
+
+impl VideoMemory {
+    fn total(&self, segment: impl Fn(&AdapterMemory) -> Option<MemorySegment>) -> Option<u64> {
+        if self.state != VideoState::Measured {
+            return None;
+        }
+        self.adapters
+            .iter()
+            .try_fold(0, |sum, a| Some(sum + segment(a)?.used_bytes))
+    }
+
+    /// Local memory on all adapters, `None` if any of it is unknown.
+    pub fn local(&self) -> Option<u64> {
+        self.total(|a| a.local)
+    }
+
+    /// Non-local memory on all adapters, `None` if any of it is unknown.
+    pub fn non_local(&self) -> Option<u64> {
+        self.total(|a| a.non_local)
+    }
+}
+
+impl std::fmt::Display for AdapterMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mib = |bytes: u64| format!("{:.0}", bytes as f64 / 1_048_576.0);
+        write!(f, "{}: ", self.name)?;
+        for (i, (kind, segment)) in [("local", self.local), ("non-local", self.non_local)]
+            .into_iter()
+            .enumerate()
+        {
+            if i > 0 {
+                f.write_str(" · ")?;
+            }
+            match segment {
+                Some(MemorySegment {
+                    used_bytes,
+                    budget_bytes: Some(budget),
+                }) => write!(f, "{} of {} MiB {kind}", mib(used_bytes), mib(budget))?,
+                Some(s) => write!(f, "{} MiB {kind}", mib(s.used_bytes))?,
+                None => write!(f, "{kind} not reported")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The adapter that really draws a screen.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScreenAdapter {
+    pub name: String,
+    /// `dx12`, `vulkan`, `metal` or `gl`.
+    pub backend: String,
+    /// `integrated`, `discrete`, `virtual`, `software` or `other`.
+    pub kind: String,
+}
+
+impl std::fmt::Display for ScreenAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let backend = match self.backend.as_str() {
+            "dx12" => "DirectX 12",
+            "vulkan" => "Vulkan",
+            "metal" => "Metal",
+            "gl" => "OpenGL",
+            other => other,
+        };
+        write!(f, "{} · {backend} · {}", self.name, self.kind)
+    }
 }
 
 /// What one screen costs.
@@ -272,6 +392,11 @@ pub struct ScreenUsage {
     pub name: String,
     pub wallpaper: Option<WallpaperStatus>,
     pub renderer: Option<Renderer>,
+    /// The adapter that draws it now: the GPU, or the software adapter for a
+    /// shader on the CPU. Absent when the CPU draws without one, while no
+    /// path is selected, and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<ScreenAdapter>,
     /// A shader on the software adapter.
     pub software: bool,
     /// Frames per second it aims for, and what it draws.
@@ -282,9 +407,21 @@ pub struct ScreenUsage {
     /// Average CPU and GPU time per drawn frame, in milliseconds.
     pub frame_cpu_ms: f64,
     pub frame_gpu_ms: Option<f64>,
-    /// Video memory asciimural holds for this screen, in bytes.
+    /// Video memory asciimural holds for this screen, in bytes. An estimate.
     pub video_bytes: u64,
     pub heavy: Option<Heavy>,
+}
+
+impl ScreenUsage {
+    /// [`Self::video_bytes`] once the screen has drawn on the path it is on:
+    /// a screen on the GPU never really holds nothing.
+    pub fn video_estimate(&self) -> Option<u64> {
+        match self.renderer {
+            Some(Renderer::Gpu) => Some(self.video_bytes).filter(|&n| n > 0),
+            Some(Renderer::Cpu) => Some(self.video_bytes),
+            None => None,
+        }
+    }
 }
 
 /// The `resources` response.
@@ -295,7 +432,8 @@ pub struct Resources {
     pub gpu: Option<String>,
     /// The software adapter in use, if a shader runs on the CPU.
     pub software: Option<String>,
-    /// Video memory asciimural holds (screens plus the glyph atlas).
+    /// Video memory asciimural holds (screens plus the glyph atlas). An
+    /// estimate, part of what `daemon` measures: never add the two.
     pub video_bytes: u64,
     pub screens: Vec<ScreenUsage>,
 }

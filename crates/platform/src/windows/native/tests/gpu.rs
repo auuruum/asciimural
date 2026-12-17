@@ -1,7 +1,7 @@
 //! The GPU presentation path through the same Host loop, with a fake
 //! device backend and a simulated shell thread.
 
-use asciimural_shader::{Kinds, Offer, explain};
+use asciimural_shader::{AdapterId, Kinds, Offer, explain};
 
 use super::super::graphics::{
     Api, Failure, Graphics, Kept, Kind, Lost, NO_HARDWARE, NativeWindow, Shown,
@@ -248,10 +248,17 @@ impl Graphics for Fake {
             })
             .collect()
     }
-    fn adapter(&self, id: ScreenId) -> Option<String> {
+    fn adapter(&self, id: ScreenId) -> Option<AdapterId> {
         let (api, _) = self.open.get(&id)?;
         let named = self.on.get(&id).cloned();
-        Some(named.unwrap_or_else(|| format!("Fake {}", api.name())))
+        Some(AdapterId {
+            name: named.unwrap_or_else(|| format!("Fake {}", api.name())),
+            backend: match api {
+                Api::Dx12 => wgpu::Backend::Dx12,
+                Api::Vulkan => wgpu::Backend::Vulkan,
+            },
+            class: wgpu::DeviceType::DiscreteGpu,
+        })
     }
     fn adapters(&self) -> Adapters {
         let mut names: Vec<_> = self

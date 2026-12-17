@@ -336,6 +336,30 @@ screenshots.
   GPU column) and record CPU, RAM and VRAM from `resources --watch`
   against the CPU path.
 
+#### GPU memory and adapters in `resources` (#41; native verification pending)
+
+Windows measures with DXGI in the daemon and in the app
+([limits](performance.md#what-the-gpu-memory-numbers-mean)). Automated tests
+cover the portable rules (shared adapters, missing counters, zero, removal)
+with fixed data and, where a GPU exists, that a 64 MiB buffer of this process
+appears in its own counter. They don't show that the numbers match Task
+Manager. On Windows 10 and 11, with one and with two GPUs:
+
+- [ ] Two screens on one GPU: the daemon lists that GPU once. Compare with
+  Task Manager, Details, "Dedicated GPU memory" (local on a discrete GPU) and
+  "Shared GPU memory" for the daemon's PID. Record both, and the budgets.
+- [ ] Screens on different GPUs: two adapters, and each screen names its own
+  with its API. Repeat with `WGPU_BACKEND=vulkan`: memory is still counted.
+- [ ] An integrated GPU: system memory shows as local, non-local is about 0.
+- [ ] All screens on `cpu` with Moon: 0 MiB, not "n/a". A shader on WARP
+  names `Microsoft Basic Render Driver` on its screen and adds no VRAM.
+- [ ] `asciimural resources --json` with the app open: `app[0].video.state`
+  is `unsupported`, while the app's Settings show its own numbers.
+- [ ] Disable the GPU in Device Manager, unplug a screen and an external GPU:
+  their adapter, memory and fps disappear within a few seconds.
+- [ ] On a hybrid laptop, keep `resources --watch` open with only the
+  integrated GPU in use. The discrete GPU must stay asleep.
+
 #### Shader wallpapers and WARP (#37; native verification pending)
 
 A shader in `auto` or `gpu` runs on the DirectX 12 or Vulkan hardware that

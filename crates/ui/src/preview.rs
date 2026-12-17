@@ -415,8 +415,12 @@ mod tests {
         fn is_software(&self) -> bool {
             self.color == SOFT
         }
-        fn name(&self) -> String {
-            "Fake".into()
+        fn adapter(&self) -> asciimural_shader::AdapterId {
+            asciimural_shader::AdapterId {
+                name: "Fake".into(),
+                backend: asciimural_shader::GpuBackend::Noop,
+                class: asciimural_shader::GpuClass::Other,
+            }
         }
     }
 

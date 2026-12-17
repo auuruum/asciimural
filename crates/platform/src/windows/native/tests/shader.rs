@@ -11,7 +11,7 @@ use crate::ShaderFrame;
 use asciimural_core::Wallpaper;
 use asciimural_core::asc::ParamValue;
 use asciimural_shader::{
-    AdapterChoice, Compute, Finish, GridSize, Input, Mouse, Program, SharedDevice,
+    AdapterChoice, AdapterId, Compute, Finish, GridSize, Input, Mouse, Program, SharedDevice,
 };
 
 /// A shader that fills the screen with `params.tint`.
@@ -96,15 +96,19 @@ impl Compute for FakeWarp {
     }
     fn check(&self) -> Result<(), String> {
         if self.dead {
-            return Err(format!("{} failed: device lost", self.name()));
+            return Err(format!("{} failed: device lost", self.adapter()));
         }
         Ok(())
     }
     fn is_software(&self) -> bool {
         true
     }
-    fn name(&self) -> String {
-        "Fake WARP (Dx12, software)".into()
+    fn adapter(&self) -> AdapterId {
+        AdapterId {
+            name: "Fake WARP".into(),
+            backend: wgpu::Backend::Dx12,
+            class: wgpu::DeviceType::Cpu,
+        }
     }
 }
 
@@ -163,11 +167,14 @@ fn present(run: &Run) -> (ScreenId, Rgb) {
 }
 
 pub(super) fn software_names(host: &Still) -> Vec<Option<&str>> {
-    let names = host.adapters.iter().map(|a| a.software.as_deref());
+    let names = host
+        .adapters
+        .iter()
+        .map(|a| a.software.as_ref().map(|a| a.name.as_str()));
     names.collect()
 }
 
-pub(super) const WARP: Option<&str> = Some("Fake WARP (Dx12, software)");
+pub(super) const WARP: Option<&str> = Some("Fake WARP");
 
 #[test]
 fn auto_runs_shaders_on_hardware_and_reports_their_gpu_time() {
@@ -419,8 +426,12 @@ fn cpu_time_of_software_worker_threads_counts() {
         fn is_software(&self) -> bool {
             true
         }
-        fn name(&self) -> String {
-            "Workers".into()
+        fn adapter(&self) -> AdapterId {
+            AdapterId {
+                name: "Workers".into(),
+                backend: wgpu::Backend::Noop,
+                class: wgpu::DeviceType::Cpu,
+            }
         }
     }
     if process::cpu_time().is_none() {
@@ -464,7 +475,7 @@ fn the_real_software_adapter_draws_through_the_host_loop() {
         return;
     }
     assert_eq!(color, TINT);
-    let adapter = host.adapters[0].software.as_deref().unwrap();
+    let adapter = host.adapters[0].software.as_ref().unwrap().to_string();
     eprintln!("software shader playback: {adapter}");
     assert!(adapter.ends_with("software)"));
     if cfg!(windows) && std::env::var("WGPU_BACKEND").as_deref() == Ok("dx12") {

@@ -309,10 +309,20 @@ fonts.
        a refused GPU has to be explained where it is chosen.)
      - RESOURCES: read-only card refreshed once a second while Settings is
        open. Adapter, daemon and app CPU, RSS and video memory, then one
-       row per screen with renderer, fps, frame times and warnings. When
-       screens use different GPUs, each row also names its own. Show an
-       em dash for missing process measurements, not a misleading zero. Mono
-       numbers, same hairlines and spacing as other settings. No new tab.
+       row per screen with renderer, fps, frame times, adapter and warnings.
+       Under a process, `text-3` mono captions give its local and non-local
+       video memory and budget on each adapter it uses, or why there is no
+       measurement. Under a screen, one names the adapter, graphics API and
+       kind that really draw it; a screen drawn by the CPU alone has none.
+       A `~` marks asciimural's own estimates (each screen's memory, and the
+       daemon's where the driver reports nothing). Show an em dash for
+       missing process measurements, not a misleading zero. Numbers older
+       than five seconds, and screens that were unplugged, disappear rather
+       than stay. Mono numbers, same hairlines and spacing as other
+       settings. No new tab.
+       (The captions came with GPU memory diagnostics: one unlabeled number
+       mixed measurements with estimates, and only computers with several
+       GPUs in use said which one drew a screen.)
      - MOUSE · KEYBOARD: Desktop/Everywhere/Off, with a hint per choice; allow
        keyboard input. On Windows, explain that only motion is added over apps
        and Off stops wallpaper mouse input. Keep the keyboard switch disabled
