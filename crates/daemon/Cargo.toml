@@ -28,6 +28,9 @@ tokio.workspace = true
 toml_edit.workspace = true
 
 [dev-dependencies]
+# The real app against the real daemon. Cargo allows this cycle for tests.
+asciimural-ui.workspace = true
+egui.workspace = true
 png.workspace = true
 serde_json.workspace = true
 wat.workspace = true

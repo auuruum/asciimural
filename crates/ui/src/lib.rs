@@ -14,6 +14,7 @@ mod theme;
 mod widgets;
 
 pub use app::{App, Tab};
+pub use edit::Edit;
 pub use preview::Clock;
 pub use remote::{Command, Entry, Link, Remote};
 

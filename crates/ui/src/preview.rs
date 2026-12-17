@@ -569,6 +569,70 @@ mod tests {
         assert!(b.failed().is_empty());
     }
 
+    /// Values belong to the exact setting, which can spell a library path
+    /// with `~/`. The previews must use the ones the screen uses.
+    #[test]
+    fn previews_use_the_parameters_of_the_screens_setting() {
+        let home = directories::BaseDirs::new().unwrap();
+        let path = home.home_dir().join("asciimural-test-only.asc");
+        let source = "asciimural 1\nkind = \"shader\"\nname = \"mine\"\nabi = 1\n[params]\n\
+                      speed = { type = \"number\", default = 1.0, min = 0.0, max = 4.0, \
+                      label = \"Speed\" }\n---\n@wgsl\nfn cell(c: Cell) -> Out { \
+                      return draw(35u, vec3f(params.speed), vec3f(0.0)); }\n";
+        let wallpaper = Wallpaper::parse(source).unwrap().wallpaper;
+        let entry = Entry::new(path.to_str().unwrap().into(), false, wallpaper);
+        let bench = Bench::new();
+        let status = asciimural_ipc::Status {
+            desktop_error: None,
+            paused: true,
+            screens: vec![asciimural_ipc::ScreenStatus {
+                primary: true,
+                assignment_warning: None,
+                id: 1,
+                name: "DP-1".into(),
+                description: String::new(),
+                width: 1920,
+                height: 1080,
+                area: None,
+                refresh_mhz: None,
+                wallpaper: None,
+                renderer: None,
+                gpu: None,
+                gpu_problem: None,
+                covered: false,
+                fps: 0.0,
+                heavy: None,
+            }],
+        };
+        let settings = "[screens.default]\nwallpaper = '~/asciimural-test-only.asc'\n\
+                        [params.'~/asciimural-test-only.asc']\nspeed = 2.5\n";
+        let remote = crate::Remote::fixed(status, settings, vec![entry]);
+        let mut app = crate::App::new(remote, Clock::Frozen(bench.start));
+        app.previews = bench.previews;
+        let ctx = egui::Context::default();
+        crate::setup(&ctx);
+        for (tab, key) in [
+            (crate::Tab::Library, "hero"),
+            (crate::Tab::Screens, "screen:DP-1"),
+        ] {
+            app.tab = tab;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| app.show(ui))
+                .drop_without_applying_deltas();
+            assert_eq!(
+                app.previews.map[key].params,
+                [ParamValue::Number(2.5)],
+                "{key}"
+            );
+        }
+    }
+
     #[test]
     fn previews_move_to_software_when_the_gpu_keeps_failing() {
         let mut h = harness();

@@ -778,6 +778,8 @@ impl Host for Daemon {
 }
 
 #[cfg(test)]
+mod edit_tests;
+#[cfg(test)]
 mod ipc_tests;
 #[cfg(test)]
 mod script_tests;

@@ -245,9 +245,16 @@ Display settings.
 A wallpaper that can't be loaded (a missing file, a typo in the name) is
 replaced by an error wallpaper that says what went wrong. The daemon watches active `.asc` files. About 200 ms after a save it
 loads the replacement and resets shader memory. A parse or compilation
-error keeps the last working version; `status` and Screens explain why.
+error, or a script that fails as it starts, keeps the last working version;
+`status` and Screens explain why. The next valid save shows again. This also
+holds when the file's folder is replaced, when a symlink to the file is
+pointed elsewhere, and for a file edited while its screen was unplugged: the
+screen returns with the current version, or the last working one.
 
-A script that crashes, runs too long, or exceeds its memory budget is stopped
+`set` with a path shows that file, so saving it changes the screen. `import`
+makes a separate copy: later edits to the original don't change the copy.
+
+A script that crashes while playing, runs too long, or exceeds its memory budget is stopped
 on that screen and replaced by an error wallpaper. The other screens keep
 drawing. Saving the config starts a new instance.
 
@@ -279,7 +286,8 @@ other screen settings. Disconnected Windows `W-…` assignments are preserved
 are cleared even when disconnected, as before. `next` uses the
 current default wallpaper's selection to cycle through `list` in order, wraps
 at the end, and changes all screens. A selection outside the list starts at
-the first entry.
+the first entry. Files that parse but can't be shown, such as a shader that
+doesn't compile, are skipped with a log warning.
 
 `pause` stops drawing on all screens until `resume` or a daemon restart. It
 leaves the last shown frame in place and does not change `config.toml`.

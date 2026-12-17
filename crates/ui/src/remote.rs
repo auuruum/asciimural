@@ -26,6 +26,9 @@ use crate::theme;
 
 /// How often to look for a daemon that isn't running.
 const RETRY: Duration = Duration::from_secs(1);
+/// How long after the last change in the library folder it is listed again:
+/// editors write in steps, and a half-written file isn't a wallpaper.
+const LIBRARY_SETTLE: Duration = Duration::from_millis(200);
 /// Measurements older than this aren't shown any more.
 const STALE: Duration = Duration::from_secs(5);
 const STARTUP_DEADLINE: Duration = Duration::from_secs(10);
@@ -708,6 +711,8 @@ fn worker(
     let mut meter = asciimural_daemon::ProcessMeter::default();
     runtime.block_on(async {
         let mut listed_locally = false;
+        // When the changed library folder is due to be listed again.
+        let mut relist: Option<tokio::time::Instant> = None;
         let mut start = true;
         let mut starting: Option<(ChildExit, tokio::time::Instant)> = None;
         loop {
@@ -749,6 +754,10 @@ fn worker(
                                 }
                             }
                             Some(()) = changes.recv() => {
+                                relist = Some(tokio::time::Instant::now() + LIBRARY_SETTLE);
+                            }
+                            () = due(relist) => {
+                                relist = None;
                                 rewatch();
                                 list(endpoint, notify, &loader).await;
                             }
@@ -841,6 +850,10 @@ fn worker(
                     tokio::select! {
                         () = tokio::time::sleep(RETRY) => {}
                         Some(()) = changes.recv() => {
+                            relist = Some(tokio::time::Instant::now() + LIBRARY_SETTLE);
+                        }
+                        () = due(relist) => {
+                            relist = None;
                             rewatch();
                             list_locally(library, notify, &loader);
                         }
@@ -860,6 +873,14 @@ fn worker(
         }
     });
     Ok(())
+}
+
+/// Waits until `at`, or forever without one.
+async fn due(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn launch_daemon(endpoint: &Endpoint) -> Result<Option<ChildExit>, String> {
@@ -952,6 +973,7 @@ async fn request(endpoint: &Endpoint, request: Request) -> Result<Response, Clie
 
 async fn run(endpoint: &Endpoint, notify: &Notify, loader: &Loader, command: Command) {
     let edits_settings = command.edits_settings();
+    let playback = matches!(command, Command::Request(Request::Pause | Request::Resume));
     let result = match command {
         Command::Request(Request::Source { wallpaper }) => {
             let text = source(endpoint, &wallpaper).await;
@@ -974,6 +996,14 @@ async fn run(endpoint: &Endpoint, notify: &Notify, loader: &Loader, command: Com
     notify.finished(edits_settings, result);
     if failed {
         fetch_settings(endpoint, notify).await;
+    }
+    // The button already shows the new state; go back to the real one.
+    if failed
+        && playback
+        && let Ok(Response::Status { status }) = request(endpoint, Request::Status).await
+    {
+        let paused = status.paused;
+        notify.send(Update::Event(Event::PlaybackChanged { paused }));
     }
 }
 
@@ -1678,6 +1708,82 @@ mod tests {
         assign("fire");
         remote.poll();
         assert!(remote.entry(spec).is_none());
+    }
+
+    /// Editors write in steps. A file caught half written must not drop out
+    /// of the library, taking the selection or an open Customize with it.
+    #[tokio::test]
+    async fn rapid_saves_never_drop_a_library_wallpaper() {
+        let (_root, profile) = scratch_profile();
+        let path = profile.library().join("mine.asc");
+        std::fs::create_dir_all(profile.library()).unwrap();
+        let moon = include_str!("../../../examples/moon.asc");
+        std::fs::write(&path, moon).unwrap();
+        let mut remote = Remote::connect_with(egui::Context::default(), profile, async |_| {
+            Err("Not in this test".into())
+        });
+        let named = |r: &Remote, name: &str| r.library.iter().any(|e| !e.builtin && e.name == name);
+        observe(&mut remote, |r| named(r, "Moon")).await;
+        for _ in 0..20 {
+            for text in ["", moon] {
+                std::fs::write(&path, text).unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                remote.poll();
+                assert!(named(&remote, "Moon"), "dropped during a save");
+            }
+        }
+        std::fs::write(&path, moon.replace("\"Moon\"", "\"Edited\"")).unwrap();
+        observe(&mut remote, |r| named(r, "Edited")).await;
+        std::fs::remove_file(&path).unwrap();
+        observe(&mut remote, |r| !named(r, "Edited")).await;
+    }
+
+    /// The button switches at once; when the daemon refuses, it has to
+    /// switch back.
+    #[tokio::test]
+    async fn a_refused_pause_shows_what_the_daemon_does() {
+        use asciimural_ipc::{Failure, Lines, Message, RequestFrame, ServerFrame};
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+        let listener = endpoint.bind().await.unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let mut lines = Lines::new(listener.accept().await.unwrap());
+                let request = RequestFrame::decode(&lines.read().await.unwrap().unwrap()).unwrap();
+                let message = match request.request {
+                    Request::Status => Message::Response {
+                        response: Response::Status {
+                            status: Status {
+                                desktop_error: None,
+                                paused: false,
+                                screens: vec![],
+                            },
+                        },
+                    },
+                    _ => Message::Error {
+                        error: Failure::new(ErrorCode::Busy, "busy"),
+                    },
+                };
+                let reply = ServerFrame::new(Some(request.id), message);
+                lines.write(&reply).await.unwrap();
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        let notify = Notify {
+            tx,
+            ctx: egui::Context::default(),
+        };
+        let loader = Loader::start(notify.clone()).unwrap();
+        let mut remote = Remote::empty();
+        remote.rx = Some(rx);
+        remote.send(Command::Request(Request::Pause));
+        assert!(remote.status.paused);
+        let command = remote.sent.pop().unwrap();
+        run(&endpoint, &notify, &loader, command).await;
+        remote.poll();
+        assert_eq!(remote.notice.as_deref(), Some("busy"));
+        assert!(!remote.status.paused);
+        server.abort();
     }
 
     #[test]

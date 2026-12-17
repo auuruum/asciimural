@@ -132,6 +132,9 @@ Version 2 adds `wallpaper.kind` (`static`, `frames`, `script`, `shader`, or
 `wallpaper_changed` and `screen_changed`, respectively. Upgrade the daemon
 and clients together. A successful file reload sends `wallpaper_changed`
 even if the title and other public fields are unchanged; refresh the preview.
+A rejected one sends it with `warning` set while the last working version
+stays on screen, and `source` keeps returning the text of that version.
+`next` skips library files that can't be shown.
 
 ## Resources
 

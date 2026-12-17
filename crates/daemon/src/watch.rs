@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use asciimural_platform::{Waker, power};
+use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::{Msg, control::Work};
@@ -70,6 +71,11 @@ struct Watched {
     /// Existing ancestors of folders that couldn't be watched yet: any
     /// change in them retries the watch.
     ancestors: BTreeSet<PathBuf>,
+    /// The folders holding `files`.
+    dirs: BTreeSet<PathBuf>,
+    /// Those that were removed, renamed or replaced: their watch may still
+    /// follow the old folder.
+    replaced: BTreeSet<PathBuf>,
 }
 
 /// Something the watcher thread waits to settle.
@@ -106,9 +112,19 @@ impl Wallpapers {
                     if matches!(e.kind, EventKind::Access(_)) {
                         return Vec::new();
                     }
-                    let w = watched.lock().unwrap();
+                    let moved = matches!(
+                        e.kind,
+                        EventKind::Create(_)
+                            | EventKind::Remove(_)
+                            | EventKind::Modify(ModifyKind::Name(_))
+                    );
+                    let mut w = watched.lock().unwrap();
                     let mut out = Vec::new();
                     for p in e.paths {
+                        if moved && w.dirs.contains(&p) {
+                            w.replaced.insert(p.clone());
+                            out.push(Settling::Retry);
+                        }
                         if let Some(files) = w.files.get(&p) {
                             out.extend(files.iter().cloned().map(Settling::File));
                         }
@@ -170,15 +186,21 @@ impl Wallpapers {
 
     /// Watches exactly these files: their folders, since editors replace
     /// files when they save, and for a symlink the folder of its target as
-    /// well. Folders that can't be watched yet are retried when their
-    /// nearest existing ancestor changes. Returns the files whose folder
-    /// became watched only now, after an earlier failure: they may have
-    /// changed unseen.
+    /// well. Folders that can't be watched yet, or not any more, are
+    /// retried when their nearest existing ancestor changes. Returns the
+    /// files whose folder became watched only now, after an earlier failure
+    /// or because it was replaced: they may have changed unseen.
     pub fn set(&mut self, files: BTreeSet<PathBuf>) -> Vec<PathBuf> {
         let mut names: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
         for file in &files {
             names.entry(file.clone()).or_default().insert(file.clone());
-            if let Ok(target) = std::fs::canonicalize(file)
+            // A link whose target is missing right now, perhaps in the
+            // middle of a save, still says where the target will be.
+            let target = std::fs::canonicalize(file).or_else(|_| {
+                let target = std::fs::read_link(file)?;
+                Ok::<_, std::io::Error>(file.parent().unwrap_or(file).join(target))
+            });
+            if let Ok(target) = target
                 && &target != file
             {
                 names.entry(target).or_default().insert(file.clone());
@@ -188,6 +210,14 @@ impl Wallpapers {
             .keys()
             .filter_map(|f| f.parent().map(Path::to_path_buf))
             .collect();
+        let replaced = std::mem::take(&mut self.shared.lock().unwrap().replaced);
+        for dir in replaced {
+            if self.watching.remove(&dir) {
+                // Already gone with the folder on some systems.
+                let _ = self.watcher.unwatch(&dir);
+                self.missing.insert(dir);
+            }
+        }
         let mut missing = BTreeSet::new();
         let mut ancestors = BTreeSet::new();
         let mut recovered = Vec::new();
@@ -195,6 +225,14 @@ impl Wallpapers {
         for dir in &dirs {
             if self.watching.contains(dir) || self.watch(dir) {
                 wanted.insert(dir.clone());
+                // Windows doesn't report a watched folder's own renames;
+                // the folder above it does.
+                if cfg!(windows)
+                    && let Some(above) = dir.parent()
+                    && (self.watching.contains(above) || self.watch(above))
+                {
+                    wanted.insert(above.to_path_buf());
+                }
                 if self.missing.contains(dir) {
                     recovered.extend(
                         names
@@ -222,6 +260,7 @@ impl Wallpapers {
         let mut shared = self.shared.lock().unwrap();
         shared.files = names;
         shared.ancestors = ancestors;
+        shared.dirs = dirs;
         recovered.sort();
         recovered.dedup();
         recovered

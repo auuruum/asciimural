@@ -141,7 +141,10 @@ and writes instances directly to the renderer. Software and PNG paths
 read cells back and use the CPU renderer. See [shader API](docs/shader-api.md).
 
 The control thread watches active files and prepares new views after a
-200 ms debounce. A failed parse or compile keeps the last good view.
+200 ms debounce. A failed parse, compile or script start keeps the last good
+view. Last good versions are kept for every wallpaper named in the settings,
+so an unplugged screen can return with one; only connected screens' files are
+watched, and the others are read again on return.
 `Live` supplies IPC resource snapshots without drawing; the per-screen
 meter drives warnings and fps reductions. See [performance](docs/performance.md).
 

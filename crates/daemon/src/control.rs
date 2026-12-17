@@ -10,7 +10,7 @@ use asciimural_core::asc::{Content, resolve_values};
 use asciimural_core::{CellMetrics, Wallpaper};
 use asciimural_ipc::{ErrorCode, Failure, Request, Response};
 use asciimural_platform::{Screen, ScreenId, Waker};
-use asciimural_script::{Engine, Program, ScriptError};
+use asciimural_script::{Engine, Instance, Limits, Program, ScriptError};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 use crate::{
@@ -50,9 +50,10 @@ pub(crate) struct Control {
     screens: BTreeMap<ScreenId, Screen>,
     metrics: CellMetrics,
     cache: HashMap<String, Result<Arc<Loaded>, String>>,
-    /// The last version of each selected wallpaper that loaded. Clearing
-    /// the cache (settings changes) keeps it, so a rejected edit still on
-    /// disk never replaces a working wallpaper with an error.
+    /// The last version of each wallpaper in the settings that loaded.
+    /// Clearing the cache (settings changes) keeps it, so a rejected edit
+    /// still on disk never replaces a working wallpaper with an error, not
+    /// even on a screen that was unplugged meanwhile.
     good: HashMap<String, Arc<Loaded>>,
     /// Selections shown from `good` because their file doesn't load, with
     /// the warning to show.
@@ -129,7 +130,17 @@ impl Control {
                         }
                     }
                 }
-                Work::WallpaperFile(path) => self.file_changed(&path),
+                Work::WallpaperFile(path) => {
+                    // First the watches: a symlink may name another file
+                    // now, and a folder that went away has to be waited for.
+                    let mut changed = self.rewatch();
+                    if !changed.contains(&path) {
+                        changed.push(path);
+                    }
+                    for path in changed {
+                        self.file_changed(&path);
+                    }
+                }
                 Work::RetryWatch => self.watch_wallpapers(),
                 Work::Ipc(request, pending) if !pending.reply.is_closed() => {
                     self.request(request, pending)
@@ -225,6 +236,8 @@ impl Control {
     /// Prepares new views for the screens `pick` selects (by screen and
     /// its `wallpaper` setting) and applies the current settings.
     fn apply_where(&mut self, pick: impl Fn(&Screen, &str) -> bool, done: Option<Pending>) {
+        // Watch before reading, so no save in between is missed.
+        self.watch_wallpapers();
         let views = self.views_where(pick);
         self.tray.enable(self.settings.config.system.tray);
         self.send(Msg::Apply {
@@ -232,7 +245,6 @@ impl Control {
             views,
             done,
         });
-        self.watch_wallpapers();
     }
 
     /// New views for the screens `pick` selects.
@@ -250,40 +262,57 @@ impl Control {
             .collect()
     }
 
-    /// Watches the files of the wallpapers on screen, and forgets the last
-    /// good versions of wallpapers no longer selected.
-    fn watch_wallpapers(&mut self) {
+    /// The `wallpaper` settings of the connected screens.
+    fn selected(&self) -> BTreeSet<String> {
         let config = &self.settings.config;
-        let selected: BTreeSet<String> = self
-            .screens
+        self.screens
             .values()
             .map(|s| config.screen(s.settings_key()).wallpaper)
-            .collect();
-        self.good.retain(|spec, _| selected.contains(spec));
-        self.held.retain(|spec, _| selected.contains(spec));
+            .collect()
+    }
+
+    /// Watches the files of the wallpapers on screen, and reloads those
+    /// that may have changed unseen.
+    fn watch_wallpapers(&mut self) {
+        for path in self.rewatch() {
+            self.file_changed(&path);
+        }
+    }
+
+    /// Watches the files of the wallpapers on screen, and forgets the last
+    /// good versions of wallpapers no screen is set to, connected or not.
+    /// Returns the files that may have changed unseen.
+    fn rewatch(&mut self) -> Vec<PathBuf> {
+        let selected = self.selected();
+        // Nothing watches the others: read their files again when needed.
+        self.cache.retain(|spec, _| selected.contains(spec));
+        let config = &self.settings.config;
+        let wanted = |spec: &String| {
+            let overrides = config.screens.iter();
+            let mut overrides = overrides.filter_map(|(_, o)| o.wallpaper.as_ref());
+            selected.contains(spec)
+                || *spec == config.default_screen.wallpaper
+                || overrides.any(|w| w == spec)
+        };
+        self.good.retain(|spec, _| wanted(spec));
+        self.held.retain(|spec, _| wanted(spec));
         let Some(files) = self.files.as_mut() else {
-            return;
+            return Vec::new();
         };
         let paths: BTreeSet<PathBuf> = selected
             .iter()
             .filter_map(|spec| settings::wallpaper_path(spec).ok()?)
             .filter_map(|p| std::path::absolute(p).ok())
             .collect();
-        // Files in folders that just became watchable may have changed
-        // unseen.
-        for path in files.set(paths) {
-            self.file_changed(&path);
-        }
+        files.set(paths)
     }
 
     /// A wallpaper file on screen was saved: show the new version, or keep
     /// the old one and say why the new one can't be shown.
     fn file_changed(&mut self, path: &std::path::Path) {
-        let config = &self.settings.config;
         let specs: BTreeSet<String> = self
-            .screens
-            .values()
-            .map(|s| config.screen(s.settings_key()).wallpaper)
+            .selected()
+            .into_iter()
             .filter(|spec| {
                 settings::wallpaper_path(spec)
                     .ok()
@@ -384,7 +413,11 @@ impl Control {
                 format!("{spec}: {why}"),
             ))
         };
-        let Some(loaded) = self.good.get(spec) else {
+        let Some(loaded) = self
+            .good
+            .get(spec)
+            .filter(|_| self.selected().contains(spec))
+        else {
             return unavailable("not a wallpaper file on screen");
         };
         let Some(text) = &loaded.text else {
@@ -444,11 +477,24 @@ impl Control {
             .default_screen
             .wallpaper;
         let wallpapers = settings::library(&self.library)?;
-        let next = wallpapers
+        let first = wallpapers
             .iter()
-            .position(|w| w.wallpaper == current)
-            .map_or(0, |i| (i + 1) % wallpapers.len());
-        self.save_wallpaper(&before, wallpapers[next].wallpaper.clone(), None, None)
+            .position(|w| settings::same_wallpaper(&w.wallpaper, &current))
+            .map_or(0, |i| i + 1);
+        // The list only checks that files parse. One that can't play must
+        // not stop the tour; the built-ins always can.
+        let mut result = Ok(());
+        for i in 0..wallpapers.len() {
+            let spec = &wallpapers[(first + i) % wallpapers.len()].wallpaper;
+            result = self.save_wallpaper(&before, spec.clone(), None, None);
+            match &result {
+                Err(e) if e.code == ErrorCode::InvalidWallpaper => {
+                    log::warn!("next: skipping a wallpaper that can't be shown: {e}");
+                }
+                _ => break,
+            }
+        }
+        result
     }
 
     fn save_wallpaper(
@@ -468,17 +514,24 @@ impl Control {
                 format!("{spec} changed after it was checked; run the command again"),
             ));
         }
-        let loaded = Arc::new(loaded);
-        self.good.insert(spec.clone(), loaded.clone());
-        self.held.remove(&spec);
         self.settings.save(
             before,
             settings::set_wallpaper(before, &spec, screen, |name| {
                 self.screens.values().any(|s| s.name == name)
             })?,
         )?;
+        // Only now: a refused change leaves what is on screen alone.
+        let loaded = Arc::new(loaded);
+        self.good.insert(spec.clone(), loaded.clone());
+        self.held.remove(&spec);
         self.cache.clear();
-        self.cache.insert(spec, Ok(loaded));
+        // Compiling takes a while. A save since the file was read came too
+        // early for the watch, so look again now that it is watched.
+        self.watch_wallpapers();
+        let on_disk = settings::wallpaper_text(&spec);
+        if loaded.text.is_none() || on_disk.as_deref() == loaded.text.as_deref() {
+            self.cache.insert(spec, Ok(loaded));
+        }
         Ok(())
     }
 }
@@ -494,14 +547,20 @@ struct Loaded {
 fn load(spec: &str, engine: &mut Option<Result<Engine, ScriptError>>) -> Result<Loaded, String> {
     let settings::Source { wallpaper, text } = settings::load_source(spec)?;
     let program = match &wallpaper.content {
-        Content::Script(s) => Some(
-            engine
+        Content::Script(s) => {
+            let program = engine
                 .get_or_insert_with(Engine::new)
                 .as_ref()
                 .map_err(|e| format!("{spec}: {e}"))?
                 .compile(&s.wasm)
-                .map_err(|e| format!("{spec}: {e}"))?,
-        ),
+                .map_err(|e| format!("{spec}: {e}"))?;
+            // A module can compile and still not be a wallpaper, or fail
+            // as it starts: that version never worked.
+            Instance::start(&program, 0, Limits::default())
+                .and_then(|mut i| i.resize(80, 24, 0.5))
+                .map_err(|e| format!("{spec}: {e}"))?;
+            Some(program)
+        }
         _ => None,
     };
     let shader = match &wallpaper.content {
