@@ -12,12 +12,6 @@ use wgpu::{CurrentSurfaceTexture, PresentMode, TextureFormat};
 use crate::failure::Failure;
 use crate::{Frame, Picture};
 
-/// "Name (Backend, DeviceType)", for logs and resource reports.
-pub(crate) fn adapter_name(adapter: &wgpu::Adapter) -> String {
-    let info = adapter.get_info();
-    format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type)
-}
-
 /// A byte-space (UNORM) configuration for `surface` on `adapter`, using
 /// the first of `present` the surface supports, else FIFO.
 pub(crate) fn surface_config(

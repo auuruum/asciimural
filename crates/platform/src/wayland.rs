@@ -508,9 +508,9 @@ impl State {
     /// Tells the host which devices are open, when that changed.
     fn report_adapters(&mut self) {
         let now = crate::Adapters {
-            gpu: self.gpu.as_ref().map(gpu::Gpu::adapter_name),
+            gpu: self.gpu.as_ref().map(|gpu| gpu.adapter_id().to_string()),
             gpu_memory: self.gpu.as_ref().map_or(0, gpu::Gpu::memory_bytes),
-            software: self.software.name(),
+            software: self.software.adapter(),
         };
         if now != self.reported {
             self.reported = now.clone();
@@ -943,7 +943,7 @@ fn renderer_changed(
     gpu: Option<&gpu::Gpu>,
 ) {
     let now = match (gpu, &v.no_gpu) {
-        (Some(gpu), _) => ScreenGpu::Used(gpu.adapter_name()),
+        (Some(gpu), _) => ScreenGpu::Used(gpu.adapter_id()),
         (None, Some(error)) => ScreenGpu::Unavailable(error.clone()),
         (None, None) => ScreenGpu::Unused,
     };

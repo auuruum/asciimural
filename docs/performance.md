@@ -52,11 +52,55 @@ kernel plus user time across all threads; RAM is working set. It uses only
 initial CPU samples are unavailable rather than zero. Offline cost checks
 use process CPU time rather than elapsed wall time and report failures.
 Per-screen video
-memory estimates include up to three presentation images, buffers and
-shader memory. Driver totals come from Linux DRM fdinfo or dynamically
-loaded NVML when available. They overlap the estimates; don't sum them.
+memory estimates (marked `~`) include up to three presentation images,
+buffers and shader memory. They are part of the measured totals; don't sum
+them. See [what the GPU memory numbers mean](#what-the-gpu-memory-numbers-mean).
 Heavy means more than 5% of a core for ten seconds, automatic software
 fallback, or a guard slowdown. See [shader limits](shader-api.md#cost-and-limits).
+
+## What the GPU memory numbers mean
+
+Each process measures itself ([ADR 0033](adr/0033-gpu-memory.md)). The
+numbers are for the whole process on one adapter, including the driver's own
+allocations, so they are higher than the estimates and can't be split by
+screen.
+
+| OS | counter | local / non-local | budget | another process |
+|---|---|---|---|---|
+| Windows | DXGI `QueryVideoMemoryInfo`, all APIs | both | both | never: the CLI shows the app's as unsupported |
+| Linux, Mesa drivers | DRM fdinfo, resident memory if the driver has it | both | no | by PID, same user |
+| Linux, NVIDIA | NVML, the larger of its graphics and compute entries | local only | no | by PID |
+| macOS | Metal `currentAllocatedSize` | together, as local | recommended working set | never |
+
+- **Zero** means measured: the process has no GPU file open (Linux) or the
+  OS counts nothing for it. **Not reported / null** means there is no
+  counter: an old kernel, a missing `libnvidia-ml.so.1`, a container whose
+  PIDs the driver doesn't know, a failed query. One missing part makes the
+  total unknown rather than too small.
+- An adapter without memory of its own (most integrated GPUs) reports the
+  system memory it uses as local; that is also part of the RAM you have, but
+  not always of the process's RSS.
+- Software adapters (WARP, lavapipe) use ordinary memory, already in RAM, and
+  are left out. Windows counts only node 0 of linked adapters.
+- Windows' budget changes with what other programs do. It is what the OS
+  currently grants, not the size of the card. Usage can exceed it.
+- Buffers shared between processes (on Linux, pictures handed to the
+  compositor) can be counted in both.
+- Drivers free memory late: after a screen leaves the GPU the number can
+  take a moment to drop, and some of the driver's stays while any device is
+  open.
+- Nothing is measured while drawing. One `resources` request reads the
+  counters once; Settings asks once a second while it is visible. On Linux a
+  daemon without a GPU file open never touches a driver for it. Otherwise
+  NVML may wake a sleeping NVIDIA GPU whose driver the process has loaded;
+  it is closed again if the process holds nothing there.
+
+Checked on 2026-12-17 (release build, three screens, RTX 4060, 620.85
+driver, about 10 s per case): `moon` on the CPU reads 0 MiB with no GPU file
+open and used no CPU time in 3 s unwatched. `planet` on the GPU reads 76 MiB,
+against an estimate of about 25 MiB per screen. On lavapipe it reads 2 MiB,
+which NVIDIA's loaded driver holds. A whole `asciimural resources --json` call
+takes about 2 ms, and 20 in a row cost the daemon at most one 10 ms tick.
 
 ## Live daemon, before and after (2026-12-10)
 

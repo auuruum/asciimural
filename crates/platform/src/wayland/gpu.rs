@@ -4,7 +4,7 @@
 use std::ptr::NonNull;
 
 use asciimural_render_gpu::Renderer;
-use asciimural_shader::{GpuRequest, Kinds, Offer, OpenError, explain, has_compute};
+use asciimural_shader::{AdapterId, GpuRequest, Kinds, Offer, OpenError, explain, has_compute};
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WaylandDisplayHandle,
     WaylandWindowHandle, WindowHandle,
@@ -14,7 +14,7 @@ use wayland_client::{Connection, Proxy};
 use wgpu::PresentMode;
 
 use crate::failure::Failure;
-use crate::gpu::{Surface, adapter_name, surface_config};
+use crate::gpu::{Surface, surface_config};
 use crate::{Frame, Waker};
 
 #[derive(Debug, Clone)]
@@ -125,7 +125,7 @@ impl Gpu {
         }?;
         let mut error = OpenError::NoHardware;
         for adapter in order.into_iter().map(|i| &adapters[i]) {
-            let name = adapter_name(adapter);
+            let name = AdapterId::from(&adapter.get_info());
             let wake = wake.clone();
             match surface_config(&surface, adapter, PRESENT)
                 .and_then(|config| Ok((config, Renderer::new(adapter, move || wake.wake())?)))
@@ -153,7 +153,7 @@ impl Gpu {
     pub fn surface(&self, conn: &Connection, layer: &LayerSurface) -> Result<Surface, String> {
         let surface = create_surface(&self.instance, conn, layer)?;
         if !self.adapter.is_surface_supported(&surface) {
-            return Err(OpenError::NoPresent(self.adapter_name()).to_string());
+            return Err(OpenError::NoPresent(self.adapter_id().to_string()).to_string());
         }
         let config = surface_config(&surface, &self.adapter, PRESENT)?;
         Ok(Surface::new(surface, config))
@@ -178,8 +178,8 @@ impl Gpu {
         &self.renderer
     }
 
-    pub fn adapter_name(&self) -> String {
-        adapter_name(&self.adapter)
+    pub fn adapter_id(&self) -> AdapterId {
+        AdapterId::from(&self.adapter.get_info())
     }
 
     /// Video memory shared by all surfaces.

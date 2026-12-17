@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 pub use asciimural_core::config::{GpuPreference, MouseMode, RendererMode};
 use asciimural_core::{Grid, Placement, Rgb};
 pub use asciimural_sdk::{Button, Key};
-pub use asciimural_shader::ShaderFrame;
+pub use asciimural_shader::{AdapterId, GpuBackend, GpuClass, ShaderFrame};
 
 #[cfg(any(windows, test, all(unix, not(target_os = "macos"))))]
 mod auto;
@@ -33,6 +33,7 @@ pub mod manager;
 pub mod notify;
 pub mod power;
 pub mod process;
+pub mod video_memory;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod wayland;
 #[cfg(any(windows, test))]
@@ -234,7 +235,7 @@ pub struct Adapters {
     /// Video memory the GPU renderer holds for all screens (glyph atlas).
     pub gpu_memory: u64,
     /// The software adapter, when a shader runs on the CPU.
-    pub software: Option<String>,
+    pub software: Option<AdapterId>,
 }
 
 /// The hardware GPU behind one screen, whatever the setting asked for.
@@ -243,8 +244,8 @@ pub enum ScreenGpu {
     /// Nothing here needs a GPU (now).
     #[default]
     Unused,
-    /// The adapter that presents it, by name and API.
-    Used(String),
+    /// The adapter that presents it.
+    Used(AdapterId),
     /// A GPU was asked for and can't be used here; the reason, for people.
     Unavailable(String),
 }

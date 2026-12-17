@@ -361,7 +361,7 @@ struct Painter {
 impl Painter {
     fn report_adapters(&mut self, host: &mut dyn Host) {
         let now = Adapters {
-            software: self.software.name(),
+            software: self.software.adapter(),
             ..self.graphics.adapters()
         };
         if now != self.reported {
@@ -532,7 +532,7 @@ impl Painter {
         match self.graphics.open(id, api, &out.request(), window) {
             Ok(()) => {
                 let adapter = self.graphics.adapter(id);
-                let adapter = adapter.as_deref().unwrap_or(api.name());
+                let adapter = adapter.map_or_else(|| api.name().into(), |a| a.to_string());
                 log::info!("screen {id}: presenting with {adapter}");
                 out.path = Path::Gpu(api);
                 out.gpu_active = Some((self.now)());

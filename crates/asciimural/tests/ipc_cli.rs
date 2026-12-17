@@ -82,6 +82,7 @@ async fn resources_distinguishes_missing_from_idle_in_text_and_json() {
                 cpu_percent: cpu,
                 memory_bytes: None,
                 video_driver_bytes: None,
+                video: None,
             },
             gpu: None,
             software: None,
@@ -109,6 +110,174 @@ async fn resources_distinguishes_missing_from_idle_in_text_and_json() {
             assert!(text.contains("RAM n/a"));
         }
     }
+}
+
+/// Runs `resources` against a daemon that answers `resources`.
+async fn resources_of(
+    dir: &Path,
+    listener: &asciimural_ipc::Listener,
+    json: bool,
+    resources: asciimural_ipc::Resources,
+) -> String {
+    let mut cmd = command(dir);
+    cmd.arg("resources");
+    if json {
+        cmd.arg("--json");
+    }
+    let output = tokio::task::spawn_blocking(move || cmd.output().unwrap());
+    let stream = tokio::time::timeout(Duration::from_secs(25), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut lines = Lines::new(stream);
+    let request = RequestFrame::decode(&lines.read().await.unwrap().unwrap()).unwrap();
+    let response = Response::Resources { resources };
+    let message = Message::Response { response };
+    let frame = ServerFrame::new(Some(request.id), message);
+    lines.write(&frame).await.unwrap();
+    let output = output.await.unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn gpu_resources(local: Option<u64>) -> asciimural_ipc::Resources {
+    use asciimural_ipc::{
+        AdapterMemory, MemorySegment, ProcessUsage, ScreenAdapter, ScreenUsage, VideoMemory,
+        VideoState,
+    };
+    let segment = |used: u64, budget: u64| MemorySegment {
+        used_bytes: used << 20,
+        budget_bytes: Some(budget << 20),
+    };
+    let screen = |id: u32, renderer, video_bytes: u64, adapter| ScreenUsage {
+        id,
+        name: format!("DP-{id}"),
+        wallpaper: None,
+        renderer: Some(renderer),
+        adapter,
+        software: false,
+        fps_target: 60.0,
+        fps: 59.0,
+        cpu_percent: 0.5,
+        frame_cpu_ms: 0.1,
+        frame_gpu_ms: None,
+        video_bytes: video_bytes << 20,
+        heavy: None,
+    };
+    let iris = Some(ScreenAdapter {
+        // A driver's text never reaches the terminal as it is.
+        name: "Iris\u{1b}[31m".into(),
+        backend: "dx12".into(),
+        kind: "integrated".into(),
+    });
+    asciimural_ipc::Resources {
+        daemon: ProcessUsage {
+            pid: 42,
+            cpu_percent: Some(0.0),
+            memory_bytes: Some(1 << 20),
+            video_driver_bytes: local.map(|n| n << 20),
+            video: Some(VideoMemory {
+                state: VideoState::Measured,
+                detail: None,
+                adapters: vec![AdapterMemory {
+                    id: "luid:1".into(),
+                    name: "Iris".into(),
+                    source: "dxgi".into(),
+                    local: local.map(|n| segment(n, 7000)),
+                    non_local: Some(segment(3, 900)),
+                }],
+            }),
+        },
+        gpu: Some("Iris (Dx12, IntegratedGpu)".into()),
+        software: None,
+        video_bytes: 55 << 20,
+        screens: vec![
+            screen(1, Renderer::Gpu, 25, iris.clone()),
+            screen(2, Renderer::Gpu, 0, iris),
+            screen(3, Renderer::Cpu, 0, None),
+        ],
+    }
+}
+
+#[tokio::test]
+async fn resources_tells_measured_estimated_and_missing_gpu_memory_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+    let listener = endpoint.bind().await.unwrap();
+
+    let text = resources_of(dir.path(), &listener, false, gpu_resources(Some(70))).await;
+    for part in [
+        "VRAM 70 MiB (driver)",
+        "Iris: 70 of 7000 MiB local · 3 of 900 MiB non-local",
+        "Iris\\u{1b}[31m · DirectX 12 · integrated",
+        "~25 MiB",
+        "70 MiB VRAM\n",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let memory = |screen: &str| {
+        let row = text.lines().find(|l| l.starts_with(screen)).unwrap();
+        row.split_whitespace().last().unwrap().to_owned()
+    };
+    assert_eq!(memory("DP-2"), "—", "on the GPU, but not drawn yet");
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("DP-3") && l.ends_with(" 0 MiB"))
+    );
+
+    let text = resources_of(dir.path(), &listener, false, gpu_resources(None)).await;
+    assert!(
+        text.contains("local not reported · 3 of 900 MiB non-local"),
+        "{text}"
+    );
+    assert!(text.contains("~55 MiB VRAM (partial;"), "{text}");
+
+    let json = resources_of(dir.path(), &listener, true, gpu_resources(None)).await;
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["resources"], 2, "only additions");
+    let total = &value["total"];
+    assert_eq!(total["video_bytes"], 55 << 20);
+    assert_eq!(total["video_partial"], true);
+    assert!(total["video_local_bytes"].is_null());
+    assert_eq!(total["video_non_local_bytes"], 3 << 20);
+    let screens = &value["daemon"]["screens"];
+    assert_eq!(screens[0]["adapter"]["backend"], "dx12");
+    assert_eq!(screens[0]["fps"], 59.0);
+    assert!(screens[2].get("adapter").is_none());
+}
+
+/// The app is another process than the CLI that asks. Where the OS tells
+/// only a process itself, the CLI must not pass off its own numbers.
+#[tokio::test]
+async fn the_apps_gpu_memory_is_never_the_querying_clis() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::in_directory(dir.path().join("ipc")).unwrap();
+    let listener = endpoint.bind().await.unwrap();
+    let app = endpoint.try_lock_app().unwrap().unwrap();
+    // This test process stands in for the app. It uses no GPU.
+    app.publish(asciimural_ipc::AppIdentity {
+        pid: std::process::id(),
+        started: None,
+    })
+    .unwrap();
+    let json = resources_of(dir.path(), &listener, true, gpu_resources(Some(70))).await;
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let app = &value["app"][0];
+    assert_eq!(app["pid"], std::process::id());
+    let (state, bytes) = if cfg!(target_os = "linux") {
+        ("measured", serde_json::json!(0))
+    } else if cfg!(windows) {
+        ("unsupported", serde_json::Value::Null)
+    } else {
+        ("unavailable", serde_json::Value::Null)
+    };
+    assert_eq!(app["video"]["state"], state);
+    assert_eq!(app["video_driver_bytes"], bytes);
+    // The daemon's number is the daemon's.
+    assert_eq!(value["daemon"]["daemon"]["video_driver_bytes"], 70 << 20);
+    let total = &value["total"];
+    assert_eq!(total["video_partial"], bytes.is_null());
+    assert_eq!(total["video_local_bytes"].is_null(), bytes.is_null());
 }
 
 #[test]

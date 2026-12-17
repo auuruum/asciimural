@@ -106,7 +106,7 @@ width, height}`, or `null` when the desktop doesn't say), `refresh_mhz`
 otherwise it has `selection` (the setting behind the displayed wallpaper),
 `name` (the displayed wallpaper's title, or `error`), and `error` (boolean).
 The configured `auto` preference is not a renderer. FPS counts successful
-submissions over a trailing two-second window, sampled in 250 ms buckets;
+submissions over the last 2 to 2.25 seconds, in steps of 0.5;
 skipped duplicate frames don't count. FPS reads zero while drawing is
 paused and drops to zero when a static/idle screen stops presenting.
 
@@ -141,21 +141,42 @@ even if the title and other public fields are unchanged; refresh the preview.
 
 The `response.resources` object contains:
 
-- `daemon`: `{pid, cpu_percent, memory_bytes, video_driver_bytes}`. CPU is a
+- `daemon`: `{pid, cpu_percent, memory_bytes, video_driver_bytes, video}`. CPU is a
   percentage of **one core** over roughly ten seconds (shorter at startup).
   CPU is null until a usable delta exists or when sampling fails; zero means
   measured idle. Memory is RSS (working set on Windows), or null when the
-  OS does not provide it. Driver-reported video memory is nullable.
+  OS does not provide it. `video_driver_bytes` is the local video memory
+  that the OS or driver counts for this process (the sum over
+  `video.adapters[].local`): 0 is measured, null means that any part of it
+  is unknown.
   Version 3 changes CPU and memory from numbers to nullable values; version 2
   clients and daemons must be upgraded together.
-- `gpu`, `software`: adapter names, null when not open. `video_bytes`: the
-  renderer's own estimate, including shared buffers. Do not add it to the
-  driver measurement.
+- `daemon.video` (additive in v3, absent from older daemons): the
+  measurement in detail, taken by the daemon about itself.
+  - `state`: `measured`; `unsupported` (can't be measured from here, now or
+    later); or `unavailable` (failed this time, or the driver lacks the
+    counter). `detail` says why, for people, unless it is `measured`.
+  - `adapters`: one entry per adapter the process holds memory on, however
+    many devices, APIs and screens share it; empty with `measured` means
+    none. Each has `id` (stable until the computer restarts; not for
+    settings), `name`, `source` (`dxgi`, `drm`, `nvml` or `metal`), `local`
+    and `non_local`. Those are null when that counter is missing, else
+    `{used_bytes, budget_bytes}`; the budget is null where the OS has none.
+  - `local` is the adapter's own memory, or system memory on one without
+    any; `non_local` is other system memory it uses.
+- `gpu`, `software`: names of the open adapters, null when not open.
+  `video_bytes`: the renderer's own **estimate**, including shared buffers
+  once. It is part of what `daemon` measures; do not add the two.
 - `screens`: entries with `id`, `name`, `wallpaper`, `renderer`, `heavy` as
-  in status, plus `software` (boolean), `fps_target`, `fps`, `cpu_percent`,
+  in status, plus `adapter`, `software` (boolean), `fps_target`, `fps`, `cpu_percent`,
   `frame_cpu_ms`, `frame_gpu_ms` (nullable; shader timestamps, or a timed
   frame per second on a GPU without them) and
-  `video_bytes` (per-screen estimate, not the shared atlas). Per-screen
+  `video_bytes` (per-screen estimate, not the shared atlas; 0 on the GPU
+  means nothing was drawn there yet). `adapter` (additive in v3) is what
+  really draws the screen: `name`, `backend` (`dx12`, `vulkan`, `metal`,
+  `gl`) and `kind` (`integrated`, `discrete`, `virtual`, `software`,
+  `other`). It is absent when the CPU draws without one, while no path is
+  selected, and from older daemons. Per-screen
   timings exclude the first draw after a wallpaper or renderer change, so
   adapter setup and pipeline compilation don't affect the runtime budget.
   They cover only drawing since the screen last stopped (paused, or nothing
@@ -164,8 +185,13 @@ The `response.resources` object contains:
 The CLI's separate `resources --json` format has `resources: 2` (version 1
 used non-null process CPU and memory),
 `daemon_running`, `daemon` (the IPC resources object), `app` (array of
-process measurements), and `total` (`cpu_percent`, `memory_bytes`,
-`video_bytes`, `video_partial`). With no daemon, `daemon` and `total` are
+process measurements, like `daemon.daemon`), and `total` (`cpu_percent`,
+`memory_bytes`, `video_bytes`, `video_partial`, `video_local_bytes`,
+`video_non_local_bytes`). `video_bytes` falls back to the daemon's estimate
+and leaves out an app without a measurement; `video_partial` is then true.
+The last two are measurements only, null if any process lacks one. They,
+`video` and `adapter` were added without a new version: ignore fields you
+don't know. With no daemon, `daemon` and `total` are
 null and the command exits 1. In snapshot mode a running app adds a ten
 second CPU sample; `--watch` instead builds a rolling average. Total CPU or
 memory is null if any included process lacks that sample.
@@ -175,7 +201,9 @@ lock (`app.pid` in the runtime directory: PID and OS start time), never by
 scanning other processes. `app_state` is `none` (no app), `running`,
 `exited` (the recorded process is gone, or its PID now belongs to another
 process) or `unavailable` (it exists but the OS won't report it; `app` then
-holds one entry with null CPU and memory). `app_pid` is the recorded PID or
+holds one entry with null CPU and memory). Windows and macOS tell only a
+process itself about its video memory, so there the CLI reports the app's as
+`unsupported` or `unavailable`, never its own; the app's Settings show it. `app_pid` is the recorded PID or
 null. An exited app is absent from `app` rather than reported as idle.
 
 ## Subscription

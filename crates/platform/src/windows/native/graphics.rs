@@ -15,7 +15,7 @@ pub(super) use hardware::Hardware;
 use std::time::Duration;
 
 use asciimural_core::{Grid, Placement, Rgb};
-use asciimural_shader::GpuRequest;
+use asciimural_shader::{AdapterId, GpuRequest};
 
 pub(super) use crate::failure::Failure;
 use crate::{Adapters, Frame, Picture, ScreenId};
@@ -145,8 +145,8 @@ pub(super) trait Graphics {
     /// Screens whose device failed since the last call. Their swapchains
     /// are already closed.
     fn failures(&mut self) -> Vec<Lost>;
-    /// The adapter that presents screen `id`, by name and API.
-    fn adapter(&self, id: ScreenId) -> Option<String>;
+    /// The adapter that presents screen `id`.
+    fn adapter(&self, id: ScreenId) -> Option<AdapterId>;
     /// The devices that are open now.
     fn adapters(&self) -> Adapters;
     /// Video memory held for this screen's swapchain and buffers.
@@ -188,7 +188,7 @@ impl Graphics for NoGraphics {
     fn failures(&mut self) -> Vec<Lost> {
         Vec::new()
     }
-    fn adapter(&self, _: ScreenId) -> Option<String> {
+    fn adapter(&self, _: ScreenId) -> Option<AdapterId> {
         None
     }
     fn adapters(&self) -> Adapters {

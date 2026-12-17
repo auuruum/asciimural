@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use asciimural_core::Grid;
 use asciimural_core::config::GpuPreference;
 
-use crate::{AdapterChoice, Gpu, Runner, ShaderFrame};
+use crate::{AdapterChoice, AdapterId, Gpu, Runner, ShaderFrame};
 
 /// Bounds how often something lost is replaced: a few attempts, each after
 /// a longer delay. They are available again after a calm period without
@@ -83,7 +83,7 @@ pub trait Compute {
     fn check(&self) -> Result<(), String>;
     fn is_software(&self) -> bool;
     /// The adapter that really runs, for logs and resource reports.
-    fn name(&self) -> String;
+    fn adapter(&self) -> AdapterId;
 }
 
 impl Compute for Gpu {
@@ -96,8 +96,8 @@ impl Compute for Gpu {
     fn is_software(&self) -> bool {
         Gpu::is_software(self)
     }
-    fn name(&self) -> String {
-        self.describe()
+    fn adapter(&self) -> AdapterId {
+        self.info().into()
     }
 }
 
@@ -217,7 +217,7 @@ impl SharedDevice {
             let lost = matches!(self.state, State::Lost { .. });
             match (self.open)(self.choice, &self.gpu) {
                 Ok(device) => {
-                    log::info!("adapter for shaders: {}", device.name());
+                    log::info!("adapter for shaders: {}", device.adapter());
                     self.state = State::Open(device);
                 }
                 Err(error) if lost => return Err(self.lost(error, true, now)),
@@ -267,12 +267,17 @@ impl SharedDevice {
         }
     }
 
-    /// The adapter's name while it is open.
-    pub fn name(&self) -> Option<String> {
+    /// The adapter while it is open.
+    pub fn adapter(&self) -> Option<AdapterId> {
         match &self.state {
-            State::Open(device) => Some(device.name()),
+            State::Open(device) => Some(device.adapter()),
             _ => None,
         }
+    }
+
+    /// The adapter's name while it is open.
+    pub fn name(&self) -> Option<String> {
+        self.adapter().map(|a| a.to_string())
     }
 
     /// Closes the adapter once nothing runs a shader on it; a failure is
@@ -280,7 +285,7 @@ impl SharedDevice {
     pub fn release_unless(&mut self, used: bool) {
         if !used && !matches!(self.state, State::Closed) {
             if let State::Open(device) = &self.state {
-                log::info!("no shader needs {} any more; closing it", device.name());
+                log::info!("no shader needs {} any more; closing it", device.adapter());
             }
             self.state = State::Closed;
         }

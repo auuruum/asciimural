@@ -49,7 +49,8 @@ fn seen(host: &Still, id: ScreenId) -> Vec<&str> {
     let of = host.gpus.iter().filter(|g| g.0 == id);
     of.map(|(_, gpu)| match gpu {
         ScreenGpu::Unused => "unused",
-        ScreenGpu::Used(name) | ScreenGpu::Unavailable(name) => name,
+        ScreenGpu::Used(gpu) => &gpu.name,
+        ScreenGpu::Unavailable(reason) => reason,
     })
     .collect()
 }

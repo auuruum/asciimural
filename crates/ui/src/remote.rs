@@ -26,6 +26,8 @@ use crate::theme;
 
 /// How often to look for a daemon that isn't running.
 const RETRY: Duration = Duration::from_secs(1);
+/// Measurements older than this aren't shown any more.
+const STALE: Duration = Duration::from_secs(5);
 const STARTUP_DEADLINE: Duration = Duration::from_secs(10);
 /// Attempts at an edit when the file keeps changing underneath it.
 const EDIT_ATTEMPTS: usize = 3;
@@ -177,6 +179,8 @@ pub struct Remote {
     pub resources: Option<asciimural_ipc::Resources>,
     pub app_usage: Option<asciimural_ipc::ProcessUsage>,
     sampled: Option<std::time::Instant>,
+    /// When `resources` arrived.
+    measured: Option<std::time::Instant>,
     // The worker processes writes in order. Only its explicit replies
     // retire edits; a settings snapshot may predate any of them.
     confirmed: String,
@@ -262,6 +266,7 @@ impl Remote {
             resources: None,
             app_usage: None,
             sampled: None,
+            measured: None,
             status: Status {
                 desktop_error: None,
                 paused: false,
@@ -303,6 +308,8 @@ impl Remote {
                         self.active.clear();
                         self.requested.clear();
                         self.resources = None;
+                        self.app_usage = None;
+                        self.measured = None;
                         self.sampled = None;
                         self.status.paused = false;
                     }
@@ -314,6 +321,7 @@ impl Remote {
                 Update::Status(status) => self.status = status,
                 Update::Resources(resources, app) => {
                     self.resources = Some(resources);
+                    self.measured = Some(std::time::Instant::now());
                     self.app_usage = app;
                 }
                 Update::Event(event) => self.event(event),
@@ -443,7 +451,12 @@ impl Remote {
                     None => screens.push(screen),
                 }
             }
-            Event::ScreenRemoved { id } => screens.retain(|s| s.id != id),
+            Event::ScreenRemoved { id } => {
+                screens.retain(|s| s.id != id);
+                if let Some(resources) = &mut self.resources {
+                    resources.screens.retain(|s| s.id != id);
+                }
+            }
             Event::WallpaperChanged { id, wallpaper } => {
                 if let Some(s) = screens.iter_mut().find(|s| s.id == id) {
                     s.wallpaper = Some(wallpaper);
@@ -506,6 +519,13 @@ impl Remote {
         if let Some(tx) = &self.tx
             && self.is_up()
         {
+            // Settings was closed, or the daemon stopped answering: old
+            // numbers would look like current ones.
+            if self.measured.is_some_and(|t| t.elapsed() >= STALE) {
+                self.resources = None;
+                self.app_usage = None;
+                self.measured = None;
+            }
             if self.sampled.is_none_or(|t| t.elapsed() >= RETRY) {
                 self.sampled = Some(std::time::Instant::now());
                 let _ = tx.send(Command::Request(Request::Resources));
@@ -763,9 +783,8 @@ fn worker(
                             },
                             command = commands.recv() => match command {
                                 Some(Command::Request(Request::Resources)) => {
-                                    use asciimural_platform::process;
                                     if let Ok(Response::Resources { resources }) = request(endpoint, Request::Resources).await {
-                                        let app = process::process(process::own_pid()).map(|p| meter.sample(&p));
+                                        let app = Some(meter.sample_own());
                                         notify.send(Update::Resources(resources, app));
                                     }
                                 }
@@ -1526,6 +1545,76 @@ mod tests {
         assert!(remote.notice.is_some());
         assert_eq!(remote.config.screen("DP-1").wallpaper, "planet");
         assert_eq!(remote.config.screen("DP-2").wallpaper, "fire");
+    }
+
+    fn resources(screens: &[u32]) -> asciimural_ipc::Resources {
+        let screen = |&id: &u32| asciimural_ipc::ScreenUsage {
+            id,
+            name: format!("DP-{id}"),
+            wallpaper: None,
+            renderer: None,
+            adapter: None,
+            software: false,
+            fps_target: 0.0,
+            fps: 0.0,
+            cpu_percent: 0.0,
+            frame_cpu_ms: 0.0,
+            frame_gpu_ms: None,
+            video_bytes: 0,
+            heavy: None,
+        };
+        asciimural_ipc::Resources {
+            daemon: usage(1),
+            gpu: None,
+            software: None,
+            video_bytes: 0,
+            screens: screens.iter().map(screen).collect(),
+        }
+    }
+
+    fn usage(pid: u32) -> asciimural_ipc::ProcessUsage {
+        asciimural_ipc::ProcessUsage {
+            pid,
+            cpu_percent: None,
+            memory_bytes: None,
+            video_driver_bytes: None,
+            video: None,
+        }
+    }
+
+    #[test]
+    fn old_measurements_and_removed_screens_disappear() {
+        let mut remote = Remote::empty();
+        remote.link = Link::Up;
+        let (tx, rx) = mpsc::channel();
+        remote.rx = Some(rx);
+        let (commands, mut queue) = tokio_mpsc::unbounded_channel();
+        remote.tx = Some(commands);
+        let ctx = egui::Context::default();
+        let measured = || Update::Resources(resources(&[1, 2]), Some(usage(2)));
+
+        tx.send(measured()).unwrap();
+        tx.send(Update::Event(Event::ScreenRemoved { id: 1 }))
+            .unwrap();
+        remote.poll();
+        remote.refresh_resources(&ctx);
+        let shown = remote.resources.as_ref().unwrap();
+        assert_eq!(shown.screens.len(), 1, "not until the next sample");
+        assert_eq!(shown.screens[0].id, 2);
+
+        // The daemon stopped answering, or Settings was closed for a while.
+        remote.measured = std::time::Instant::now().checked_sub(STALE);
+        remote.refresh_resources(&ctx);
+        assert!(remote.resources.is_none() && remote.app_usage.is_none());
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(Command::Request(Request::Resources))
+        ));
+
+        tx.send(measured()).unwrap();
+        tx.send(Update::Link(Link::Down("stopped".into()))).unwrap();
+        remote.poll();
+        assert!(remote.resources.is_none() && remote.app_usage.is_none());
     }
 
     #[tokio::test]

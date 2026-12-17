@@ -99,6 +99,7 @@ Same workflow, one prompt each:
       bare-desktop focus and non-collection of keys typed in other apps
       under [ADR 0010](adr/0010-input.md).
 - [ ] macOS, including `UNUserNotificationCenter` and native resource reporting
+      (GPU memory is already measured)
 - [ ] X11
 - [ ] Image/GIF import
 - [ ] Playlists (design and approve in `docs/design.md` first)

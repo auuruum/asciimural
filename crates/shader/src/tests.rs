@@ -698,15 +698,24 @@ impl Compute for Fake {
     }
     fn check(&self) -> Result<(), String> {
         if self.broken.get() {
-            return Err(format!("{} failed: device lost", self.name()));
+            return Err(format!("{} failed: device lost", self.adapter().name));
         }
         Ok(())
     }
     fn is_software(&self) -> bool {
         self.software
     }
-    fn name(&self) -> String {
-        if self.software { "Soft" } else { "Hard" }.into()
+    fn adapter(&self) -> AdapterId {
+        let (name, class) = if self.software {
+            ("Soft", wgpu::DeviceType::Cpu)
+        } else {
+            ("Hard", wgpu::DeviceType::DiscreteGpu)
+        };
+        AdapterId {
+            name: name.into(),
+            backend: wgpu::Backend::Vulkan,
+            class,
+        }
     }
 }
 
@@ -795,7 +804,7 @@ impl Bench {
 fn a_lost_device_is_closed_and_reopened_after_a_delay() {
     let mut b = Bench::new(AdapterChoice::Software);
     b.draw(0, 0).unwrap();
-    assert_eq!(b.device.name().as_deref(), Some("Soft"));
+    assert_eq!(b.device.name().as_deref(), Some("Soft (Vulkan, software)"));
     assert_eq!(b.lose(10), Some(MS * 500));
     assert_eq!(b.device.name(), None, "not reported while it is gone");
     // Other targets that still ask don't use or reopen it early.
@@ -803,7 +812,7 @@ fn a_lost_device_is_closed_and_reopened_after_a_delay() {
     assert_eq!(b.opened.borrow().len(), 1);
     b.draw(510, 0).unwrap();
     assert_eq!(b.opened.borrow().len(), 2);
-    assert_eq!(b.device.name().as_deref(), Some("Soft"));
+    assert_eq!(b.device.name().as_deref(), Some("Soft (Vulkan, software)"));
 }
 
 #[test]
@@ -853,14 +862,17 @@ fn an_adapter_missing_after_a_reset_is_waited_for() {
 fn any_moves_to_software_once_hardware_keeps_failing() {
     let mut b = Bench::new(AdapterChoice::Any);
     b.draw(0, 0).unwrap();
-    assert_eq!(b.device.name().as_deref(), Some("Hard"));
+    assert_eq!(
+        b.device.name().as_deref(),
+        Some("Hard (Vulkan, DiscreteGpu)")
+    );
     b.lose(0);
     b.draw(500, 0).unwrap();
     b.lose(500);
     b.draw(3_500, 0).unwrap();
     assert_eq!(b.lose(3_500), Some(Duration::ZERO), "at once");
     b.draw(3_500, 0).unwrap();
-    assert_eq!(b.device.name().as_deref(), Some("Soft"));
+    assert_eq!(b.device.name().as_deref(), Some("Soft (Vulkan, software)"));
     assert_eq!(b.opened.borrow().last(), Some(&AdapterChoice::Software));
 }
 
@@ -875,13 +887,16 @@ fn a_new_preference_reopens_the_device_and_forgets_failures() {
     b.draw(3_500, 0).unwrap();
     b.lose(3_500);
     b.draw(3_500, 0).unwrap();
-    assert_eq!(b.device.name().as_deref(), Some("Soft"));
+    assert_eq!(b.device.name().as_deref(), Some("Soft (Vulkan, software)"));
     // Any other GPU deserves a try, with all its attempts.
     let named = GpuPreference::Named("Other".into());
     assert!(b.device.prefer(&named));
     assert_eq!(b.device.name(), None);
     b.draw(3_501, 0).unwrap();
-    assert_eq!(b.device.name().as_deref(), Some("Hard"));
+    assert_eq!(
+        b.device.name().as_deref(),
+        Some("Hard (Vulkan, DiscreteGpu)")
+    );
     assert_eq!(b.preferred.borrow().last(), Some(&named));
     assert!(!b.device.prefer(&named), "the same setting changes nothing");
     assert_eq!(b.lose(3_502), Some(MS * 500));

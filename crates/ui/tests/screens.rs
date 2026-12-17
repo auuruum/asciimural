@@ -8,7 +8,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use asciimural_core::{Config, builtin};
-use asciimural_ipc::{Request, ScreenArea, ScreenStatus, Status, WallpaperStatus};
+use asciimural_ipc::{
+    AdapterMemory, MemorySegment, ProcessUsage, Renderer, Request, ScreenAdapter, ScreenArea,
+    ScreenStatus, Status, VideoMemory, VideoState, WallpaperStatus,
+};
 use asciimural_ui::{App, Clock, Command, Entry, Remote, Tab};
 use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -52,6 +55,59 @@ fn screen(
     }
 }
 
+fn segment(used_mib: u64, budget_mib: Option<u64>) -> Option<MemorySegment> {
+    Some(MemorySegment {
+        used_bytes: used_mib << 20,
+        budget_bytes: budget_mib.map(|n| n << 20),
+    })
+}
+
+fn usage(pid: u32, cpu: f64, ram_mib: u64, video: VideoMemory) -> ProcessUsage {
+    ProcessUsage {
+        pid,
+        cpu_percent: Some(cpu),
+        memory_bytes: Some(ram_mib << 20),
+        video_driver_bytes: video.local(),
+        video: Some(video),
+    }
+}
+
+fn measured(adapters: Vec<AdapterMemory>) -> VideoMemory {
+    VideoMemory {
+        state: VideoState::Measured,
+        detail: None,
+        adapters,
+    }
+}
+
+fn unmeasured(state: VideoState, why: &str) -> VideoMemory {
+    VideoMemory {
+        state,
+        detail: Some(why.into()),
+        adapters: vec![],
+    }
+}
+
+const GEFORCE: &str = "NVIDIA GeForce RTX 4060";
+
+fn on(name: &str, local: Option<MemorySegment>, non_local: Option<MemorySegment>) -> AdapterMemory {
+    AdapterMemory {
+        id: name.into(),
+        name: name.into(),
+        source: "dxgi".into(),
+        local,
+        non_local,
+    }
+}
+
+fn adapter(name: &str, backend: &str, kind: &str) -> Option<ScreenAdapter> {
+    Some(ScreenAdapter {
+        name: name.into(),
+        backend: backend.into(),
+        kind: kind.into(),
+    })
+}
+
 fn app() -> App {
     let status = Status {
         desktop_error: None,
@@ -70,18 +126,14 @@ fn app() -> App {
         Config::STARTER
     );
     let mut remote = Remote::fixed(status, &settings, library);
-    let daemon = asciimural_ipc::ProcessUsage {
-        pid: 42,
-        cpu_percent: Some(1.2),
-        memory_bytes: Some(168 << 20),
-        video_driver_bytes: Some(76 << 20),
-    };
-    remote.app_usage = Some(asciimural_ipc::ProcessUsage {
-        pid: 43,
-        cpu_percent: Some(2.0),
-        memory_bytes: Some(128 << 20),
-        video_driver_bytes: Some(32 << 20),
-    });
+    let daemon = usage(
+        42,
+        1.2,
+        168,
+        measured(vec![on(GEFORCE, segment(76, None), None)]),
+    );
+    let own = measured(vec![on(GEFORCE, segment(32, None), None)]);
+    remote.app_usage = Some(usage(43, 2.0, 128, own));
     remote.resources = Some(asciimural_ipc::Resources {
         daemon,
         gpu: Some("NVIDIA GeForce RTX 4060 (Vulkan)".into()),
@@ -96,6 +148,7 @@ fn app() -> App {
                 name: s.name.clone(),
                 wallpaper: s.wallpaper.clone(),
                 renderer: Some(asciimural_ipc::Renderer::Gpu),
+                adapter: adapter(GEFORCE, "vulkan", "discrete"),
                 software: false,
                 fps_target: 12.0,
                 fps: 12.0,
@@ -554,10 +607,64 @@ fn screens_on_different_gpus_name_their_own() {
         "Intel(R) Iris(R) Xe Graphics (Dx12, IntegratedGpu)",
         "NVIDIA GeForce RTX 4060 Laptop GPU (Dx12, DiscreteGpu)",
     ];
-    a.remote.status.screens[0].gpu = Some(names[0].into());
-    a.remote.status.screens[1].gpu = Some(names[1].into());
-    a.remote.resources.as_mut().unwrap().gpu = Some(names.join(", "));
-    snapshot(&mut harness_sized(a, 1000.0), "settings_two_gpus");
+    let iris = "Intel(R) Iris(R) Xe Graphics";
+    let geforce = "NVIDIA GeForce RTX 4060 Laptop GPU";
+    let r = a.remote.resources.as_mut().unwrap();
+    r.gpu = Some(names.join(", "));
+    r.daemon.video = Some(measured(vec![
+        on(iris, segment(41, Some(7168)), segment(0, Some(512))),
+        on(geforce, segment(35, Some(7396)), segment(12, Some(15_800))),
+    ]));
+    r.screens[0].adapter = adapter(iris, "dx12", "integrated");
+    r.screens[1].adapter = adapter(geforce, "dx12", "discrete");
+    r.screens[2].adapter = adapter(geforce, "vulkan", "discrete");
+    let mut h = harness_sized(a, 1200.0);
+    h.run();
+    h.get_by_label(&format!("{iris} · DirectX 12 · integrated"));
+    h.get_by_label(&format!("{geforce} · Vulkan · discrete"));
+    h.get_by_label(&format!(
+        "{geforce}: 35 of 7396 MiB local · 12 of 15800 MiB non-local"
+    ));
+    snapshot(&mut h, "settings_two_gpus");
+}
+
+#[test]
+fn resources_tell_zero_estimates_and_missing_measurements_apart() {
+    let _gpu = gpu();
+    let mut a = app();
+    a.tab = Tab::Settings;
+    let r = a.remote.resources.as_mut().unwrap();
+    r.daemon = usage(
+        42,
+        1.2,
+        168,
+        unmeasured(
+            VideoState::Unavailable,
+            "the driver has no memory counters for GeForce",
+        ),
+    );
+    r.software = Some("llvmpipe (Vulkan, software)".into());
+    r.video_bytes = 25 << 20;
+    // Software, the CPU alone, and a GPU that hasn't drawn yet.
+    r.screens[0].renderer = Some(Renderer::Cpu);
+    r.screens[0].software = true;
+    r.screens[0].adapter = adapter("llvmpipe", "vulkan", "software");
+    r.screens[0].frame_gpu_ms = None;
+    r.screens[1].renderer = Some(Renderer::Cpu);
+    r.screens[1].adapter = None;
+    r.screens[1].frame_gpu_ms = None;
+    for s in &mut r.screens {
+        s.video_bytes = 0;
+    }
+    // This app's window has no GPU: that is measured, and zero.
+    a.remote.app_usage = Some(usage(43, 2.0, 128, measured(vec![])));
+    let mut h = harness_sized(a, 1200.0);
+    h.run();
+    h.get_by_label("Daemon: 1.2% CPU · 168 MiB RAM · ~25 MiB VRAM");
+    h.get_by_label("App: 2.0% CPU · 128 MiB RAM · 0 MiB VRAM");
+    h.get_by_label("No VRAM measurement: the driver has no memory counters for GeForce");
+    h.get_by_label("llvmpipe · Vulkan · software");
+    snapshot(&mut h, "settings_resources_unmeasured");
 }
 
 #[test]

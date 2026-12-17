@@ -9,7 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use asciimural_render_gpu::Renderer;
-use asciimural_shader::{GpuRequest, Kinds, Offer, OpenError, explain, has_compute};
+use asciimural_shader::{AdapterId, GpuRequest, Kinds, Offer, OpenError, explain, has_compute};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
@@ -18,7 +18,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use super::{Api, Failure, Graphics, Kept, Lost, NO_HARDWARE, NativeWindow, Shown};
-use crate::gpu::{Surface, adapter_name, surface_config};
+use crate::gpu::{Surface, surface_config};
 use crate::{Adapters, Frame, GpuPreference, ScreenId, Waker};
 
 /// The Host loop paces each screen at its own refresh rate. A mailbox
@@ -41,7 +41,7 @@ struct Device {
     /// [`Hardware`] start a new one since.
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
-    name: String,
+    id: AdapterId,
     renderer: Renderer,
     /// The preference that chose this adapter. Under another one, the
     /// adapters have to be compared again.
@@ -170,7 +170,7 @@ impl Hardware {
                 && device.serves(request)
                 && let Some(surface) = share(device, window)?
             {
-                log::info!("screen {id}: sharing {}", device.name);
+                log::info!("screen {id}: sharing {}", device.id);
                 return Ok((key, surface));
             }
         }
@@ -205,7 +205,7 @@ impl Hardware {
             {
                 if let Some(surface) = share(device, window)? {
                     device.preference = request.preference.clone();
-                    log::info!("screen {id}: sharing {}", device.name);
+                    log::info!("screen {id}: sharing {}", device.id);
                     return Ok((key, surface));
                 }
                 continue;
@@ -232,7 +232,7 @@ impl Hardware {
         surface: &wgpu::Surface<'_>,
         request: &GpuRequest,
     ) -> Result<(u32, wgpu::SurfaceConfiguration), String> {
-        let name = adapter_name(adapter);
+        let name = AdapterId::from(&adapter.get_info());
         let wake = self.wake.clone();
         let (config, renderer) = surface_config(surface, adapter, PRESENT)
             .and_then(|config| Ok((config, Renderer::new(adapter, move || wake.wake())?)))
@@ -246,7 +246,7 @@ impl Hardware {
                 api,
                 instance: instance.clone(),
                 adapter: adapter.clone(),
-                name,
+                id: name,
                 renderer,
                 preference: request.preference.clone(),
             },
@@ -260,7 +260,7 @@ impl Hardware {
         self.devices.retain(|key, device| {
             let used = screens.values().any(|s| s.device == *key);
             if !used {
-                log::info!("no screen presents with {}; closing it", device.name);
+                log::info!("no screen presents with {}; closing it", device.id);
             }
             used
         });
@@ -474,7 +474,7 @@ impl Graphics for Hardware {
         let mut screens = Vec::new();
         for (key, error) in failed {
             let device = &self.devices[&key];
-            log::warn!("{} failed: {error}", device.name);
+            log::warn!("{} failed: {error}", device.id);
             // A removed adapter makes its DXGI factory stale: list the
             // adapters with a new instance. Healthy devices keep theirs.
             self.instances.remove(&device.api);
@@ -494,13 +494,13 @@ impl Graphics for Hardware {
         screens
     }
 
-    fn adapter(&self, id: ScreenId) -> Option<String> {
+    fn adapter(&self, id: ScreenId) -> Option<AdapterId> {
         let device = self.screens.get(&id)?.device;
-        Some(self.devices.get(&device)?.name.clone())
+        Some(self.devices.get(&device)?.id.clone())
     }
 
     fn adapters(&self) -> Adapters {
-        let names: Vec<_> = self.devices.values().map(|d| d.name.as_str()).collect();
+        let names: Vec<_> = self.devices.values().map(|d| d.id.to_string()).collect();
         Adapters {
             gpu: (!names.is_empty()).then(|| names.join(", ")),
             gpu_memory: self

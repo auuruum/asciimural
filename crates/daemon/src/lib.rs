@@ -579,7 +579,7 @@ impl Host for Daemon {
     fn gpu_changed(&mut self, id: ScreenId, gpu: ScreenGpu) {
         let (gpu, problem) = match gpu {
             ScreenGpu::Unused => (None, None),
-            ScreenGpu::Used(name) => (Some(name), None),
+            ScreenGpu::Used(gpu) => (Some(gpu), None),
             ScreenGpu::Unavailable(reason) => (None, Some(reason)),
         };
         if let Some(output) = self.outputs.get_mut(&id) {

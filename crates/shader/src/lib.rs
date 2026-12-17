@@ -29,9 +29,12 @@ use asciimural_core::config::GpuPreference;
 use asciimural_core::{Cell, Effects, Grid, InputState, Rgb, Wallpaper, effects};
 use bytemuck::{Pod, Zeroable};
 
-pub use adapter::{AdapterChoice, OpenError, has_compute, install_hint};
+pub use adapter::{AdapterChoice, AdapterId, OpenError, has_compute, install_hint};
 pub use compile::CompileError;
 pub use gpus::{GpuRequest, Kinds, Offer, explain, find_gpu, gpu_names};
+/// The graphics API and class in [`AdapterId`], for crates without wgpu.
+pub use wgpu::{Backend as GpuBackend, DeviceType as GpuClass};
+
 pub use recover::{Compute, DrawError, Opened, Retry, SharedDevice};
 
 /// Seconds `dt` is capped to, so a paused screen doesn't jump.

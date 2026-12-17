@@ -11,6 +11,7 @@ use asciimural_platform::process::{self, Lookup};
 use serde_json::json;
 
 use crate::BoxError;
+use crate::remote::printable;
 
 const MIB: f64 = 1024.0 * 1024.0;
 const BAR: usize = 16;
@@ -65,13 +66,29 @@ fn app(endpoint: Option<&Endpoint>, meters: &mut BTreeMap<u32, ProcessMeter>) ->
                 cpu_percent: None,
                 memory_bytes: None,
                 video_driver_bytes: None,
+                video: Some(asciimural_ipc::VideoMemory {
+                    detail: Some("the system doesn't let this process be read".into()),
+                    ..Default::default()
+                }),
             }),
             pid,
         },
     }
 }
 
-fn totals(r: &Resources, apps: &[ProcessUsage]) -> (Option<f64>, Option<u64>, u64, bool) {
+struct Totals {
+    cpu: Option<f64>,
+    memory: Option<u64>,
+    /// Driver numbers; asciimural's own estimate for a daemon without them,
+    /// and nothing for an app without them: then `partial` is set.
+    video: u64,
+    partial: bool,
+    /// Measured only: `None` if any process lacks a number.
+    local: Option<u64>,
+    non_local: Option<u64>,
+}
+
+fn totals(r: &Resources, apps: &[ProcessUsage]) -> Totals {
     let cpu = r.daemon.cpu_percent.and_then(|start| {
         apps.iter()
             .try_fold(start, |sum, p| Some(sum + p.cpu_percent?))
@@ -80,14 +97,25 @@ fn totals(r: &Resources, apps: &[ProcessUsage]) -> (Option<f64>, Option<u64>, u6
         apps.iter()
             .try_fold(start, |sum, p| Some(sum + p.memory_bytes?))
     });
-    let vram = r.daemon.video_driver_bytes.unwrap_or(r.video_bytes)
+    let video = r.daemon.video_driver_bytes.unwrap_or(r.video_bytes)
         + apps
             .iter()
             .filter_map(|p| p.video_driver_bytes)
             .sum::<u64>();
     let partial = r.daemon.video_driver_bytes.is_none()
         || apps.iter().any(|p| p.video_driver_bytes.is_none());
-    (cpu, ram, vram, partial)
+    let measured = |of: fn(&asciimural_ipc::VideoMemory) -> Option<u64>| {
+        let mut processes = std::iter::once(&r.daemon).chain(apps);
+        processes.try_fold(0, |sum, p| Some(sum + p.video.as_ref().and_then(of)?))
+    };
+    Totals {
+        cpu,
+        memory: ram,
+        video,
+        partial,
+        local: measured(asciimural_ipc::VideoMemory::local),
+        non_local: measured(asciimural_ipc::VideoMemory::non_local),
+    }
 }
 
 fn fetch(
@@ -128,8 +156,15 @@ pub fn run(watch: bool, json: bool) -> Result<(), BoxError> {
         let apps: Vec<ProcessUsage> = app.usage.iter().cloned().collect();
         if json {
             let total = resources.as_ref().ok().map(|r| {
-                let (cpu, ram, video, partial) = totals(r, &apps);
-                json!({"cpu_percent":cpu, "memory_bytes":ram, "video_bytes":video, "video_partial":partial})
+                let t = totals(r, &apps);
+                json!({
+                    "cpu_percent": t.cpu,
+                    "memory_bytes": t.memory,
+                    "video_bytes": t.video,
+                    "video_partial": t.partial,
+                    "video_local_bytes": t.local,
+                    "video_non_local_bytes": t.non_local,
+                })
             });
             println!(
                 "{}",
@@ -191,6 +226,12 @@ fn mib(bytes: u64) -> String {
     format!("{:.0} MiB", bytes as f64 / MIB)
 }
 
+/// A number asciimural worked out itself. Nothing is exactly nothing.
+fn estimate(bytes: u64) -> String {
+    let mark = if bytes > 0 { "~" } else { "" };
+    format!("{mark}{}", mib(bytes))
+}
+
 fn report(
     resources: Result<&Resources, &String>,
     app: &App,
@@ -212,6 +253,15 @@ fn report(
             s.push_str("  VRAM n/a (driver)");
         }
         s.push('\n');
+        let Some(video) = &p.video else {
+            return;
+        };
+        for adapter in &video.adapters {
+            let _ = writeln!(s, "{:<7} {}", "", printable(&adapter.to_string()));
+        }
+        if let Some(why) = &video.detail {
+            let _ = writeln!(s, "{:<7} VRAM n/a: {}", "", printable(why));
+        }
     };
     let r = match resources {
         Ok(r) => r,
@@ -270,8 +320,11 @@ fn report(
             sc.frame_cpu_ms,
             sc.frame_gpu_ms
                 .map_or("—".to_owned(), |g| format!("{g:.2} ms")),
-            mib(sc.video_bytes),
+            sc.video_estimate().map_or("—".to_owned(), estimate),
         );
+        if let Some(adapter) = &sc.adapter {
+            let _ = writeln!(s, "{:<10} {}", "", printable(&adapter.to_string()));
+        }
         if let Some(h) = &sc.heavy {
             let _ = writeln!(s, "{:<10} heavy: {}", "", h.detail.escape_debug());
         }
@@ -282,13 +335,21 @@ fn report(
     if r.screens.iter().any(|s| s.software) {
         let _ = writeln!(s, "cpu* = a shader on the software adapter");
     }
-    let (cpu, ram, vram, partial) = totals(r, apps);
+    if r.screens.iter().any(|s| s.video_bytes > 0) {
+        let _ = writeln!(s, "~ = asciimural's estimate, part of the daemon's VRAM");
+    }
+    let t = totals(r, apps);
+    let (cpu, ram, partial) = (t.cpu, t.memory, t.partial);
     let _ = writeln!(
         s,
         "\ntotal: {} CPU · {} RAM · {} VRAM{}",
         cpu.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.1}%")),
         ram.map_or_else(|| "n/a".to_owned(), mib),
-        mib(vram),
+        if r.daemon.video_driver_bytes.is_some() {
+            mib(t.video)
+        } else {
+            estimate(t.video)
+        },
         if !partial {
             ""
         } else {

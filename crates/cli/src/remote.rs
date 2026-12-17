@@ -158,7 +158,7 @@ fn run_in(profile: Profile, request: Request) -> Result<(), BoxError> {
 
 /// `text` from a driver or a settings file, safe for a terminal. Unlike
 /// `escape_debug`, it keeps quotes readable.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     text.chars().fold(String::new(), |mut out, c| {
         match c.is_control() {
             true => out.extend(c.escape_debug()),

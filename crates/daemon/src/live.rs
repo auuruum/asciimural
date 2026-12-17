@@ -7,15 +7,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asciimural_ipc::{
-    Event, Heavy, ProcessUsage, Renderer, Resources, ScreenStatus, ScreenUsage, Status,
+    Event, Heavy, Renderer, Resources, ScreenAdapter, ScreenStatus, ScreenUsage, Status,
     WallpaperStatus,
 };
-use asciimural_platform::{Adapters, Screen, ScreenId, process};
+use asciimural_platform::{AdapterId, Adapters, Screen, ScreenId, process, video_memory};
 use tokio::sync::broadcast;
 
-// Eight 250ms buckets. One word per bucket so a reader can never see a
-// count paired with a timestamp from a different interval.
-const BUCKETS: usize = 8;
+// Eight complete 250ms buckets and the one being filled. One word per bucket
+// so a reader can never see a count paired with a timestamp from a different
+// interval.
+const BUCKETS: usize = 9;
 const BUCKET_MS: u128 = 250;
 
 pub(crate) struct Rate {
@@ -65,7 +66,11 @@ impl Rate {
             })
             .map(|word| u32::from(word as u16))
             .sum();
-        f64::from(count) / 2.0
+        // The last bucket covers only the time that has passed in it. Half
+        // steps: a steady rate shouldn't send an event every second.
+        let since = now.saturating_duration_since(self.since).as_millis();
+        let window = (BUCKETS as u128 - 1) * BUCKET_MS + since % BUCKET_MS;
+        (f64::from(count) * 2000.0 / window as f64).round() / 2.0
     }
 }
 
@@ -87,6 +92,8 @@ struct State {
     pause_covered: bool,
     screens: BTreeMap<ScreenId, (ScreenStatus, Arc<Rate>)>,
     usage: BTreeMap<ScreenId, Usage>,
+    /// The hardware GPU that presents each screen.
+    gpus: BTreeMap<ScreenId, AdapterId>,
     adapters: Adapters,
     /// Process CPU time samples, one per second, for the last 10 seconds.
     cpu: crate::ProcessMeter,
@@ -199,6 +206,7 @@ impl Live {
     pub fn remove(&self, id: ScreenId) {
         let mut state = self.state.lock().unwrap();
         state.usage.remove(&id);
+        state.gpus.remove(&id);
         if state.screens.remove(&id).is_some() {
             self.emit(Event::ScreenRemoved { id });
         }
@@ -230,12 +238,20 @@ impl Live {
     }
 
     /// The GPU that really presents a screen, or why none can.
-    pub fn gpu(&self, id: ScreenId, gpu: Option<String>, problem: Option<String>) {
+    pub fn gpu(&self, id: ScreenId, gpu: Option<AdapterId>, problem: Option<String>) {
         let mut state = self.state.lock().unwrap();
+        if !state.screens.contains_key(&id) {
+            return;
+        }
+        let name = gpu.as_ref().map(ToString::to_string);
+        match gpu {
+            Some(gpu) => state.gpus.insert(id, gpu),
+            None => state.gpus.remove(&id),
+        };
         if let Some((screen, _)) = state.screens.get_mut(&id)
-            && (screen.gpu != gpu || screen.gpu_problem != problem)
+            && (screen.gpu != name || screen.gpu_problem != problem)
         {
-            screen.gpu = gpu;
+            screen.gpu = name;
             screen.gpu_problem = problem;
             self.emit(Event::ScreenChanged {
                 screen: screen.clone(),
@@ -275,7 +291,10 @@ impl Live {
     }
 
     pub fn usage(&self, id: ScreenId, usage: Usage) {
-        self.state.lock().unwrap().usage.insert(id, usage);
+        let mut state = self.state.lock().unwrap();
+        if state.screens.contains_key(&id) {
+            state.usage.insert(id, usage);
+        }
     }
 
     /// The screen stopped drawing: it uses no CPU until it draws again. Its
@@ -305,7 +324,7 @@ impl Live {
     pub fn resources(&self) -> Resources {
         let pid = process::own_pid();
         let me = process::process(pid);
-        let video_driver_bytes = process::video_memory(pid);
+        let video = video_memory::own();
         let state = self.state.lock().unwrap();
         let now = Instant::now();
         let cpu_percent = process::cpu_time().and_then(|cpu| state.cpu.percent(now, cpu));
@@ -316,11 +335,17 @@ impl Live {
                 let u = state.usage.get(&status.id).cloned().unwrap_or_default();
                 let ms = |d: Duration| d.as_secs_f64() * 1000.0;
                 let idle = state.paused || (status.covered && state.pause_covered);
+                let adapter = match status.renderer {
+                    Some(Renderer::Gpu) => state.gpus.get(&status.id),
+                    Some(Renderer::Cpu) if u.software => state.adapters.software.as_ref(),
+                    _ => None,
+                };
                 ScreenUsage {
                     id: status.id,
                     name: status.name.clone(),
                     wallpaper: status.wallpaper.clone(),
                     renderer: status.renderer,
+                    adapter: adapter.map(screen_adapter),
                     software: u.software,
                     fps_target: u.fps_target,
                     fps: if idle { 0.0 } else { rate.fps(now) },
@@ -335,14 +360,9 @@ impl Live {
         let video_bytes =
             state.adapters.gpu_memory + screens.iter().map(|s| s.video_bytes).sum::<u64>();
         Resources {
-            daemon: ProcessUsage {
-                pid,
-                cpu_percent,
-                memory_bytes: me.map(|p| p.memory),
-                video_driver_bytes,
-            },
+            daemon: crate::usage::usage(pid, cpu_percent, me.map(|p| p.memory), video),
             gpu: state.adapters.gpu.clone(),
-            software: state.adapters.software.clone(),
+            software: state.adapters.software.as_ref().map(ToString::to_string),
             video_bytes,
             screens,
         }
@@ -367,11 +387,45 @@ impl Live {
     }
 }
 
+fn screen_adapter(a: &AdapterId) -> ScreenAdapter {
+    ScreenAdapter {
+        name: a.name.clone(),
+        backend: a.backend.to_str().into(),
+        kind: a.kind().into(),
+    }
+}
+
 fn area(a: asciimural_platform::Area) -> asciimural_ipc::ScreenArea {
     asciimural_ipc::ScreenArea {
         x: a.x,
         y: a.y,
         width: a.width,
         height: a.height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_steady_rate_reads_the_same_at_any_moment() {
+        for fps in [12.0, 30.0, 60.0, 144.0] {
+            let rate = Rate::new();
+            let mut frame = 0;
+            // Read at moments that don't line up with frames or buckets.
+            for read in 0..40 {
+                let now = 3.0 + f64::from(read) * 0.037;
+                while f64::from(frame) / fps <= now {
+                    let at = Duration::from_secs_f64(f64::from(frame) / fps);
+                    rate.presented(rate.since + at);
+                    frame += 1;
+                }
+                let shown = rate.fps(rate.since + Duration::from_secs_f64(now));
+                assert!((shown - fps).abs() <= 0.5, "{fps} fps at {now}: {shown}");
+            }
+            let later = Duration::from_secs(7);
+            assert_eq!(rate.fps(rate.since + later), 0.0, "frames stopped");
+        }
     }
 }
