@@ -36,12 +36,24 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 vec2(width - 2.0 * PAD, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    widgets::paragraph(
-                        ui,
-                        &format!("{}: {message}", s.name),
-                        theme::inter(13.0, Weight::Regular),
-                        theme::ERROR,
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{}: {message}", s.name))
+                                .font(theme::inter(13.0, Weight::Regular))
+                                .color(theme::ERROR),
+                        )
+                        .wrap(),
                     );
+                    if let Some(remedy) = warning_remedy(s, &app.showing(s)) {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(remedy)
+                                    .font(theme::inter(13.0, Weight::Regular))
+                                    .color(theme::TEXT_2),
+                            )
+                            .wrap(),
+                        );
+                    }
                 },
             );
         });
@@ -88,6 +100,28 @@ fn warning<'a>(screen: &'a ScreenStatus, spec: &str) -> Option<&'a str> {
         .warning
         .as_deref()
         .or_else(|| screen.heavy.as_ref().map(|h| h.detail.as_str()))
+}
+
+fn warning_remedy(screen: &ScreenStatus, spec: &str) -> Option<&'static str> {
+    use asciimural_ipc::HeavyReason::*;
+    if screen.assignment_warning.is_some() {
+        return None; // The display identification warning gives its own next step.
+    }
+    let status = matching_status(screen, spec)?;
+    if status.error {
+        return Some(
+            "Choose another wallpaper for this screen, or check its source and renderer settings.",
+        );
+    }
+    if status.warning.is_some() {
+        return None; // Reload and budget diagnostics include their own remedy.
+    }
+    Some(match screen.heavy.as_ref()?.reason {
+        SoftwareNoGpu => "Check the GPU in Settings or choose a lighter wallpaper for this screen.",
+        SoftwareChosen => "Choose Auto in Customize to let this wallpaper use the GPU.",
+        SlowShader => "Lower the frame rate in Customize or choose a lighter wallpaper.",
+        Busy => "In Customize, lower the frame rate or increase the character size.",
+    })
 }
 
 fn diagram(app: &mut App, ui: &mut Ui, width: f32) {

@@ -229,7 +229,12 @@ fonts.
      title or warnings over to the new one.
    - under each screen label show a short error-colored warning when heavy,
      broken or running the last good revision. Show the selected screen's
-     full reason below the diagram, wrapping long diagnostics.
+     full reason below the diagram, wrapping long diagnostics. For playback
+     warnings, include a concrete next step for that screen (e.g. select a
+     different wallpaper, fix the source, lower its cost in Customize, or
+     change the renderer). If the warning needs a separate remedy line, use
+     `text-2` below the reason. This stays visible whether or not a desktop
+     notification appears.
    - if Windows can't uniquely identify a screen, show the same warning
      treatment and explain that it uses defaults. Disable its individual
      assignment and Customize actions; never save under a temporary label.

@@ -33,11 +33,21 @@ impl Desktop {
     }
 
     pub(super) fn start_at(endpoint: Endpoint, config: PathBuf, library: PathBuf) -> Self {
+        Self::start_with_notices(endpoint, config, library, Notices::default())
+    }
+
+    fn start_with_notices(
+        endpoint: Endpoint,
+        config: PathBuf,
+        library: PathBuf,
+        notices: Notices,
+    ) -> Self {
         let (work, inbox) = mpsc::channel();
         let live = Arc::new(Live::new());
         let server = server::Server::start(endpoint.clone(), live.clone(), work.clone()).unwrap();
         let settings = Settings::open(config).unwrap();
         let mut daemon = Daemon::new(settings, library, endpoint.clone(), live, work, inbox);
+        daemon.notices = notices;
         let (send, events) = mpsc::channel();
         let wake = send.clone();
         let thread = thread::spawn(move || {
@@ -152,6 +162,70 @@ pub(super) async fn rejected(client: &mut Client, request: Request, code: ErrorC
     match client.request(request).await {
         Err(ClientError::Rejected(f)) => assert_eq!(f.code, code, "{f}"),
         _ => panic!("expected {code:?} rejection"),
+    }
+}
+
+#[tokio::test]
+async fn notification_failures_leave_each_screen_diagnosable_without_retrying() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        "[screens.default]\nwallpaper = 'fire'\n[screens.DP-3]\nwallpaper = 'moon'\n",
+    )
+    .unwrap();
+    let (observed, attempts) = mpsc::channel();
+    for failure in [
+        None, // no delivery channel configured
+        Some("Windows notifications disabled"),
+        Some("notification area unavailable"),
+        Some("delivery refused"),
+        Some("delivery refused"), // a new session can notify again
+    ] {
+        let observed = observed.clone();
+        let notices = if let Some(reason) = failure {
+            Notices::new(move |notification| {
+                observed.send(notification).unwrap();
+                Err(reason.into())
+            })
+        } else {
+            Notices::default()
+        };
+        let desktop = Desktop::start_with_notices(
+            Endpoint::in_directory(dir.path().join("ipc")).unwrap(),
+            dir.path().join("config.toml"),
+            dir.path().join("wallpapers"),
+            notices,
+        );
+        for id in 1..=3 {
+            desktop.call(move |host| host.screen(&screen(id)));
+            desktop.draw(id, 1).await;
+        }
+        desktop.call(|host| {
+            host.wallpaper_failed(1, "compute failed");
+            host.wallpaper_failed(1, "compute failed again");
+            host.wallpaper_failed(2, "GPU unavailable");
+            host.wallpaper_failed(3, "renderer failed");
+        });
+        if failure.is_some() {
+            let first = attempts.try_recv().unwrap();
+            assert!(first.summary.contains("DP-1"), "{first:?}");
+            assert!(first.body.contains("Screens"), "{first:?}");
+            let second = attempts.try_recv().unwrap();
+            assert!(second.summary.contains("DP-3"), "{second:?}");
+        }
+        assert!(attempts.try_recv().is_err());
+        let mut client = desktop.connect().await;
+        let current = status(&mut client).await;
+        assert_eq!(current.screens.len(), 3);
+        for (screen, detail) in current.screens.iter().zip([
+            "compute failed again",
+            "GPU unavailable",
+            "renderer failed",
+        ]) {
+            let wallpaper = screen.wallpaper.as_ref().unwrap();
+            assert!(wallpaper.error);
+            assert!(wallpaper.warning.as_deref().unwrap().contains(detail));
+        }
     }
 }
 
@@ -838,10 +912,19 @@ async fn an_over_budget_software_shader_is_stopped_on_its_own_screen() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("config.toml"),
-        "[screens.default]\nwallpaper = 'planet'\n",
+        "renderer = 'cpu'\n[screens.default]\nwallpaper = 'planet'\n",
     )
     .unwrap();
-    let desktop = Desktop::start(dir.path());
+    let (observed, notifications) = mpsc::channel();
+    let desktop = Desktop::start_with_notices(
+        Endpoint::in_directory(dir.path().join("ipc")).unwrap(),
+        dir.path().join("config.toml"),
+        dir.path().join("wallpapers"),
+        Notices::new(move |notification| {
+            observed.send(notification).unwrap();
+            Ok(())
+        }),
+    );
     desktop.call(|host| {
         for id in [1, 2] {
             host.screen(&screen(id));
@@ -879,11 +962,20 @@ async fn an_over_budget_software_shader_is_stopped_on_its_own_screen() {
     };
     let slowed = warning(&now, "DP-1").unwrap();
     assert!(slowed.contains("on the software adapter"), "{slowed}");
+    let first = notifications
+        .try_recv()
+        .expect("warn at the first slowdown");
+    assert!(first.summary.contains("DP-1"), "{first:?}");
+    assert!(first.body.contains("lower the frame rate"), "{first:?}");
     assert_eq!(play(20, 6), [false, true], "then stopped");
     let now = status(&mut client).await;
     let stopped = warning(&now, "DP-1").unwrap();
     assert!(stopped.contains("too slow for this screen"), "{stopped}");
     assert_eq!(warning(&now, "DP-2"), None);
+    assert!(
+        notifications.try_recv().is_err(),
+        "stopping doesn't notify twice"
+    );
 }
 
 #[tokio::test]
@@ -1233,7 +1325,16 @@ async fn the_gpu_setting_reaches_the_host_and_status_says_what_really_runs() {
 #[tokio::test]
 async fn status_observes_presentations_and_subscribers_can_reconnect() {
     let dir = tempfile::tempdir().unwrap();
-    let desktop = Desktop::start(dir.path());
+    let (observed, warnings) = mpsc::channel();
+    let desktop = Desktop::start_with_notices(
+        Endpoint::in_directory(dir.path().join("ipc")).unwrap(),
+        dir.path().join("config.toml"),
+        dir.path().join("wallpapers"),
+        Notices::new(move |notification| {
+            observed.send(notification).unwrap();
+            Ok(())
+        }),
+    );
     let (initial, mut sub) = desktop.connect().await.subscribe().await.unwrap();
     assert!(initial.screens.is_empty());
     desktop.call(|host| {
@@ -1304,9 +1405,17 @@ async fn status_observes_presentations_and_subscribers_can_reconnect() {
             .selection,
         "fire"
     );
+    assert!(
+        warnings.try_recv().is_err(),
+        "the assignment has not played yet"
+    );
     ok(&mut client, Request::Resume).await;
     assert!(desktop.call(|host| host.next_frame(1, Instant::now()).is_some()));
     desktop.draw(1, 2).await;
+    let warning = warnings
+        .try_recv()
+        .expect("warn after reporting the error wallpaper");
+    assert!(warning.summary.contains("DP-1"), "{warning:?}");
     event(
         &mut sub,
         |e| matches!(e, Event::WallpaperChanged { id: 1, wallpaper } if wallpaper.error),
