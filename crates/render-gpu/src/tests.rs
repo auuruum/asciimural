@@ -198,7 +198,13 @@ fn matches_cpu_pixels(adapter: &wgpu::Adapter) {
             "consecutive frame {frame} differs from a fresh draw"
         );
         assert!(layer.shows(&grid, &p, fire_bg, (w, h)));
+        // What the layer hands back is the same picture, cropped or whole.
+        let (picture, at, bg) = layer.picture().unwrap();
+        assert!(layer.shows(&picture, &at, bg, (w, h)));
+        assert!(fit == Fit::Fill || picture == grid);
     }
+    layer.forget();
+    assert!(layer.picture().is_none());
 }
 
 #[test]

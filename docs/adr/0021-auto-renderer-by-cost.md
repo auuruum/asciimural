@@ -2,7 +2,7 @@
 
 - Status: accepted; amended for shader wallpapers by [0024](0024-shader-wallpapers.md)
 - Date: 2026-12-10
-- Amends: [0011](0011-rendering.md)
+- Amends: [0011](0011-rendering.md); on Windows see also [0030](0030-windows-gpu-windows.md)
 
 ## Context
 

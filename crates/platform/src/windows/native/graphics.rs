@@ -14,7 +14,9 @@ pub(super) use hardware::Hardware;
 
 use std::time::Duration;
 
-use crate::{Adapters, Frame, ScreenId};
+use asciimural_core::{Grid, Placement, Rgb};
+
+use crate::{Adapters, Frame, Picture, ScreenId};
 
 /// What a native presentation window was created for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +72,32 @@ pub(super) enum Shown {
     Later,
 }
 
+/// What a screen showed before its renderer changed. A paused Host draws no
+/// new frame for the fresh window, so this picture is shown there again.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Kept {
+    pub grid: Grid,
+    pub placement: Placement,
+    pub background: Rgb,
+}
+
+impl Kept {
+    pub fn frame(&self) -> Frame<'_> {
+        Frame {
+            picture: Picture::Grid(&self.grid),
+            placement: self.placement,
+            background: self.background,
+        }
+    }
+}
+
+/// A screen whose device failed, and why.
+pub(super) struct Lost {
+    pub id: ScreenId,
+    pub error: String,
+    pub kept: Option<Kept>,
+}
+
 /// Why a GPU frame wasn't presented.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Failure {
@@ -89,8 +117,11 @@ pub(super) enum Failure {
 pub(super) trait Graphics {
     /// The most preferred hardware API not in `tried` that has a usable
     /// adapter. Never a software adapter: `gpu` must not silently become
-    /// WARP, which only runs shaders for the CPU renderer. Later APIs are only probed when earlier ones are unavailable,
-    /// so a working DirectX 12 never loads Vulkan drivers.
+    /// WARP, which only runs shaders for the CPU renderer. Later APIs are
+    /// only probed when earlier ones are unavailable, so a working DirectX
+    /// 12 never loads Vulkan drivers. Probing can wake a sleeping discrete
+    /// GPU: call this only to draw on the GPU, and never probe for an API
+    /// whose device is already open.
     fn next_api(&mut self, tried: &[Api]) -> Option<Api>;
     /// Starts presenting screen `id` with `api` on `window`. The window
     /// stays valid until [`Graphics::close`].
@@ -107,11 +138,13 @@ pub(super) trait Graphics {
     /// GPU time of a shader frame measured since the last call.
     fn gpu_time(&mut self, id: ScreenId) -> Option<Duration>;
     /// Stops presenting to the screen's window and frees its swapchain.
-    /// Closes a device that no screen uses any more.
-    fn close(&mut self, id: ScreenId);
-    /// Screens whose device failed since the last call, and why. Their
-    /// swapchains are already closed.
-    fn failures(&mut self) -> Vec<(ScreenId, String)>;
+    /// Closes a device that no screen uses any more. Returns the grid it
+    /// showed; a shader's cells exist only on the GPU. Also call this to
+    /// give up on a screen whose window never arrived.
+    fn close(&mut self, id: ScreenId) -> Option<Kept>;
+    /// Screens whose device failed since the last call. Their swapchains
+    /// are already closed.
+    fn failures(&mut self) -> Vec<Lost>;
     /// The devices that are open now.
     fn adapters(&self) -> Adapters;
     /// Video memory held for this screen's swapchain and buffers.
@@ -141,8 +174,10 @@ impl Graphics for NoGraphics {
     fn gpu_time(&mut self, _: ScreenId) -> Option<Duration> {
         None
     }
-    fn close(&mut self, _: ScreenId) {}
-    fn failures(&mut self) -> Vec<(ScreenId, String)> {
+    fn close(&mut self, _: ScreenId) -> Option<Kept> {
+        None
+    }
+    fn failures(&mut self) -> Vec<Lost> {
         Vec::new()
     }
     fn adapters(&self) -> Adapters {

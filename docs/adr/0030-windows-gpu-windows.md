@@ -45,6 +45,23 @@ loss. All of this needs native verification on both desktop layouts
 ([checklist](../platforms.md#hardware-rendering-36-native-verification-pending)).
 Shaders use the same swapchains and follow the renderer policy of
 [0024](0024-shader-wallpapers.md): on the software adapter (WARP) their
-cells are read back and drawn with GDI, never presented from WARP. Automatic
-promotion, device-loss recovery and adapter preferences are separate
-decisions.
+cells are read back and drawn with GDI, never presented from WARP.
+Device-loss recovery and adapter preferences are separate decisions.
+
+Other wallpapers in `auto` follow [0021](0021-auto-renderer-by-cost.md), per
+screen, with the same thresholds and code as Wayland:
+
+- The cost is the time the Host thread spends rasterizing plus the time the
+  shell thread spends copying, without the scene's own work, which a GPU
+  wouldn't save. Process CPU time isn't used here: Windows counts it in
+  scheduler ticks (about 16 ms), and a short frame between two ticks can
+  read as zero.
+- Idle means nothing was presented for 30 seconds. An occluded animation
+  that waits for a swapchain image isn't idle.
+- A fresh window starts empty, and a paused or covered screen draws no new
+  frame for it. Whenever the renderer changes, the screen's last grid is
+  therefore shown again on the new window. A shader's cells exist only on
+  the GPU; a paused shader reappears when playback resumes.
+- wgpu's DirectX 12 backend opens every adapter briefly to list them, a
+  sleeping discrete GPU included. So adapters are listed only when a screen
+  needs the GPU and no open device can serve it, and once per attempt.

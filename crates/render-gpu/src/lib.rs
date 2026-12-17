@@ -113,6 +113,28 @@ impl Layer {
             })
     }
 
+    /// The last frame drawn with this layer: its cells, their placement and
+    /// the background. Cells outside the target are blank.
+    pub fn picture(&self) -> Option<(Grid, Placement, Rgb)> {
+        let Key {
+            placement,
+            background,
+            cols,
+            rows,
+            ..
+        } = self.key.as_ref()?;
+        let mut grid = Grid::new(
+            placement.cols.max(cols.end),
+            placement.rows.max(rows.end),
+            Cell::blank(*background, *background),
+        );
+        let width = grid.cols();
+        for (r, cells) in rows.clone().zip(self.cells.chunks_exact(cols.len().max(1))) {
+            grid.cells_mut()[r * width + cols.start..r * width + cols.end].copy_from_slice(cells);
+        }
+        Some((grid, *placement, *background))
+    }
+
     /// Bytes of video memory this layer holds.
     pub fn memory_bytes(&self) -> u64 {
         self.instances.as_ref().map_or(0, |b| b.size())

@@ -1,9 +1,11 @@
 //! Drive the same Host loop without opening windows or messaging Explorer.
 
+mod auto;
 mod gpu;
 mod shader;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::Area;
@@ -35,6 +37,18 @@ pub(super) struct Still {
     shaders: BTreeMap<ScreenId, shader::Scene>,
     /// Shaders that each wake installs in turn.
     shaders_on_wake: Vec<(ScreenId, Option<shader::Scene>)>,
+    /// Screens that stopped animating, changed while the loop runs.
+    resting: Arc<Mutex<BTreeMap<ScreenId, Rest>>>,
+    /// Takes the scene's share of preparing a frame, before any drawing.
+    prepare: Box<dyn Fn()>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Rest {
+    /// Draws only what was invalidated.
+    Static,
+    /// Draws nothing, like a paused or covered screen.
+    Paused,
 }
 
 impl Host for Still {
@@ -73,12 +87,7 @@ impl Host for Still {
         self.failed.push((id, message.to_owned()));
     }
     fn renderer_changed(&mut self, id: ScreenId, renderer: Option<ActiveRenderer>) {
-        let hardware = match self.mode {
-            RendererMode::Gpu => true,
-            RendererMode::Auto => self.shaders.contains_key(&id),
-            RendererMode::Cpu => false,
-        };
-        assert!(hardware || renderer != Some(ActiveRenderer::Gpu));
+        assert!(self.mode != RendererMode::Cpu || renderer != Some(ActiveRenderer::Gpu));
         self.renderers.push((id, renderer));
     }
     fn redraw(&mut self, id: ScreenId) {
@@ -107,7 +116,12 @@ impl Host for Still {
         unreachable!()
     }
     fn next_frame(&mut self, id: ScreenId, now: Instant) -> Option<Instant> {
-        (self.ticks_per_color.is_some() || self.dirty.contains(&id)).then_some(now)
+        let animated = match self.resting.lock().unwrap().get(&id) {
+            Some(Rest::Paused) => return None,
+            Some(Rest::Static) => false,
+            None => self.ticks_per_color.is_some(),
+        };
+        (animated || self.dirty.contains(&id)).then_some(now)
     }
     fn frame(&mut self, id: ScreenId, now: Instant) -> Option<Frame<'_>> {
         assert!(self.dirty.remove(&id) || self.ticks_per_color.is_some());
@@ -117,6 +131,7 @@ impl Host for Still {
             self.grid.cells_mut()[0] = Cell::blank(Rgb::WHITE, Rgb::new(red, 0, 0));
         }
         ticks.push(now);
+        (self.prepare)();
         if let Some(scene) = self.shaders.get(&id) {
             return Some(scene.frame());
         }
@@ -162,6 +177,8 @@ pub(super) fn still() -> Still {
         modes_on_wake: Vec::new(),
         shaders: BTreeMap::new(),
         shaders_on_wake: Vec::new(),
+        resting: Arc::default(),
+        prepare: Box::new(|| {}),
     }
 }
 
