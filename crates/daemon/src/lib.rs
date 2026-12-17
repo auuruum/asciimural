@@ -133,7 +133,8 @@ pub fn run(opts: Options) -> Result<(), BoxError> {
     }
     let settings = Settings::open(path.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
     log::info!("settings: {}", settings.path.display());
-    let daemon = Daemon::new(settings, library, endpoint, live, work, inbox);
+    let daemon =
+        Daemon::new(settings, library, endpoint, live, work, inbox).portable(profile.portable());
     desktop.run(Box::new(daemon))?;
     Ok(())
 }
@@ -203,6 +204,8 @@ struct Daemon {
     outputs: HashMap<ScreenId, Output>,
     work: Sender<Work>,
     startup: Option<(Settings, PathBuf, Endpoint, Receiver<Work>)>,
+    /// Whether this copy runs a portable profile (login is not offered).
+    portable: bool,
     control: Option<thread::JoinHandle<()>>,
     metrics: CellMetrics,
     start: Instant,
@@ -213,6 +216,11 @@ struct Daemon {
 }
 
 impl Daemon {
+    fn portable(mut self, portable: bool) -> Self {
+        self.portable = portable;
+        self
+    }
+
     fn new(
         settings: Settings,
         library: PathBuf,
@@ -238,6 +246,7 @@ impl Daemon {
             outputs: HashMap::new(),
             work,
             startup: Some((settings, library, endpoint, inbox)),
+            portable: false,
             control: None,
             metrics: Font::bundled().cell_metrics(),
             start: now,
@@ -461,7 +470,7 @@ impl Host for Daemon {
             self.metrics,
             self.tx.clone(),
             waker.clone(),
-            tray::Tray::new(endpoint, self.live.clone(), waker.clone()),
+            tray::Tray::new(endpoint, self.live.clone(), waker.clone(), self.portable),
         )
         .watch_files(self.work.clone());
         self.control = Some(

@@ -1,5 +1,10 @@
-//! The optional tray icon. Playback commands use the same IPC path as the
-//! CLI. Quit wakes the backend directly, even when playback is paused.
+//! The optional tray icon, owned by the daemon so it outlives the manager.
+//! Playback commands use the same IPC path as the CLI. Quit wakes the
+//! backend directly, even when playback is paused.
+//!
+//! Linux: StatusNotifierItem. Windows: a notification-area icon
+//! (`asciimural_platform::tray`) with the behavior in `windows`. macOS
+//! still logs that it is not supported yet.
 
 use std::sync::Arc;
 
@@ -8,6 +13,9 @@ use asciimural_platform::Waker;
 
 use crate::live::Live;
 
+#[cfg(any(windows, test))]
+mod windows;
+
 /// Starts and stops the tray icon to follow `system.tray`.
 pub(crate) struct Tray {
     endpoint: Endpoint,
@@ -15,19 +23,29 @@ pub(crate) struct Tray {
     waker: Waker,
     #[cfg(all(unix, not(target_os = "macos")))]
     handle: Option<ksni::blocking::Handle<sni::Icon>>,
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    #[cfg(windows)]
+    icon: Option<asciimural_platform::tray::Tray>,
+    #[cfg(windows)]
+    portable: bool,
+    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
     warned: bool,
 }
 
 impl Tray {
-    pub fn new(endpoint: Endpoint, live: Arc<Live>, waker: Waker) -> Self {
+    pub fn new(endpoint: Endpoint, live: Arc<Live>, waker: Waker, portable: bool) -> Self {
+        #[cfg(not(windows))]
+        let _ = portable;
         Tray {
             endpoint,
             live,
             waker,
             #[cfg(all(unix, not(target_os = "macos")))]
             handle: None,
-            #[cfg(not(all(unix, not(target_os = "macos"))))]
+            #[cfg(windows)]
+            icon: None,
+            #[cfg(windows)]
+            portable,
+            #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
             warned: false,
         }
     }
@@ -35,10 +53,7 @@ impl Tray {
     /// Record the terminal event before waking the desktop. Also used by
     /// IPC Quit when the optional tray is disabled or unavailable.
     pub fn quit(&self) -> std::io::Result<()> {
-        self.endpoint.signal_app_quit()?;
-        self.live.quit();
-        self.waker.wake();
-        Ok(())
+        quit(&self.endpoint, &self.live, &self.waker)
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -61,7 +76,31 @@ impl Tray {
         }
     }
 
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    /// Follows `system.tray`. Turning it off removes the icon; a lost shell
+    /// is handled inside the icon, a lost icon thread by starting a new one.
+    #[cfg(windows)]
+    pub fn enable(&mut self, on: bool) {
+        use asciimural_platform::login::WindowsStartup;
+
+        let start = || {
+            let exe = std::env::current_exe()?;
+            let exe = exe
+                .to_str()
+                .ok_or_else(|| std::io::Error::other("the executable path isn't valid Unicode"))?;
+            let backend = windows::System {
+                endpoint: self.endpoint.clone(),
+                live: self.live.clone(),
+                waker: self.waker.clone(),
+                startup: WindowsStartup::new(exe, self.portable),
+            };
+            let icon = asciimural_platform::tray::start(windows::Menu::new(Arc::new(backend))?)?;
+            log::info!("tray icon on");
+            Ok(icon)
+        };
+        windows::reconcile(&mut self.icon, on, |icon| icon.is_alive(), start);
+    }
+
+    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
     pub fn enable(&mut self, on: bool) {
         let _ = (&self.endpoint, &self.live, &self.waker);
         if on && !std::mem::replace(&mut self.warned, true) {
@@ -71,6 +110,14 @@ impl Tray {
             );
         }
     }
+}
+
+/// Record the terminal event before waking the desktop.
+fn quit(endpoint: &Endpoint, live: &Live, waker: &Waker) -> std::io::Result<()> {
+    endpoint.signal_app_quit()?;
+    live.quit();
+    waker.wake();
+    Ok(())
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

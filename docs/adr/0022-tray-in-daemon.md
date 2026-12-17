@@ -1,6 +1,6 @@
 # 22. The tray icon lives in the daemon
 
-- Status: accepted
+- Status: accepted; Windows backend amended by [0036](0036-windows-tray.md)
 - Date: 2026-12-10
 - Amends: [0014](0014-autostart-tray.md)
 

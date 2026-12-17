@@ -79,8 +79,8 @@ Record builds, automated checks and native observations separately:
 - **Windows 10 1809+ and Windows 11**: test Explorer launch and minimized
   foreground activation before and after the Windows 11 24H2 console-policy
   boundary. A manager-spawned child must not allocate a console. Run `quit`
-  from cmd and PowerShell and check exit status. Tray checks require the
-  Windows tray implementation (#32).
+  from cmd and PowerShell and check exit status. See the
+  [Windows tray checklist](windows-tray.md) for tray-specific cases.
 - **Linux Wayland**: check launch from a compositor launcher and a terminal,
   and tray Open where there is a StatusNotifier host. Check the activation
   token path on at least one launcher that supplies tokens. Recheck a desktop

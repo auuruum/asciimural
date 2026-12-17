@@ -34,6 +34,7 @@ pub mod manager;
 pub mod notify;
 pub mod power;
 pub mod process;
+pub mod tray;
 pub mod video_memory;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod wayland;

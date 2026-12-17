@@ -201,9 +201,15 @@ trust, and remove the entry when you no longer want it to receive keys.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `tray` | `true` | Show a tray icon with Pause/Resume, Next wallpaper, Open asciimural and Quit asciimural (closes the app and stops the daemon). Linux only for now, and only where the desktop has a StatusNotifier tray. |
+| `tray` | `true` | Show a tray icon with Pause/Resume, Next wallpaper, Open asciimural and Quit asciimural (closes the app and stops the daemon). Available on Windows and on Linux desktops with a StatusNotifier tray. |
 
-The tray trusts callers allowed to activate its menu on the session D-Bus.
+The daemon owns the icon, so closing the manager leaves it in the tray. On
+Windows, primary activation opens or raises the manager. The menu also offers
+**Start with Windows**, which reads and changes the same login entry as
+Settings, and is unavailable for portable copies. Turning off `tray` removes
+the icon without stopping playback. Quit does not change login startup.
+
+On Linux, the tray trusts callers allowed to activate its menu on the session D-Bus.
 `ksni` does not restrict menu actions to a particular tray host. If you
 don't trust other clients on that bus to choose Quit, turn off `tray`.
 

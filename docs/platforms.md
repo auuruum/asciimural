@@ -97,7 +97,7 @@ lines when that folder isn't on PATH. Linux and macOS share the code. See
 | Fullscreen detection: one opaque, visible, uncloaked, non-maximized top-level window spans the whole display. See [ADR 0034](adr/0034-windows-fullscreen-detection.md). | Rule and Host tests offscreen; native checks [pending](#fullscreen-pause-29-native-verification-pending). |
 | Opt-in login startup: owned per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry, daemon only. | Policy and offscreen Settings tests; native sign-in pending. See [checklist](testing/windows-login.md). |
 | Opt-in terminal command: this copy's folder at the end of the per-user `Path`, type and other entries kept, recorded ownership. See [cli-path](cli-path.md). | Policy tests on every OS; registry adapter tests run on Windows CI only. Native checks [pending](testing/cli-path.md). |
-| Tray: `tray-icon`. | not yet |
+| Tray: daemon-owned Windows notification-area icon, restored on Explorer restart. See [ADR 0036](adr/0036-windows-tray.md). | Menu and recovery policy tested offscreen; [native checklist pending](testing/windows-tray.md). |
 
 #### One executable: Explorer and terminals (#21)
 
