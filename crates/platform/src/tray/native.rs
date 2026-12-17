@@ -6,10 +6,11 @@
 //! References: Shell_NotifyIconW and NOTIFYICON_VERSION_4 callbacks, and
 //! TaskbarCreated, in Microsoft's notification area documentation.
 
+use std::collections::VecDeque;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use asciimural_render_cpu::Font;
@@ -18,8 +19,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS,
-    NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_REALTIME, NIF_SHOWTIP, NIF_TIP, NIIF_NOSOUND,
+    NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS,
+    NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIcon, CreatePopupMenu, CreateWindowExW,
@@ -35,6 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::w;
 
 use super::{Action, Handler, Registration};
+use crate::notify::Notification;
 
 /// Our icon's identity under this window. One window, one icon.
 const ICON_ID: u32 = 1;
@@ -45,6 +49,8 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const RETRY_TIMER: usize = 1;
 /// Private stop message so a stale HWND can't close another window.
 const STOP: u32 = WM_APP + 1;
+const NOTICE: u32 = WM_APP + 2;
+const NOTICE_LIMIT: usize = 8;
 
 fn low_word(value: usize) -> u32 {
     (value & 0xffff) as u32
@@ -56,6 +62,7 @@ fn wide(text: &str) -> Vec<u16> {
 
 struct State {
     handler: Box<dyn Handler>,
+    notices: Arc<Mutex<VecDeque<Notification>>>,
     registration: Registration,
     icon: HICON,
     taskbar_created: u32,
@@ -66,10 +73,30 @@ struct State {
 /// A running icon. Dropping it removes the icon and stops its thread.
 pub struct Tray {
     hwnd: usize,
+    notices: Arc<Mutex<VecDeque<Notification>>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Tray {
+    /// Queues a notification for this already-running icon. Never adds an
+    /// icon or registers a notification identity on the caller's behalf.
+    pub fn notify(&self, notification: Notification) -> io::Result<()> {
+        if !self.is_alive() {
+            return Err(io::Error::other("notification area unavailable"));
+        }
+        let mut notices = self.notices.lock().unwrap();
+        if notices.len() >= NOTICE_LIMIT {
+            return Err(io::Error::other("notification queue full"));
+        }
+        // SAFETY: this is our tray window; no pointer is carried in the message.
+        // The window handler cannot drain the queue before we release the lock.
+        if unsafe { PostMessageW(self.hwnd as HWND, NOTICE, 0, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        notices.push_back(notification);
+        Ok(())
+    }
+
     /// Whether the icon's thread is still running.
     pub fn is_alive(&self) -> bool {
         self.thread
@@ -96,12 +123,15 @@ impl Drop for Tray {
 /// every Explorer restart, until the returned handle is dropped.
 pub fn start(handler: impl Handler) -> io::Result<Tray> {
     let (ready, started) = mpsc::channel();
+    let notices = Arc::new(Mutex::new(VecDeque::new()));
+    let inbox = notices.clone();
     let thread = std::thread::Builder::new()
         .name("tray".into())
-        .spawn(move || run(Box::new(handler), &ready))?;
+        .spawn(move || run(Box::new(handler), inbox, &ready))?;
     match started.recv() {
         Ok(Ok(hwnd)) => Ok(Tray {
             hwnd,
+            notices,
             thread: Some(thread),
         }),
         Ok(Err(e)) => {
@@ -115,7 +145,11 @@ pub fn start(handler: impl Handler) -> io::Result<Tray> {
     }
 }
 
-fn run(handler: Box<dyn Handler>, ready: &mpsc::Sender<io::Result<usize>>) {
+fn run(
+    handler: Box<dyn Handler>,
+    notices: Arc<Mutex<VecDeque<Notification>>>,
+    ready: &mpsc::Sender<io::Result<usize>>,
+) {
     // SAFETY: plain Win32 calls on this thread. The class name and window
     // procedure outlive the window, which is destroyed before the class.
     unsafe {
@@ -156,6 +190,7 @@ fn run(handler: Box<dyn Handler>, ready: &mpsc::Sender<io::Result<usize>>) {
         }
         let state = Box::into_raw(Box::new(State {
             handler,
+            notices,
             registration: Registration::default(),
             icon: make_icon(),
             taskbar_created,
@@ -263,6 +298,59 @@ unsafe fn add(hwnd: HWND) {
     }
 }
 
+fn copy_text(text: &str, buffer: &mut [u16]) {
+    let mut length = 0;
+    for c in text.chars() {
+        let end = length + c.len_utf16();
+        if c == '\0' || end >= buffer.len() {
+            break;
+        }
+        c.encode_utf16(&mut buffer[length..end]);
+        length = end;
+    }
+    buffer[length] = 0;
+}
+
+/// Delivers only via an existing icon; suppression and a vanished Explorer
+/// are both best effort, with no replay when the shell becomes available.
+///
+/// # Safety
+/// Call only from the window's own thread.
+unsafe fn show_notice(hwnd: HWND) {
+    // Drop the state borrow before calling the shell, which can dispatch messages.
+    let Some((notification, present)) =
+        (unsafe { state(hwnd) })
+            .filter(|s| !s.stopping)
+            .and_then(|s| {
+                Some((
+                    s.notices.lock().unwrap().pop_front()?,
+                    s.registration.is_present(),
+                ))
+            })
+    else {
+        return;
+    };
+    let mut availability = 0;
+    // SAFETY: the shell writes a notification state to a valid local.
+    if !present
+        || unsafe { SHQueryUserNotificationState(&mut availability) } < 0
+        || availability != QUNS_ACCEPTS_NOTIFICATIONS
+    {
+        log::debug!("desktop wallpaper notification suppressed or unavailable");
+        return;
+    }
+    let mut data = data(hwnd, null_mut());
+    data.uFlags = NIF_INFO | NIF_REALTIME;
+    data.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+    copy_text(&notification.summary, &mut data.szInfoTitle);
+    copy_text(&notification.body, &mut data.szInfo);
+    // SAFETY: valid NOTIFYICONDATAW for this window's icon. Windows can still
+    // suppress a successful submission (e.g. system notification settings).
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0 {
+        log::debug!("Explorer refused a desktop wallpaper notification");
+    }
+}
+
 /// Shows the menu at `(x, y)` and runs the chosen entry.
 ///
 /// # Safety
@@ -359,7 +447,9 @@ unsafe extern "system" fn window_proc(
             CALLBACK if ((lparam as usize >> 16) & 0xffff) == ICON_ID as usize => {
                 match low_word(lparam as usize) {
                     // Primary activation: a click, or Enter/Space.
-                    NIN_SELECT | NIN_KEYSELECT => run_action(hwnd, Action::Open),
+                    NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => {
+                        run_action(hwnd, Action::Open);
+                    }
                     WM_CONTEXTMENU => {
                         // Version 4 packs the anchor point into wParam.
                         let x = (wparam & 0xffff) as u16 as i16 as i32;
@@ -368,6 +458,10 @@ unsafe extern "system" fn window_proc(
                     }
                     _ => {}
                 }
+                0
+            }
+            NOTICE => {
+                show_notice(hwnd);
                 0
             }
             WM_TIMER if wparam == RETRY_TIMER => {

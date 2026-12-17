@@ -76,6 +76,15 @@ impl Tray {
         }
     }
 
+    #[cfg(windows)]
+    pub fn notify(&self, notification: asciimural_platform::notify::Notification) {
+        if let Some(icon) = &self.icon
+            && let Err(error) = icon.notify(notification)
+        {
+            log::debug!("desktop wallpaper notification not queued: {error}");
+        }
+    }
+
     /// Follows `system.tray`. Turning it off removes the icon; a lost shell
     /// is handled inside the icon, a lost icon thread by starting a new one.
     #[cfg(windows)]

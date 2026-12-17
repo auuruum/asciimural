@@ -33,7 +33,8 @@ use asciimural_core::{CellMetrics, Config};
 use asciimural_ipc::{Endpoint, Heavy, Profile, Renderer};
 use asciimural_platform::{
     ActiveRenderer, Adapters, Drawn, Frame, GpuPreference, Host, KeyboardEvent, MouseMode,
-    PointerEvent, RendererMode, Screen, ScreenGpu, ScreenId, Waker, power, process,
+    PointerEvent, RendererMode, Screen, ScreenGpu, ScreenId, Waker, notify::Urgency, power,
+    process,
 };
 use asciimural_render_cpu::Font;
 
@@ -133,8 +134,22 @@ pub fn run(opts: Options) -> Result<(), BoxError> {
     }
     let settings = Settings::open(path.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
     log::info!("settings: {}", settings.path.display());
-    let daemon =
+    #[cfg(windows)]
+    let notices = {
+        let work = work.clone();
+        Notices::new(move |notification| {
+            work.send(Work::Notice(notification))
+                .map_err(|error| error.to_string())
+        })
+    };
+    #[cfg(not(windows))]
+    let notices = Notices::new(|notification| {
+        asciimural_platform::notify::send(notification);
+        Ok(())
+    });
+    let mut daemon =
         Daemon::new(settings, library, endpoint, live, work, inbox).portable(profile.portable());
+    daemon.notices = notices;
     desktop.run(Box::new(daemon))?;
     Ok(())
 }
@@ -276,19 +291,6 @@ impl Daemon {
             view.inherit_input(previous);
         }
         log::info!("{}: prepared {}", view.screen.name, view.wallpaper.name);
-        if view.wallpaper.is_error()
-            && let Some(message) = view.status().warning
-        {
-            self.notices.once(
-                &view.settings.wallpaper,
-                "failed",
-                format!(
-                    "asciimural can't show the wallpaper on {}",
-                    view.screen.name
-                ),
-                message,
-            );
-        }
         // A still may never complete a second measurement window.
         self.live.usage(view.screen.id, live::Usage::default());
         output.view = Some(view);
@@ -315,7 +317,7 @@ impl Daemon {
                 Verdict::SlowDown(why) => {
                     view.slow_down(limit);
                     let message = format!(
-                        "{} is too slow here: {why}; lowered to {:.0} fps",
+                        "{} is too slow here: {why}; lowered to {:.0} fps. Lower the frame rate in Customize or choose a lighter wallpaper.",
                         view.wallpaper.name,
                         view.effective_shader_fps(limit)
                     );
@@ -325,11 +327,12 @@ impl Daemon {
                     if view.take_wallpaper_changed() {
                         self.live.wallpaper(id, view.status());
                     }
+                    self.notices.budget(view, false);
                 }
                 Verdict::Stop(why) => {
-                    let message = format!("this shader is too slow for this screen: {why}");
-                    let selection = view.settings.wallpaper.clone();
-                    let name = view.wallpaper.name.clone();
+                    let message = format!(
+                        "this shader is too slow for this screen: {why}. Lower the frame rate in Customize or choose a lighter wallpaper."
+                    );
                     view.fail(&message);
                     if view.take_wallpaper_changed() {
                         self.live.wallpaper(id, view.status());
@@ -340,12 +343,7 @@ impl Daemon {
                     output.heavy = None;
                     self.live.heavy(id, None);
                     self.live.usage(id, live::Usage::default());
-                    self.notices.once(
-                        &selection,
-                        "stopped",
-                        format!("asciimural stopped {name}"),
-                        format!("{message}. Pick another wallpaper or lower its settings."),
-                    );
+                    self.notices.budget(view, true);
                     return;
                 }
             }
@@ -357,13 +355,13 @@ impl Daemon {
             {
                 log::warn!("{}: heavy screen: {}", output.screen.name, h.detail);
                 self.notices.once(
-                    &view.settings.wallpaper,
-                    "heavy",
+                    view,
+                    Urgency::Normal,
+                    format!("Heavy wallpaper on {}", output.screen.name),
                     format!(
-                        "asciimural: {} is heavy on {}",
-                        view.wallpaper.name, output.screen.name
+                        "See asciimural → Screens. {}",
+                        heavy_advice(h, output.gpu_problem.as_deref())
                     ),
-                    heavy_advice(h, output.gpu_problem.as_deref()),
                 );
             }
             output.heavy = heavy.clone();
@@ -538,6 +536,9 @@ impl Host for Daemon {
                         {
                             view.set_warning(warning.clone());
                             self.live.reloaded(output.screen.id, view.status());
+                            if warning.is_some() {
+                                self.notices.reload_rejected(view);
+                            }
                         }
                     }
                 }
@@ -605,20 +606,16 @@ impl Host for Daemon {
     }
 
     fn wallpaper_failed(&mut self, id: ScreenId, message: &str) {
-        let Some(view) = self.view_mut(id) else {
+        let Some(view) = self
+            .outputs
+            .get_mut(&id)
+            .and_then(|output| output.view.as_mut())
+        else {
             return;
         };
-        let selection = view.settings.wallpaper.clone();
-        let name = view.wallpaper.name.clone();
         view.fail(message);
-        let status = view.status();
-        self.live.wallpaper(id, status);
-        self.notices.once(
-            &selection,
-            "failed",
-            format!("asciimural can't show {name}"),
-            message.to_owned(),
-        );
+        self.live.wallpaper(id, view.status());
+        self.notices.failure(view);
     }
 
     fn adapters(&mut self, adapters: Adapters) {
@@ -761,7 +758,16 @@ impl Host for Daemon {
             if let Some(view) = &mut output.view
                 && view.take_wallpaper_changed()
             {
-                self.live.wallpaper(id, view.status());
+                let status = view.status();
+                let (failed, warned) = (status.error, status.warning.is_some());
+                // Publish first so the app has the reason if the user opens
+                // Screens from a warning. A prepared view alone isn't playback.
+                self.live.wallpaper(id, status);
+                if failed {
+                    self.notices.failure(view);
+                } else if warned {
+                    self.notices.reload_rejected(view);
+                }
             }
             output.idle = false;
             if drawn.presented {

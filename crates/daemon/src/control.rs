@@ -41,6 +41,8 @@ pub(crate) enum Work {
     /// A folder that couldn't be watched may exist now.
     RetryWatch,
     Ipc(Request, Pending),
+    #[cfg(windows)]
+    Notice(asciimural_platform::notify::Notification),
     Stop,
 }
 
@@ -100,7 +102,7 @@ impl Control {
     }
 
     pub fn run(mut self, inbox: Receiver<Work>) {
-        self.tray.enable(self.settings.config.system.tray);
+        self.enable_tray();
         if let Some(work) = self.work.take() {
             match watch::Wallpapers::start(work) {
                 Ok(w) => self.files = Some(w),
@@ -146,10 +148,18 @@ impl Control {
                     self.request(request, pending)
                 }
                 Work::Ipc(..) => {}
+                #[cfg(windows)]
+                Work::Notice(notification) => self.tray.notify(notification),
                 Work::Stop => break,
             }
         }
         self.tray.enable(false);
+    }
+
+    fn enable_tray(&mut self) {
+        // Headless Host/IPC tests must never register an icon with the shell.
+        self.tray
+            .enable(!cfg!(test) && self.settings.config.system.tray);
     }
 
     fn send(&self, msg: Msg) {
@@ -220,7 +230,7 @@ impl Control {
         self.held.insert(
             spec.to_owned(),
             format!(
-                "the saved file can't be shown ({error}); still showing the last version that loaded"
+                "the saved file can't be shown ({error}); still showing the last version that loaded. Fix the file and save it again."
             ),
         );
         Some(good)
@@ -239,7 +249,7 @@ impl Control {
         // Watch before reading, so no save in between is missed.
         self.watch_wallpapers();
         let views = self.views_where(pick);
-        self.tray.enable(self.settings.config.system.tray);
+        self.enable_tray();
         self.send(Msg::Apply {
             config: self.settings.config.clone(),
             views,

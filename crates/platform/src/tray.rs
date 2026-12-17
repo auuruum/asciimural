@@ -154,6 +154,12 @@ impl Registration {
         }
     }
 
+    /// Whether our icon was added to the current Explorer instance.
+    #[cfg(windows)]
+    fn is_present(&self) -> bool {
+        self.present
+    }
+
     /// The retry timer fired. Returns whether to add the icon again.
     pub fn retry(&mut self) -> bool {
         !self.present && !self.exhausted

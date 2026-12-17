@@ -201,7 +201,7 @@ trust, and remove the entry when you no longer want it to receive keys.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `tray` | `true` | Show a tray icon with Pause/Resume, Next wallpaper, Open asciimural and Quit asciimural (closes the app and stops the daemon). Available on Windows and on Linux desktops with a StatusNotifier tray. |
+| `tray` | `true` | Show a tray icon with Pause/Resume, Next wallpaper, Open asciimural and Quit asciimural (closes the app and stops the daemon). Available on Windows and on Linux desktops with a StatusNotifier tray. On Windows this also enables best-effort wallpaper warnings via the tray; the Screens tab shows the warning even when the tray or Windows notifications are off. |
 
 The daemon owns the icon, so closing the manager leaves it in the tray. On
 Windows, primary activation opens or raises the manager. The menu also offers

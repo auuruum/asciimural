@@ -322,6 +322,31 @@ fn screens() {
 }
 
 #[test]
+fn wallpaper_failure_has_a_remedy_only_on_its_screen_without_a_notification() {
+    let _gpu = gpu();
+    let mut a = app();
+    a.tab = Tab::Screens;
+    a.screen = Some("DP-1".into());
+    let broken = a.remote.status.screens[1].wallpaper.as_mut().unwrap();
+    broken.error = true;
+    broken.warning = Some("The wallpaper script exceeded its time limit.".into());
+    let mut h = harness(a);
+    h.run();
+    let warning = "DP-1: The wallpaper script exceeded its time limit.";
+    let remedy =
+        "Choose another wallpaper for this screen, or check its source and renderer settings.";
+    h.get_by_label(warning);
+    h.get_by_label(remedy);
+    snapshot(&mut h, "wallpaper_warning_without_notification");
+
+    // DP-2 shows the same wallpaper but is healthy.
+    h.get_by_label("DP-2").click();
+    h.run();
+    assert!(h.query_by_label(warning).is_none());
+    assert!(h.query_by_label(remedy).is_none());
+}
+
+#[test]
 fn windows_picker_follows_output_names_across_primary_changes() {
     let _gpu = gpu();
     let mut a = app();

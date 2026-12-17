@@ -123,9 +123,21 @@ fn crash_timeout_and_memory_limit_only_replace_the_failed_screen() {
         toml_path(&healthy), toml_path(&crash), toml_path(&timeout), toml_path(&memory),
     )).unwrap().config;
     let mut daemon = with_screens(dir.path(), config, 1..=5);
+    let (observed, warnings) = mpsc::channel();
+    daemon.notices = Notices::new(move |notification| {
+        observed.send(notification).unwrap();
+        Ok(())
+    });
     let at = Instant::now();
     for id in 1..=3 {
         let pixels = draw(&mut daemon, id, at);
+        let warning = warnings
+            .try_recv()
+            .expect("script failure warns on its screen");
+        assert!(
+            warning.summary.ends_with(&format!("DP-{id}")),
+            "{warning:?}"
+        );
         assert!(
             pixels
                 .as_chunks::<4>()
@@ -171,6 +183,7 @@ fn crash_timeout_and_memory_limit_only_replace_the_failed_screen() {
     );
     let second = draw(&mut daemon, 4, due);
     assert_ne!(first, second, "the healthy screen kept drawing");
+    assert!(warnings.try_recv().is_err());
 }
 
 pub(super) fn toml_path(path: &str) -> String {
