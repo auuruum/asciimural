@@ -7,7 +7,7 @@ use crate::Area;
 use crate::{Adapters, Frame, KeyboardEvent, MouseMode, PointerEvent};
 use asciimural_core::{Cell, Fit, Grid, Placement, Rgb};
 
-struct Still {
+pub(super) struct Still {
     grid: Grid,
     dirty: BTreeSet<ScreenId>,
     shown: usize,
@@ -18,6 +18,7 @@ struct Still {
     ticks_per_color: Option<usize>,
     ticks: BTreeMap<ScreenId, Vec<Instant>>,
     skipped: usize,
+    pub pointer_events: Vec<(ScreenId, PointerEvent)>,
 }
 
 impl Host for Still {
@@ -62,11 +63,11 @@ impl Host for Still {
         self.dirty.remove(&id);
     }
     fn covered(&mut self, _: ScreenId, _: bool) {}
-    fn pointer(&mut self, _: ScreenId, _: PointerEvent, _: Instant) {
-        unreachable!()
+    fn pointer(&mut self, id: ScreenId, event: PointerEvent, _: Instant) {
+        self.pointer_events.push((id, event));
     }
     fn wants_keyboard(&self, _: ScreenId) -> bool {
-        false
+        unreachable!("Windows must not even ask about keyboard permissions")
     }
     fn keyboard(&mut self, _: ScreenId, _: KeyboardEvent) {
         unreachable!()
@@ -99,7 +100,7 @@ impl Host for Still {
     }
 }
 
-fn still() -> Still {
+pub(super) fn still() -> Still {
     Still {
         grid: Grid::new(1, 1, Cell::blank(Rgb::WHITE, Rgb::BLACK)),
         dirty: BTreeSet::new(),
@@ -111,6 +112,7 @@ fn still() -> Still {
         ticks_per_color: None,
         ticks: BTreeMap::new(),
         skipped: 0,
+        pointer_events: Vec::new(),
     }
 }
 

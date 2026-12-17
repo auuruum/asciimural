@@ -18,11 +18,11 @@ pub enum Edit {
     KeyboardEnabled(bool),
     Tray(bool),
     /// Customize's "Apply to <screen>": show `look` on `screen`, and allow
-    /// or refuse keys for its wallpaper.
+    /// or refuse keys for its wallpaper. `None` leaves permissions untouched.
     Customize {
         screen: String,
         look: ScreenConfig,
-        keyboard: bool,
+        keyboard: Option<bool>,
         params: Vec<(Param, ParamValue)>,
     },
 }
@@ -78,7 +78,9 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String, String> {
                     set(table(table(root, "params"), &look.wallpaper), &p.name, v);
                 }
             }
-            allow_keys(root, &config, &look.wallpaper, *keyboard);
+            if let Some(on) = keyboard {
+                allow_keys(root, &config, &look.wallpaper, *on);
+            }
         }
     }
     Ok(doc.to_string())
@@ -234,7 +236,7 @@ mod tests {
             screen: "DP-1".into(),
             look: look.clone(),
             params: Vec::new(),
-            keyboard: false,
+            keyboard: None,
         };
         let text = apply(Config::STARTER, &edit).unwrap();
         let c = parsed(&text);
@@ -249,7 +251,7 @@ mod tests {
             screen: "DP-1".into(),
             look: ScreenConfig::default(),
             params: Vec::new(),
-            keyboard: false,
+            keyboard: None,
         };
         let c = parsed(&apply(&text, &edit).unwrap());
         assert_eq!(c.screens[0].1, Default::default());
@@ -273,11 +275,13 @@ mod tests {
             )
             .unwrap()
         };
-        let text = allow(Config::STARTER, true);
+        let text = allow(Config::STARTER, Some(true));
         assert_eq!(parsed(&text).keyboard.allow, ["~/art/planet.asc"]);
-        let text = allow(&text, true);
+        let text = allow(&text, None);
+        assert_eq!(parsed(&text).keyboard.allow, ["~/art/planet.asc"]);
+        let text = allow(&text, Some(true));
         assert_eq!(parsed(&text).keyboard.allow.len(), 1);
-        let text = allow(&text, false);
+        let text = allow(&text, Some(false));
         assert!(parsed(&text).keyboard.allow.is_empty());
     }
 

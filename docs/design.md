@@ -257,7 +257,10 @@ fonts.
        background swatches: Wallpaper's own, Black `#000000`, Ink
        `#0b0d14`, Graphite `#161616`, Ember `#140904`
      - EFFECTS · PERMISSIONS: switches for Glow, Ripple and Lens, and
-       Keyboard input (off by default, with the focus-only hint)
+       Keyboard input (off by default, with the focus-only hint). On Windows,
+       show a disabled, off switch and explain that saved permissions are kept
+       but Windows never sends wallpaper keystrokes. Neither Apply nor Reset
+       edits permissions on Windows.
      - at the bottom: "Apply to <screen>" (primary) and "Reset" (ghost).
        Reset returns the controls to `[screens.default]`. Apply writes only
        what differs from `[screens.default]` to `[screens."<screen>"]`
@@ -289,7 +292,10 @@ fonts.
        em dash for missing process measurements, not a misleading zero. Mono
        numbers, same hairlines and spacing as other settings. No new tab.
      - MOUSE · KEYBOARD: Desktop/Everywhere/Off, with a hint per choice; allow
-       keyboard input
+       keyboard input. On Windows, explain that only motion is added over apps
+       and Off stops wallpaper mouse input. Keep the keyboard switch disabled
+       and off even when the imported setting is on, with the same explanation
+       as Customize.
      - SYSTEM: start at login (the app installs or removes the autostart
        entry, `docs/autostart.md`; daemon only, independent of playback).
        On Windows, read the actual per-user entry on opening Settings and

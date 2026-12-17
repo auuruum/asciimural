@@ -679,7 +679,8 @@ impl Host for Daemon {
     }
 
     fn wants_keyboard(&self, id: ScreenId) -> bool {
-        self.mouse_mode() != MouseMode::Off
+        !cfg!(windows)
+            && self.mouse_mode() != MouseMode::Off
             && self
                 .outputs
                 .get(&id)

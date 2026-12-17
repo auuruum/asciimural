@@ -49,7 +49,10 @@ pub(super) fn broadcast(msg: u32, kind: u32) {
                 QUERY.set(true);
             }
         }
-        (WM_WTSSESSION_CHANGE, WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT) => {
+        (
+            WM_WTSSESSION_CHANGE,
+            WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT | WTS_SESSION_LOGOFF,
+        ) => {
             state.disconnected = true;
         }
         (WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT) => {

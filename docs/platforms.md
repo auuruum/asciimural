@@ -85,8 +85,8 @@ See `docs/autostart.md`.
 | Note | Verified |
 |---|---|
 | Classic: a top-level WorkerW below the icon host contains our child. Raised: Progman contains DefView → our layered child → WorkerW, front to back. | [Source audit](research/windows/desktop.md) and offscreen layout tests. Neither desktop verified. |
-| Mouse: buttons and scroll only on the bare desktop. `everywhere` also tracks motion over apps. Never consume Explorer clicks. | [Source audit](research/windows/input-power.md); native tests pending. |
-| No wallpaper keyboard acquisition, even with an enabled config from another OS. Preserve the settings for supported backends. | [Deferred](roadmap.md) pending a safe focus mechanism. |
+| Mouse: motion, buttons and wheel over bare desktop; `everywhere` adds motion over apps only. Explorer keeps all input. | [Input verification and remaining native checks](testing/windows-input.md). |
+| No wallpaper keyboard acquisition, even with an enabled config from another OS. Preserve the settings for supported backends. | Opted-in script and Settings/Customize tests. Native keyboard support is [deferred](roadmap.md). |
 | Fullscreen detection: the foreground window covers a monitor, or `SHQueryUserNotificationState`. | not yet |
 | Opt-in login startup: owned per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry, daemon only. | Policy and offscreen Settings tests; native sign-in pending. See [checklist](testing/windows-login.md). |
 | Tray: `tray-icon`. | not yet |
@@ -126,8 +126,8 @@ its wallpaper host (`0x052C`, one-second timeout), validates the shell process
 and hierarchy, and creates a hidden, disabled, click-through child. It checks
 the order before and after showing it and periodically while idle. It never
 sets the system wallpaper. A failed check removes the unsafe surface; see
-`asciimural status` and the recovery checklist below. GPU presentation, tray
-Quit and wallpaper input are separate tickets.
+`asciimural status` and the recovery checklist below. For wallpaper mouse
+input, see [the input checklist](testing/windows-input.md).
 
 Run this checklist **separately on Windows 10 (1809+) and 11** as a normal
 user. Record the build, revision, display scale and logged layout (classic or

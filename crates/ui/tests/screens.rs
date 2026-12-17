@@ -106,7 +106,8 @@ fn app() -> App {
             .collect(),
     });
     let mut app = App::new(remote, Clock::Frozen(Instant::now()));
-    // The same on every machine.
+    // The same on every machine; platform variants opt in explicitly.
+    app.windows_input = false;
     app.autostart = false;
     app.autostart_supported = true;
     app.autostart_hint = None;
@@ -458,6 +459,68 @@ fn settings() {
     a.tab = Tab::Settings;
     let mut h = harness(a);
     snapshot(&mut h, "settings");
+}
+
+#[test]
+fn windows_settings_and_customize_keep_imported_keyboard_permissions() {
+    let _gpu = gpu();
+    let permissions = "enabled = true\nallow = ['moon'] # imported";
+    let make = |tab| {
+        let mut a = app();
+        a.windows_input = true;
+        a.tab = tab;
+        let settings = a
+            .remote
+            .settings
+            .replace("enabled = false\nallow = []", permissions);
+        a.remote = Remote::fixed(a.remote.status, &settings, a.remote.library);
+        let moon = a
+            .remote
+            .library
+            .iter_mut()
+            .find(|e| e.name == "Moon")
+            .unwrap();
+        std::sync::Arc::make_mut(&mut moon.wallpaper).meta.input =
+            vec![asciimural_core::asc::Input::Keyboard];
+        harness(a)
+    };
+    let mut h = make(Tab::Settings);
+    let hint = "Windows never sends keys to wallpapers. Saved permissions are kept.";
+    let check = |h: &mut Harness<'_, App>, label: &str| {
+        h.run();
+        h.get_by_label(label).scroll_to_me();
+        h.run();
+        let switch = h.get_by_role_and_label(Role::Switch, label);
+        assert!(switch.accesskit_node().is_disabled());
+        assert_eq!(switch.accesskit_node().description().as_deref(), Some(hint));
+        assert_eq!(
+            switch.accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::False)
+        );
+    };
+    check(&mut h, "Allow keyboard input");
+    snapshot(&mut h, "windows_mouse_keyboard");
+    assert!(h.state().remote.sent.is_empty());
+    let mut results = h.take_snapshot_results();
+    drop(h);
+    let mut h = make(Tab::Library);
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Customize").click();
+    check(&mut h, "Keyboard input");
+    snapshot(&mut h, "windows_customize_keyboard");
+    h.get_by_label("Reset").scroll_to_me();
+    h.run();
+    h.get_by_label("Reset").click();
+    h.get_by_label("Apply to HDMI-A-1").click();
+    h.run();
+    assert!(h.state().remote.config.keyboard.allows("moon"));
+    assert!(matches!(
+        h.state().remote.sent.last(),
+        Some(Command::Edit(_))
+    ));
+    assert!(h.state().remote.settings.contains(permissions));
+    results.extend_harness(&mut h);
+    results.unwrap();
 }
 
 fn offline_diagnostics() -> (

@@ -6,6 +6,7 @@ mod session;
 
 use std::cell::Cell;
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
 use super::super::layout::{self, Kind, Slot, Window};
-use super::{DisplayPath, Event, Outputs, Pump, recovery::Retry, topology::Scan};
+use super::{DisplayPath, Event, Outputs, Pump, pointer, recovery::Retry, topology::Scan};
 use crate::Area;
 
 const LOST: &str =
@@ -189,6 +190,19 @@ impl Explorer {
         }
         Ok(tree)
     }
+}
+
+/// Read-only input probe: no WorkerW creation or wallpaper attachment.
+#[cfg(test)]
+pub(super) fn probe_icons() -> Result<(u32, usize, usize)> {
+    let explorer = Explorer::find()?;
+    let tree = explorer.tree(null_mut())?;
+    let mut icons = tree.iter().filter(|w| w.2 == Kind::Icons);
+    let &(icons_hwnd, host, _) = icons.next().ok_or(LOST)?;
+    if icons.next().is_some() {
+        return Err(LOST);
+    }
+    Ok((explorer.pid, icons_hwnd, host))
 }
 
 thread_local! {
@@ -635,7 +649,7 @@ fn reconcile(
     outputs: &mut Outputs<Surface>,
     watch: &mut ShellWatch,
     events: &Sender<Event>,
-) -> Result<(Slot, Scan)> {
+) -> Result<(Explorer, Slot, Scan)> {
     WAITING_FOR_SLOT.set(true);
     let explorer = Explorer::find()?;
     watch.bind(explorer, None);
@@ -659,7 +673,7 @@ fn reconcile(
             surface.place(pixels)
         },
     )?;
-    Ok((slot, scan))
+    Ok((explorer, slot, scan))
 }
 
 fn report_problem(
@@ -676,7 +690,7 @@ fn report_problem(
     Ok(())
 }
 
-pub(super) fn run(events: &Sender<Event>) -> Result<()> {
+pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<()> {
     // SAFETY: this dedicated thread creates and pumps all of its own HWNDs.
     let thread_id = unsafe {
         if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null() {
@@ -699,6 +713,7 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
     let mut suspended = false;
     let mut generation = 0;
     let mut was_inactive = false;
+    pointer::win32::start(Arc::clone(&input));
     let mut watch = ShellWatch::default();
     let mut outputs = Outputs::<Surface>::default();
     let (send, frames) = mpsc::channel();
@@ -735,6 +750,7 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
         let inactive = session::suspended();
         let interrupted = session::interrupted();
         if (interrupted || inactive) && !suspended {
+            input.unavailable();
             suspended = true;
             events.send(Event::Suspended).map_err(|_| LOST)?;
         }
@@ -743,6 +759,7 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
         }
         was_inactive = inactive;
         if RESCAN.replace(false) {
+            input.unavailable();
             retry.request(now + Duration::from_millis(150));
         }
         if !inactive
@@ -764,10 +781,13 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
                 let old = surface.slot;
                 match surface.verify() {
                     Ok(()) if surface.slot != old => {
-                        watch.bind(surface.explorer, Some(surface.slot))
+                        input.unavailable();
+                        watch.bind(surface.explorer, Some(surface.slot));
+                        retry.request(now);
                     }
                     Ok(()) => (),
                     Err(reason) => {
+                        input.unavailable();
                         view.detach(events)?;
                         report_problem(events, &mut problem, reason)?;
                         retry.request(now);
@@ -789,8 +809,31 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
                 suspended = false;
                 events.send(Event::Resumed(generation)).map_err(|_| LOST)?;
             }
+            if let Ok((explorer, slot, _)) = &scan
+                && !suspended
+                && !session::suspended()
+            {
+                let [_, icons, worker] = slot.watched();
+                // SAFETY: use the verified DefView's top-level host,
+                // distinct from the classic wallpaper WorkerW.
+                let host = unsafe { GetAncestor(icons as HWND, GA_ROOT) } as usize;
+                if host != 0 {
+                    input.desktop(
+                        explorer.pid,
+                        icons,
+                        host,
+                        worker,
+                        outputs
+                            .views
+                            .iter()
+                            .filter(|(_, view)| view.surface.is_some())
+                            .map(|(&id, view)| (id, view.pixels))
+                            .collect(),
+                    );
+                }
+            }
             match scan {
-                Ok((slot, Scan::Complete)) => {
+                Ok((_, slot, Scan::Complete)) => {
                     retry.succeeded(|id| outputs.views.contains_key(&id));
                     let raised = slot.after != 0;
                     if problem.is_some() || last_layout != Some(raised) {
@@ -805,7 +848,7 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
                         events.send(Event::DesktopStatus(None)).map_err(|_| LOST)?;
                     }
                 }
-                Ok((_, Scan::Partial(reason))) | Err(reason) => {
+                Ok((_, _, Scan::Partial(reason))) | Err(reason) => {
                     retry.failed(Instant::now());
                     report_problem(events, &mut problem, reason)?;
                     if retry.deadline().is_none() {
@@ -832,6 +875,7 @@ pub(super) fn run(events: &Sender<Event>) -> Result<()> {
                         let presented = match view.present(&frame, Surface::present) {
                             Ok(presented) => presented,
                             Err(reason) => {
+                                input.unavailable();
                                 view.detach(events)?;
                                 report_problem(events, &mut problem, reason)?;
                                 retry.presentation_failed(frame.id, Instant::now());

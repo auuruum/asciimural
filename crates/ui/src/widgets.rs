@@ -385,6 +385,7 @@ pub fn switch_row(
     let text_width = width - 44.0 - 16.0;
     let label_font = theme::inter(14.0, Weight::Medium);
     let title = wrapped(ui, label_text, label_font, theme::TEXT, text_width);
+    let description = hint;
     let hint = (!hint.is_empty()).then(|| {
         wrapped(
             ui,
@@ -412,6 +413,10 @@ pub fn switch_row(
     paint_switch(ui, knob, on, accent, enabled);
     focus_ring(ui, &response, knob, 13);
     response.widget_info(|| WidgetInfo::selected(Role::Switch, enabled, on, label_text));
+    if !description.is_empty() {
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_description(description));
+    }
     response
 }
 

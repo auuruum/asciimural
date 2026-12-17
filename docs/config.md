@@ -110,11 +110,17 @@ Apply; Reset to defaults removes overrides for the declared parameters.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `mode` | `"desktop"` | `desktop`: effects react while the cursor is over the bare desktop. `everywhere`: also over windows, where the platform allows it (Hyprland; elsewhere it acts like `desktop`). `off`: ignore the mouse; clicks pass through to desktop widgets below. |
+| `mode` | `"desktop"` | `desktop`: react on bare desktop space. `everywhere`: add cursor motion, not clicks or wheel, over apps on Windows and Hyprland; elsewhere it falls back to `desktop`. `off`: no wallpaper mouse input. |
+
+Windows never intercepts Explorer clicks in any mode. Buttons and wheel
+require a confirmed bare hit with the desktop in the foreground; uncertain
+hits and gestures during focus or display transitions are dropped.
 
 ## `[keyboard]`
 
-Keyboard input is off by default. To allow it, set `enabled = true` and add
+Keyboard input is off by default. Windows never sends wallpaper keystrokes;
+its app leaves these settings unchanged so they can be used on systems that
+support them. On supported backends, set `enabled = true` and add
 the exact `wallpaper` setting (a path or built-in name, not the name in the
 wallpaper's header) to `allow`. The script must declare `"keyboard"` in
 its header too:

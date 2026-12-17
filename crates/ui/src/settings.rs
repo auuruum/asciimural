@@ -104,11 +104,19 @@ fn column(app: &mut App, ui: &mut Ui) {
         MouseMode::Everywhere => 1,
         MouseMode::Off => 2,
     };
-    let mouse_hint = [
-        "Effects react while the cursor is over bare desktop",
-        "Also reacts over windows, where the platform allows",
-        "Clicks pass through to desktop widgets below",
-    ][mouse];
+    let mouse_hint = if app.windows_input {
+        [
+            "Motion, clicks and scroll on bare desktop only",
+            "Also follows motion over apps; never sends their clicks or scroll",
+            "Stops wallpaper mouse input; the desktop remains interactive",
+        ][mouse]
+    } else {
+        [
+            "Effects react while the cursor is over bare desktop",
+            "Also reacts over windows, where the platform allows",
+            "Clicks pass through to desktop widgets below",
+        ][mouse]
+    };
     let login_hint = app
         .autostart_hint
         .unwrap_or("Runs the wallpaper daemon when you sign in");
@@ -161,9 +169,13 @@ fn column(app: &mut App, ui: &mut Ui) {
                 },
                 Row {
                     label: "Allow keyboard input",
-                    hint: "Wallpapers that ask can read keys only while the desktop itself is focused. Off by default.".into(),
-                    control: Control::Switch(c.keyboard.enabled),
-                    enabled: editable,
+                    hint: if app.windows_input {
+                        crate::app::WINDOWS_KEYBOARD_HINT
+                    } else {
+                        "Wallpapers that ask can read keys only while the desktop itself is focused. Off by default."
+                    }.into(),
+                    control: Control::Switch(!app.windows_input && c.keyboard.enabled),
+                    enabled: editable && !app.windows_input,
                 },
             ],
         ),
@@ -284,10 +296,6 @@ fn row_ui(ui: &mut Ui, row: &Row, accent: egui::Color32) -> Option<Picked> {
             row.enabled,
             widgets::ROW_SETTINGS,
         );
-        if row.label == "Start at login" {
-            ui.ctx()
-                .accesskit_node_builder(r.id, |node| node.set_description(row.hint.as_str()));
-        }
         ui.add_space(PAD_Y - 9.0);
         return r.clicked().then_some((row.label, None));
     }
