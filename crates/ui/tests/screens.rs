@@ -956,6 +956,113 @@ fn windows_login_states_are_visible_without_a_daemon_or_valid_config() {
 }
 
 #[test]
+fn terminal_command_states_are_visible_without_a_daemon_or_valid_config() {
+    use asciimural_platform::cli_path::{Reach, State};
+    let _gpu = gpu();
+    let mut results = egui_kittest::SnapshotResults::new();
+    // name, observation, switch on, switch usable, keep a snapshot
+    type Case = (&'static str, Result<State, String>, bool, bool, bool);
+    let cases: [Case; 11] = [
+        (
+            "off",
+            Ok(State::Off(
+                "Turning this on adds a link named asciimural to ~/.local/bin and puts that folder on PATH in ~/.zshenv.".into(),
+            )),
+            false,
+            true,
+            true,
+        ),
+        ("on", Ok(State::On(Reach::Ready)), true, true, true),
+        (
+            "new_terminal",
+            Ok(State::On(Reach::NewTerminal(
+                "Added to the end of your user PATH. Open a new terminal to use it.".into(),
+            ))),
+            true,
+            true,
+            false,
+        ),
+        (
+            "shadowed",
+            Ok(State::On(Reach::Shadowed("/usr/bin/asciimural".into()))),
+            true,
+            true,
+            false,
+        ),
+        ("present", Ok(State::Present), false, false, false),
+        (
+            "foreign",
+            Ok(State::Foreign("~/Downloads/asciimural/asciimural".into())),
+            false,
+            false,
+            false,
+        ),
+        ("stale", Ok(State::Stale), true, true, false),
+        (
+            "changed",
+            Ok(State::Changed(
+                "asciimural's lines in ~/.bashrc were changed, so they're left alone. Restore or delete them to manage this again.".into(),
+            )),
+            true,
+            false,
+            true,
+        ),
+        (
+            "unavailable",
+            Ok(State::Unavailable(
+                "asciimural can't set up nu by itself. Add ~/.local/bin to PATH in its startup file yourself.".into(),
+            )),
+            false,
+            false,
+            true,
+        ),
+        ("portable", Ok(State::Portable), false, false, true),
+        (
+            "failure",
+            Err("Can't read the terminal command: access denied".to_owned()),
+            false,
+            false,
+            true,
+        ),
+    ];
+    for (name, state, on, available, keep) in cases {
+        let hint = match &state {
+            Ok(state) => state.hint(),
+            Err(_) => {
+                "The terminal command couldn't be read. Check permissions and try again.".into()
+            }
+        };
+        let error = state.as_ref().err().cloned();
+        let mut a = app();
+        a.tab = Tab::Settings;
+        a.remote.link = asciimural_ui::Link::Down("not running".into());
+        a.remote.disk_error = Some("invalid TOML".into());
+        a.apply_terminal_state(state);
+        assert_eq!(a.terminal, on, "{name}");
+        assert_eq!(a.terminal_changeable, available, "{name}");
+        let mut h = harness(a);
+        h.run();
+        h.get_by_label("Terminal command").scroll_to_me();
+        h.run();
+        let row = h.get_by_label("Terminal command");
+        assert_eq!(row.accesskit_node().is_disabled(), !available, "{name}");
+        assert_eq!(
+            row.accesskit_node().description().as_deref(),
+            Some(hint.as_str()),
+            "{name}"
+        );
+        if let Some(error) = error {
+            h.get_by_label(&error);
+        }
+        if keep {
+            snapshot(&mut h, &format!("terminal_{name}"));
+            results.extend_harness(&mut h);
+        }
+    }
+    results.unwrap();
+}
+
+#[test]
 fn a_setting_is_sent_to_the_daemon_and_shown_at_once() {
     let _gpu = gpu();
     let mut a = app();

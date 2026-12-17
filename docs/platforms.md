@@ -71,6 +71,12 @@ Run one wallpaper tool at a time:
 
 See `docs/autostart.md`.
 
+#### Terminal command
+
+A link in the user's bin folder, plus marked bash, zsh or fish startup
+lines when that folder isn't on PATH. Linux and macOS share the code. See
+[cli-path](cli-path.md); native checks are [pending](testing/cli-path.md).
+
 ### X11
 
 | Note | Verified |
@@ -90,6 +96,7 @@ See `docs/autostart.md`.
 | GPU: `renderer = "gpu"` presents through DirectX 12, then Vulkan, on a fresh child window per API; never WARP. `auto` moves busy screens there and idle ones back. See [ADR 0030](adr/0030-windows-gpu-windows.md). | Offscreen Host tests with a fake device, hidden-window native test; neither desktop verified. See [checklist](#hardware-rendering-36-native-verification-pending). |
 | Fullscreen detection: one opaque, visible, uncloaked, non-maximized top-level window spans the whole display. See [ADR 0034](adr/0034-windows-fullscreen-detection.md). | Rule and Host tests offscreen; native checks [pending](#fullscreen-pause-29-native-verification-pending). |
 | Opt-in login startup: owned per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry, daemon only. | Policy and offscreen Settings tests; native sign-in pending. See [checklist](testing/windows-login.md). |
+| Opt-in terminal command: this copy's folder at the end of the per-user `Path`, type and other entries kept, recorded ownership. See [cli-path](cli-path.md). | Policy tests on every OS; registry adapter tests run on Windows CI only. Native checks [pending](testing/cli-path.md). |
 | Tray: `tray-icon`. | not yet |
 
 #### One executable: Explorer and terminals (#21)
@@ -625,6 +632,7 @@ not screenshots. Record OS build, display arrangement and power source.
 | Keyboard input is unsupported. | not yet |
 | Fullscreen detection: `NSWorkspace` and the window list. | not yet |
 | Autostart: a LaunchAgent. Tray: `tray-icon`. | not yet |
+| Terminal command: as on Linux, `.bash_profile` for bash. See [cli-path](cli-path.md). | Unix tests run on macOS CI; no Mac checked by hand. |
 
 ### GNOME 45+ (tier 2)
 

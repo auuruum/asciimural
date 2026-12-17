@@ -340,6 +340,22 @@ fonts.
        native failures in a wrapping error-colored paragraph above the System
        card. Login startup stays usable with an offline daemon or broken config.
        Portable mode disables it without reading the installed entry.
+       Terminal command (after Start at login): lets terminals run
+       `asciimural` from any folder (`docs/cli-path.md`). Off until the user
+       turns it on. While off, the hint says exactly what turning it on will
+       change (the folder added to the user PATH, the link made, the shell
+       startup file edited), so flipping the switch is informed consent. Read
+       the actual state on opening Settings and once a second while visible.
+       The switch shows whether asciimural set it up for this profile. Hints
+       cover ready, open a new terminal, another `asciimural` coming first,
+       already available without asciimural's help, another copy's setup,
+       leftovers of a copy that no longer exists (removable), a setup edited
+       outside asciimural and a case that can't be set up safely (both
+       disabled, saying what to fix by hand), and portable mode (disabled,
+       never read). Failures use the same error paragraph above the System
+       card as login startup. Independent of the daemon and the settings file.
+       (Added with CLI PATH management, #33: the spec requires explicit
+       consent, and the row is where it is given.)
        Tray icon (`[system] tray`), config
        file path + "Open folder"
    - while the daemon isn't running, or the file on disk is broken, the

@@ -11,6 +11,7 @@ pub struct Profile {
     library: PathBuf,
     portable_data: Option<PathBuf>,
     endpoint: Endpoint,
+    cli_path_record: Option<PathBuf>,
 }
 
 impl Profile {
@@ -36,6 +37,7 @@ impl Profile {
                     library: data.join("wallpapers"),
                     endpoint: endpoint::for_profile(Some(&data), override_dir)?,
                     portable_data: Some(data),
+                    cli_path_record: None,
                 })
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -48,6 +50,7 @@ impl Profile {
                     library: dirs.data_dir().join("wallpapers"),
                     portable_data: None,
                     endpoint: endpoint::for_profile(None, override_dir)?,
+                    cli_path_record: Some(dirs.data_dir().join("cli-path.json")),
                 })
             }
             Err(e) => Err(io::Error::new(
@@ -87,6 +90,12 @@ impl Profile {
 
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
+    }
+
+    /// Where the installed profile records the terminal command it set up
+    /// on Linux and macOS. Portable copies never set one up.
+    pub fn cli_path_record(&self) -> Option<&Path> {
+        self.cli_path_record.as_deref()
     }
 
     pub fn portable(&self) -> bool {

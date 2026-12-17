@@ -18,6 +18,7 @@ pub use asciimural_shader::{AdapterId, GpuBackend, GpuClass, ShaderFrame};
 
 #[cfg(any(windows, test, all(unix, not(target_os = "macos"))))]
 mod auto;
+pub mod cli_path;
 #[cfg(any(windows, test, all(unix, not(target_os = "macos"))))]
 mod failure;
 #[cfg(all(unix, not(target_os = "macos")))]

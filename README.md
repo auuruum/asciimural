@@ -98,6 +98,10 @@ desktop has a tray. Closing the app leaves the wallpaper running. Choose
 **Quit asciimural** in the tray or run `asciimural quit` from the same copy to
 close the app and stop its daemon without changing your login settings.
 
+To run `asciimural` from any folder, turn on Settings → System → Terminal
+command, or run `asciimural path add` once; `asciimural path remove` undoes
+it ([details](docs/cli-path.md)).
+
 Or, from a terminal, control the running daemon:
 
 ```sh
