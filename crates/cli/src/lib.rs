@@ -5,6 +5,7 @@ mod check;
 mod doctor;
 mod frames;
 mod new;
+mod path;
 mod remote;
 mod resources;
 mod skill;
@@ -79,6 +80,15 @@ pub enum Command {
         /// Print the versioned, sanitized report as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Let terminals run asciimural from any folder, or undo that.
+    ///
+    /// Without an action, shows what is set up. Only your user account is
+    /// changed, never without `add`, and `remove` undoes only what `add` did.
+    /// Portable copies never change it.
+    Path {
+        #[command(subcommand)]
+        action: Option<PathAction>,
     },
     /// Show what asciimural costs: CPU, memory and video memory, per screen.
     Resources {
@@ -166,6 +176,16 @@ pub enum Command {
         #[arg(long, value_name = "ADAPTER", default_value = "software")]
         adapter: Adapter,
     },
+}
+
+#[derive(Clone, Copy, Debug, Subcommand)]
+pub enum PathAction {
+    /// Show what is set up (the default).
+    Status,
+    /// Set it up for your user account, without administrator rights.
+    Add,
+    /// Undo what `add` changed, if it's still as asciimural left it.
+    Remove,
 }
 
 #[derive(Debug, Subcommand)]
@@ -325,6 +345,7 @@ pub fn main() -> ExitCode {
             force,
         }) => remote::run_set(wallpaper, screen, force),
         Some(Command::Doctor { json }) => return doctor::run(json),
+        Some(Command::Path { action }) => path::run(action.unwrap_or(PathAction::Status)),
         Some(Command::Resources { watch, json }) => resources::run(watch, json),
         Some(Command::Check {
             file,

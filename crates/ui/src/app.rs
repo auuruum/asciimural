@@ -7,6 +7,8 @@ use egui::{
     Align2, Color32, Frame, Key, Margin, Modifiers, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2,
 };
 
+use asciimural_platform::cli_path::State as TerminalState;
+
 use crate::preview::{Clock, Previews};
 use crate::remote::{Command, Entry, Link, Remote};
 use crate::theme::{self, Weight};
@@ -58,6 +60,21 @@ pub struct App {
     pub autostart_change_error: Option<String>,
     #[cfg(windows)]
     login_checked: Option<std::time::Instant>,
+    /// The terminal command switch: on when asciimural set it up for this
+    /// profile (`docs/cli-path.md`).
+    pub terminal: bool,
+    /// Whether turning the terminal command switch is safe now.
+    pub terminal_changeable: bool,
+    /// What the switch does or why it can't, as last read.
+    pub terminal_hint: String,
+    /// A native read failure, independent of daemon/config errors.
+    pub terminal_error: Option<String>,
+    /// A failed change, kept until the user retries successfully.
+    pub terminal_change_error: Option<String>,
+    terminal_checked: Option<std::time::Instant>,
+    /// A read in progress. Scanning PATH can be slow (network folders), so
+    /// Settings never waits for it.
+    terminal_reading: Option<std::sync::mpsc::Receiver<Result<TerminalState, String>>>,
     /// The settings file, as shown in Settings.
     pub config_path: String,
     pub(crate) diagnostics: settings::Diagnostics,
@@ -83,7 +100,7 @@ impl App {
             .map(|p| home_relative(p.config()))
             .unwrap_or_default();
         let diagnostics = settings::Diagnostics::new(profile.cloned());
-        let app = App {
+        let mut app = App {
             remote,
             previews: Previews::new(clock),
             tab: Tab::Library,
@@ -103,6 +120,13 @@ impl App {
             autostart_change_error: None,
             #[cfg(windows)]
             login_checked: None,
+            terminal: false,
+            terminal_changeable: false,
+            terminal_hint: String::new(),
+            terminal_error: None,
+            terminal_change_error: None,
+            terminal_checked: None,
+            terminal_reading: None,
             config_path,
             diagnostics,
             import_note: None,
@@ -112,12 +136,12 @@ impl App {
             gpu_open: false,
             accent: theme::FALLBACK_ACCENT,
         };
+        // The real state is read when Settings opens, not at launch.
+        app.apply_terminal_state(Ok(TerminalState::Off(
+            "Turning this on lets terminals run asciimural from any folder.".into(),
+        )));
         #[cfg(windows)]
-        let app = {
-            let mut app = app;
-            app.refresh_login();
-            app
-        };
+        app.refresh_login();
         app
     }
 
@@ -149,6 +173,94 @@ impl App {
                 Some("Start at login couldn't be read. Check permissions and try again.")
             }
         };
+    }
+
+    /// Apply a terminal command observation. Also used with fixed daemon
+    /// state in offscreen tests; it never reads or changes the system.
+    pub fn apply_terminal_state(&mut self, state: Result<TerminalState, String>) {
+        self.terminal_error = None;
+        match state {
+            Ok(state) => {
+                self.terminal = state.owned();
+                self.terminal_changeable = state.changeable();
+                self.terminal_hint = state.hint();
+            }
+            Err(error) => {
+                self.terminal = false;
+                self.terminal_changeable = false;
+                self.terminal_hint =
+                    "The terminal command couldn't be read. Check permissions and try again."
+                        .into();
+                self.terminal_error = Some(error);
+            }
+        }
+    }
+
+    /// Read the terminal command off the UI thread, at most once a second,
+    /// while Settings is visible.
+    fn poll_terminal(&mut self, ctx: &egui::Context) {
+        // Fixed-state/offscreen apps never look at the user's setup.
+        if self.remote.profile.is_none() {
+            return;
+        }
+        if let Some(reading) = &self.terminal_reading {
+            match reading.try_recv() {
+                Ok(state) => {
+                    self.terminal_reading = None;
+                    self.apply_terminal_state(state);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.terminal_reading = None,
+            }
+        }
+        let second = std::time::Duration::from_secs(1);
+        if self
+            .terminal_checked
+            .is_none_or(|last| last.elapsed() >= second)
+        {
+            self.terminal_checked = Some(std::time::Instant::now());
+            let system = self
+                .remote
+                .profile
+                .as_ref()
+                .map_or_else(|| Err(std::io::Error::other("no profile")), terminal);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let state = system
+                    .and_then(|system| system.state())
+                    .map_err(|e| format!("Can't read the terminal command: {e}"));
+                let _ = tx.send(state);
+                ctx.request_repaint();
+            });
+            self.terminal_reading = Some(rx);
+        }
+        ctx.request_repaint_after(second);
+    }
+
+    /// Turn the terminal command on or off for this profile, at the user's
+    /// request, and show the result at once.
+    pub(crate) fn set_terminal(&mut self, on: bool) {
+        let Some(profile) = &self.remote.profile else {
+            return;
+        };
+        let system = terminal(profile);
+        let result = system
+            .as_ref()
+            .map_err(|e| e.to_string())
+            .and_then(|system| {
+                let result = system.set(on).map_err(|e| e.to_string());
+                let state = system
+                    .state()
+                    .map_err(|e| format!("Can't read the terminal command: {e}"));
+                self.terminal_reading = None;
+                self.terminal_checked = Some(std::time::Instant::now());
+                self.apply_terminal_state(state);
+                result
+            });
+        self.terminal_change_error = result
+            .err()
+            .map(|e| format!("Can't change the terminal command: {e}"));
     }
 
     #[cfg(windows)]
@@ -384,6 +496,11 @@ impl App {
         if !self.diagnostics.export_open() {
             self.shortcuts(ui);
             self.drops(ui);
+        }
+        if self.tab == Tab::Settings {
+            self.poll_terminal(ui.ctx());
+        } else {
+            self.terminal_checked = None;
         }
         #[cfg(windows)]
         if self.tab == Tab::Settings {
@@ -639,6 +756,17 @@ pub fn describe(w: &Wallpaper) -> String {
         parts.push(format!("{} fps", fps.round()));
     }
     parts.join(" · ")
+}
+
+/// This copy's terminal command setup (`docs/cli-path.md`).
+fn terminal(
+    profile: &asciimural_ipc::Profile,
+) -> std::io::Result<asciimural_platform::cli_path::System> {
+    Ok(asciimural_platform::cli_path::System::new(
+        &std::env::current_exe()?,
+        profile.portable(),
+        profile.cli_path_record().map(std::path::Path::to_path_buf),
+    ))
 }
 
 /// `~/.config/asciimural/config.toml` rather than the full path.

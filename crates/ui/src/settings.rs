@@ -195,6 +195,12 @@ fn column(app: &mut App, ui: &mut Ui) {
                     enabled: app.autostart_supported,
                 },
                 Row {
+                    label: "Terminal command",
+                    hint: app.terminal_hint.clone(),
+                    control: Control::Switch(app.terminal),
+                    enabled: app.terminal_changeable,
+                },
+                Row {
                     label: "Tray icon",
                     hint: "Pause, next and settings from the tray".into(),
                     control: Control::Switch(c.system.tray),
@@ -214,16 +220,25 @@ fn column(app: &mut App, ui: &mut Ui) {
         ui.add_space(28.0);
         widgets::overline(ui, title, 11.0, theme::TEXT_3);
         ui.add_space(8.0);
-        if title == "System"
-            && let Some(error) = app
-                .autostart_error
-                .as_ref()
-                .or(app.autostart_change_error.as_ref())
-        {
-            let response =
-                widgets::paragraph(ui, error, theme::inter(13.0, Weight::Regular), theme::ERROR);
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, error));
-            ui.add_space(8.0);
+        if title == "System" {
+            let errors = [
+                app.autostart_error
+                    .as_ref()
+                    .or(app.autostart_change_error.as_ref()),
+                app.terminal_error
+                    .as_ref()
+                    .or(app.terminal_change_error.as_ref()),
+            ];
+            for error in errors.into_iter().flatten() {
+                let response = widgets::paragraph(
+                    ui,
+                    error,
+                    theme::inter(13.0, Weight::Regular),
+                    theme::ERROR,
+                );
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, error));
+                ui.add_space(8.0);
+            }
         }
         let picked = card(ui, &rows, app.accent);
         if title == "Rendering" {
@@ -494,6 +509,10 @@ fn change(app: &mut App, label: &str, value: Option<usize>) {
                 }
                 Err(e) => app.autostart_change_error = Some(e),
             }
+            return;
+        }
+        ("Terminal command", _) if app.terminal_changeable => {
+            app.set_terminal(!app.terminal);
             return;
         }
         ("Config file", _) => {
