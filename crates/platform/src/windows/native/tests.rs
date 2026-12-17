@@ -1,6 +1,7 @@
 //! Drive the same Host loop without opening windows or messaging Explorer.
 
 mod gpu;
+mod shader;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,6 +31,10 @@ pub(super) struct Still {
     pub quit_after_wakes: usize,
     /// Renderer settings that each wake applies in turn.
     pub modes_on_wake: Vec<RendererMode>,
+    /// Screens showing a shader, until it fails.
+    shaders: BTreeMap<ScreenId, shader::Scene>,
+    /// Shaders that each wake installs in turn.
+    shaders_on_wake: Vec<(ScreenId, Option<shader::Scene>)>,
 }
 
 impl Host for Still {
@@ -39,6 +44,12 @@ impl Host for Still {
     fn woken(&mut self) {
         if !self.modes_on_wake.is_empty() {
             self.mode = self.modes_on_wake.remove(0);
+        }
+        if !self.shaders_on_wake.is_empty() {
+            let (id, scene) = self.shaders_on_wake.remove(0);
+            self.shaders.remove(&id);
+            self.shaders.extend(scene.map(|scene| (id, scene)));
+            self.redraw(id);
         }
         self.quit_after_wakes = self.quit_after_wakes.saturating_sub(1);
         self.quit = self.quit_after_wakes == 0;
@@ -53,15 +64,21 @@ impl Host for Still {
     fn renderer_mode(&self, _: ScreenId) -> RendererMode {
         self.mode
     }
-    fn shows_shader(&self, _: ScreenId) -> bool {
-        false
+    fn shows_shader(&self, id: ScreenId) -> bool {
+        self.shaders.contains_key(&id)
     }
     fn wallpaper_failed(&mut self, id: ScreenId, message: &str) {
-        assert_ne!(self.mode, RendererMode::Cpu, "{message}");
+        let shader = self.shaders.remove(&id).is_some();
+        assert!(shader || self.mode == RendererMode::Gpu, "{message}");
         self.failed.push((id, message.to_owned()));
     }
     fn renderer_changed(&mut self, id: ScreenId, renderer: Option<ActiveRenderer>) {
-        assert!(self.mode == RendererMode::Gpu || renderer != Some(ActiveRenderer::Gpu));
+        let hardware = match self.mode {
+            RendererMode::Gpu => true,
+            RendererMode::Auto => self.shaders.contains_key(&id),
+            RendererMode::Cpu => false,
+        };
+        assert!(hardware || renderer != Some(ActiveRenderer::Gpu));
         self.renderers.push((id, renderer));
     }
     fn redraw(&mut self, id: ScreenId) {
@@ -100,6 +117,9 @@ impl Host for Still {
             self.grid.cells_mut()[0] = Cell::blank(Rgb::WHITE, Rgb::new(red, 0, 0));
         }
         ticks.push(now);
+        if let Some(scene) = self.shaders.get(&id) {
+            return Some(scene.frame());
+        }
         Some(Frame {
             picture: Picture::Grid(&self.grid),
             placement: Placement::for_art(1, 1, 8, 8, Font::bundled().cell_metrics(), Fit::Fill),
@@ -140,6 +160,8 @@ pub(super) fn still() -> Still {
         drawn: Vec::new(),
         quit_after_wakes: 1,
         modes_on_wake: Vec::new(),
+        shaders: BTreeMap::new(),
+        shaders_on_wake: Vec::new(),
     }
 }
 

@@ -106,9 +106,7 @@ impl Surface {
                 .shows(grid, &frame.placement, frame.background, size)
     }
 
-    /// GPU time of a shader frame measured since the last call. Windows
-    /// doesn't run shaders on its swapchains yet.
-    #[cfg_attr(windows, allow(dead_code))]
+    /// GPU time of a shader frame measured since the last call.
     pub fn take_gpu_time(&mut self) -> Option<Duration> {
         self.shader.take_gpu_time()
     }

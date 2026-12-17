@@ -12,6 +12,8 @@ mod hardware;
 #[cfg(windows)]
 pub(super) use hardware::Hardware;
 
+use std::time::Duration;
+
 use crate::{Adapters, Frame, ScreenId};
 
 /// What a native presentation window was created for.
@@ -76,6 +78,10 @@ pub(super) enum Failure {
     Surface(String),
     /// The device failed; every screen it serves is affected.
     Device(String),
+    /// This GPU can't run this shader; the swapchain and device still work.
+    Shader(String),
+    /// The device has no compute shaders: it can't run any shader.
+    Compute(String),
 }
 
 /// Hardware devices and swapchains for the outputs on the GPU path. One
@@ -83,7 +89,7 @@ pub(super) enum Failure {
 pub(super) trait Graphics {
     /// The most preferred hardware API not in `tried` that has a usable
     /// adapter. Never a software adapter: `gpu` must not silently become
-    /// WARP. Later APIs are only probed when earlier ones are unavailable,
+    /// WARP, which only runs shaders for the CPU renderer. Later APIs are only probed when earlier ones are unavailable,
     /// so a working DirectX 12 never loads Vulkan drivers.
     fn next_api(&mut self, tried: &[Api]) -> Option<Api>;
     /// Starts presenting screen `id` with `api` on `window`. The window
@@ -98,6 +104,8 @@ pub(super) trait Graphics {
         size: (u32, u32),
         force: bool,
     ) -> Result<Shown, Failure>;
+    /// GPU time of a shader frame measured since the last call.
+    fn gpu_time(&mut self, id: ScreenId) -> Option<Duration>;
     /// Stops presenting to the screen's window and frees its swapchain.
     /// Closes a device that no screen uses any more.
     fn close(&mut self, id: ScreenId);
@@ -129,6 +137,9 @@ impl Graphics for NoGraphics {
         _: bool,
     ) -> Result<Shown, Failure> {
         Err(Failure::Device("no GPU".into()))
+    }
+    fn gpu_time(&mut self, _: ScreenId) -> Option<Duration> {
+        None
     }
     fn close(&mut self, _: ScreenId) {}
     fn failures(&mut self) -> Vec<(ScreenId, String)> {

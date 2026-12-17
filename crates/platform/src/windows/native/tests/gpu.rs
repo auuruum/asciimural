@@ -9,20 +9,20 @@ use super::*;
 
 /// What the fake device backend was asked to do.
 #[derive(Default)]
-struct Log {
-    opened: Vec<(ScreenId, Api, NativeWindow)>,
+pub(super) struct Log {
+    pub opened: Vec<(ScreenId, Api, NativeWindow)>,
     closed: Vec<ScreenId>,
-    draws: Vec<(ScreenId, (u32, u32), bool)>,
+    pub draws: Vec<(ScreenId, (u32, u32), bool)>,
     /// Device failure to report on the next check.
-    fail: Option<String>,
+    pub fail: Option<String>,
 }
 
 /// The last frame a fake swapchain shows, and its size.
 type Image = Option<(Grid, (u32, u32))>;
 /// A screen and the size of a frame it presented.
-type Presented = (ScreenId, (u32, u32));
+pub(super) type Presented = (ScreenId, (u32, u32));
 
-struct Fake {
+pub(super) struct Fake {
     apis: Vec<Api>,
     /// APIs whose surfaces can't present on any window.
     refuse: Vec<Api>,
@@ -34,10 +34,12 @@ struct Fake {
     /// For each window opened in turn, how many draws lose its surface.
     lost: Vec<usize>,
     lost_now: usize,
+    /// How each shader frame in turn fails.
+    pub shader_errors: Vec<Failure>,
 }
 
 impl Fake {
-    fn new(apis: &[Api], refuse: &[Api]) -> (Self, Arc<Mutex<Log>>, mpsc::Receiver<Presented>) {
+    pub fn new(apis: &[Api], refuse: &[Api]) -> (Self, Arc<Mutex<Log>>, mpsc::Receiver<Presented>) {
         let log = Arc::new(Mutex::new(Log::default()));
         let (presented, receive) = mpsc::channel();
         (
@@ -50,6 +52,7 @@ impl Fake {
                 later: 0,
                 lost: Vec::new(),
                 lost_now: 0,
+                shader_errors: Vec::new(),
             },
             log,
             receive,
@@ -84,10 +87,16 @@ impl Graphics for Fake {
         force: bool,
     ) -> Result<Shown, Failure> {
         let (_, shown) = self.open.get_mut(&id).expect("draw on an open swapchain");
-        let Picture::Grid(grid) = frame.picture else {
-            panic!("only grids on the Windows GPU path")
-        };
         self.log.lock().unwrap().draws.push((id, size, force));
+        let grid = match &frame.picture {
+            Picture::Grid(grid) => *grid,
+            // Shader frames are always new.
+            Picture::Shader(_) if self.shader_errors.is_empty() => {
+                let _ = self.presented.send((id, size));
+                return Ok(Shown::Presented);
+            }
+            Picture::Shader(_) => return Err(self.shader_errors.remove(0)),
+        };
         if self.later > 0 {
             self.later -= 1;
             return Ok(Shown::Later);
@@ -102,6 +111,10 @@ impl Graphics for Fake {
         *shown = Some((grid.clone(), size));
         let _ = self.presented.send((id, size));
         Ok(Shown::Presented)
+    }
+    fn gpu_time(&mut self, id: ScreenId) -> Option<Duration> {
+        let shader = self.open.get(&id)?.1.is_none();
+        shader.then_some(Duration::from_micros(700))
     }
     fn close(&mut self, id: ScreenId) {
         if self.open.remove(&id).is_some() {
@@ -140,7 +153,7 @@ impl Graphics for Fake {
 }
 
 /// A window the simulated shell attached.
-struct Win(NativeWindow);
+pub(super) struct Win(NativeWindow);
 
 impl Attach for Win {
     fn announce(&mut self) -> NativeWindow {
@@ -149,9 +162,9 @@ impl Attach for Win {
 }
 
 /// The shell thread's side of the protocol, without Explorer.
-struct Shell {
-    send: mpsc::Sender<Event>,
-    requests: mpsc::Receiver<Request>,
+pub(super) struct Shell {
+    pub send: mpsc::Sender<Event>,
+    pub requests: mpsc::Receiver<Request>,
     outputs: Outputs<Win>,
     kinds: BTreeMap<ScreenId, Kind>,
     next_hwnd: usize,
@@ -160,7 +173,7 @@ struct Shell {
 }
 
 impl Shell {
-    fn sync(&mut self, paths: Vec<DisplayPath>) {
+    pub fn sync(&mut self, paths: Vec<DisplayPath>) {
         self.paths = paths.clone();
         let kinds = &self.kinds;
         let next = &mut self.next_hwnd;
@@ -181,7 +194,7 @@ impl Shell {
     }
 
     /// Handles the next request the way the shell thread does.
-    fn handle(&mut self) -> Request {
+    pub fn handle(&mut self) -> Request {
         let request = self.requests.recv_timeout(Duration::from_secs(5)).unwrap();
         match request {
             Request::Window(id, kind) => {
@@ -204,18 +217,18 @@ impl Shell {
         request
     }
 
-    fn quit(&self) {
+    pub fn quit(&self) {
         self.send.send(Event::Wake).unwrap();
     }
 }
 
-struct Run {
-    shell: Shell,
-    frames: mpsc::Receiver<Option<Submission>>,
+pub(super) struct Run {
+    pub shell: Shell,
+    pub frames: mpsc::Receiver<Option<Submission>>,
 }
 
 /// A Host loop with `graphics`, and the channels of its shell.
-fn start(graphics: Fake) -> (mpsc::Receiver<Event>, Run, Box<dyn Graphics>) {
+pub(super) fn start(graphics: Fake) -> (mpsc::Receiver<Event>, Run, Devices) {
     let (send, events) = mpsc::channel();
     let (frames, frames_out) = mpsc::channel();
     let (requests, requests_out) = mpsc::channel();
@@ -239,7 +252,7 @@ fn start(graphics: Fake) -> (mpsc::Receiver<Event>, Run, Box<dyn Graphics>) {
             },
             frames: frames_out,
         },
-        Box::new(graphics),
+        Devices::new(Box::new(graphics)),
     )
 }
 

@@ -134,20 +134,113 @@ fn install_hints_name_the_package() {
     assert!(adapter::linux_hint("ID=gentoo\n").contains("lavapipe"));
 }
 
+fn found(device_type: wgpu::DeviceType, backend: wgpu::Backend) -> wgpu::AdapterInfo {
+    wgpu::AdapterInfo {
+        name: format!("{device_type:?}"),
+        ..wgpu::AdapterInfo::new(device_type, backend)
+    }
+}
+
+#[test]
+fn each_choice_tries_only_its_own_adapter_class() {
+    use wgpu::{Backend, DeviceType};
+    let all = [
+        (found(DeviceType::Cpu, Backend::Vulkan), true),
+        (found(DeviceType::Cpu, Backend::Dx12), true),
+        (found(DeviceType::IntegratedGpu, Backend::Gl), true),
+        (found(DeviceType::IntegratedGpu, Backend::Dx12), true),
+        (found(DeviceType::DiscreteGpu, Backend::Vulkan), true),
+    ];
+    let order = |choice| adapter::select(&all, choice).unwrap();
+    assert_eq!(order(AdapterChoice::Hardware), [4, 3, 2]);
+    assert_eq!(order(AdapterChoice::Software), [1, 0], "WARP first");
+    assert_eq!(order(AdapterChoice::Any), [4, 3, 2, 1, 0]);
+
+    // A missing class is an error, never the other class.
+    assert_eq!(
+        adapter::select(&all[..2], AdapterChoice::Hardware),
+        Err(OpenError::NoHardware)
+    );
+    let e = adapter::select(&all[2..], AdapterChoice::Software).unwrap_err();
+    assert!(e.to_string().contains("no software GPU adapter"), "{e}");
+}
+
+#[test]
+fn adapters_without_compute_are_skipped_and_named() {
+    use wgpu::{Backend, DeviceType};
+    let old = (found(DeviceType::DiscreteGpu, Backend::Gl), false);
+    let warp = (found(DeviceType::Cpu, Backend::Dx12), true);
+    let all = [old.clone(), warp.clone()];
+    assert_eq!(adapter::select(&all, AdapterChoice::Any), Ok(vec![1]));
+    let e = adapter::select(&all, AdapterChoice::Hardware).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "DiscreteGpu (Gl, DiscreteGpu) can't run compute shaders, which shaders need"
+    );
+    let soft = [(warp.0, false)];
+    let e = adapter::select(&soft, AdapterChoice::Software).unwrap_err();
+    assert_eq!(e, OpenError::NoCompute("Cpu (Dx12, software)".into()));
+}
+
+#[test]
+fn the_windows_hint_names_a_filter_that_hides_warp() {
+    use wgpu::Backends;
+    for filter in [None, Some(Backends::DX12 | Backends::VULKAN)] {
+        assert!(adapter::windows_hint(filter).contains("did not start"));
+    }
+    assert!(adapter::windows_hint(Some(Backends::VULKAN)).contains("WGPU_BACKEND excludes"));
+}
+
+#[test]
+fn a_failed_device_reports_why_instead_of_panicking() {
+    let Ok(mut gpu) = Gpu::open(AdapterChoice::Software) else {
+        return;
+    };
+    let program = compile(
+        "",
+        "fn cell(c: Cell) -> Out { return draw(32u, vec3f(0.0), vec3f(0.0)); }\n",
+    )
+    .unwrap();
+    // An invalid buffer outside any error scope: wgpu panics by default.
+    let _ = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE,
+        mapped_at_creation: false,
+    });
+    let e = gpu
+        .run(&mut Runner::new(), &program, SIZE, &input(0.0, &[]))
+        .unwrap_err();
+    assert!(e.starts_with(&gpu.describe()), "{e}");
+}
+
 /// The device shared by the tests that run shaders, or `None` to skip them.
 ///
 /// One device for the whole binary, used by one test at a time: opening
 /// several devices at once from parallel test threads crashes Mesa's
 /// software drivers (lavapipe, llvmpipe) on CI.
+/// `ASCIIMURAL_REQUIRE_GPU_TEST` set to `software` or `hardware` requires
+/// that class, any other value some adapter.
 fn device() -> Option<MutexGuard<'static, Gpu>> {
     static GPU: OnceLock<Option<Mutex<Gpu>>> = OnceLock::new();
-    let gpu = GPU.get_or_init(|| match Gpu::open(AdapterChoice::Any) {
-        Ok(gpu) => Some(Mutex::new(gpu)),
-        Err(e) if std::env::var_os("ASCIIMURAL_REQUIRE_GPU_TEST").is_none() => {
-            eprintln!("skipping: {e}");
-            None
+    let gpu = GPU.get_or_init(|| {
+        let required = std::env::var("ASCIIMURAL_REQUIRE_GPU_TEST").ok();
+        let choice = match required.as_deref() {
+            Some("software") => AdapterChoice::Software,
+            Some("hardware") => AdapterChoice::Hardware,
+            _ => AdapterChoice::Any,
+        };
+        match Gpu::open(choice) {
+            Ok(gpu) => {
+                eprintln!("shader tests run on {}", gpu.describe());
+                Some(Mutex::new(gpu))
+            }
+            Err(e) if required.is_none() => {
+                eprintln!("skipping: {e}");
+                None
+            }
+            Err(e) => panic!("shader tests need an adapter: {e}"),
         }
-        Err(e) => panic!("shader tests need an adapter: {e}"),
     });
     // A failed test poisons the lock; the device itself is still fine.
     Some(gpu.as_ref()?.lock().unwrap_or_else(PoisonError::into_inner))

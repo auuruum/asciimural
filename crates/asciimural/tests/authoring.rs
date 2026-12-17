@@ -181,6 +181,46 @@ fn new_check_and_install_work_offline() {
     );
 }
 
+/// A valid but far too expensive shader is measured, named with its
+/// adapter and refused, on whatever adapters this machine has.
+#[test]
+fn an_over_budget_shader_is_reported_with_the_adapter_that_measured_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("heavy.asc");
+    std::fs::write(
+        &file,
+        "asciimural 1\nkind = \"shader\"\nname = \"heavy\"\nabi = 1\nfps = 30\n---\n@wgsl\n\
+         fn cell(c: Cell) -> Out {\n    var v = f32(c.col) * 0.01 + c.time;\n    \
+         for (var i = 0u; i < u32(c.size.x) * 6u; i++) { v = sin(v * 1.7 + f32(c.row)); }\n    \
+         return draw(ramp(abs(v)), vec3f(1.0), vec3f(0.0));\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_asciimural"))
+        .arg("check")
+        .arg(&file)
+        .args(["--adapter", "any", "--json", "--out"])
+        .arg(tmp.path().join("photos"))
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let software = &report["cost"]["software_percent_of_core"];
+    if software.is_null() {
+        let required = std::env::var("ASCIIMURAL_REQUIRE_GPU_TEST").as_deref() == Ok("software");
+        assert!(!required, "{report}");
+        eprintln!("over-budget shader: skipped, no software adapter");
+        return;
+    }
+    eprintln!(
+        "over-budget shader: {} of a core on {}",
+        software["value"], software["on"]
+    );
+    assert_eq!(output.status.code(), Some(2), "{report}");
+    assert_eq!(report["verdict"], "over budget");
+    assert_eq!(software["ok"], false);
+    assert!(software["value"].as_f64().unwrap() > 5.0);
+    assert!(!software["on"].as_str().unwrap().is_empty());
+}
+
 fn assert_png(path: &std::path::Path, size: (u32, u32)) {
     let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
     let mut reader = decoder.read_info().unwrap();

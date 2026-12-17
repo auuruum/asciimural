@@ -16,7 +16,7 @@ mod compile;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use asciimural_core::asc::{Param, ParamValue};
@@ -621,6 +621,8 @@ pub struct Gpu {
     kernels: Kernels,
     timestamps: bool,
     readback: Option<wgpu::Buffer>,
+    /// The first device error no scope caught. The device is done for then.
+    failure: Arc<Mutex<Option<String>>>,
 }
 
 /// The GPU time of one frame, when the device can measure it.
@@ -644,9 +646,20 @@ impl Gpu {
                 })
             });
         }
-        let adapter = adapter::pick(choice)?;
+        let mut errors = Vec::new();
+        for adapter in adapter::candidates(choice)? {
+            match Self::on(&adapter) {
+                Ok(gpu) => return Ok(gpu),
+                Err(e) => errors.push(e),
+            }
+        }
+        Err(OpenError::Device(errors.join("; ")))
+    }
+
+    fn on(adapter: &wgpu::Adapter) -> Result<Gpu, String> {
         let info = adapter.get_info();
-        let timestamps = choice != AdapterChoice::Software
+        // The software adapter is measured by CPU time instead.
+        let timestamps = info.device_type != wgpu::DeviceType::Cpu
             && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -660,7 +673,26 @@ impl Gpu {
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(limits),
             ..Default::default()
         }))
-        .map_err(|e| OpenError::Device(format!("{}: {e}", info.name)))?;
+        .map_err(|e| format!("{}: {e}", adapter::describe(&info)))?;
+        // wgpu panics on errors nobody handles; a wallpaper must not end
+        // the daemon.
+        let failure = Arc::new(Mutex::new(None));
+        let fail = {
+            let failure = Arc::clone(&failure);
+            Arc::new(move |error: String| {
+                failure
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert(error);
+            })
+        };
+        let report = fail.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| report(e.to_string())));
+        device.set_device_lost_callback(move |reason, message| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                fail(format!("device lost: {message}"));
+            }
+        });
         Ok(Gpu {
             device,
             queue,
@@ -668,7 +700,21 @@ impl Gpu {
             kernels: Kernels::default(),
             timestamps,
             readback: None,
+            failure,
         })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*failure {
+            Some(error) => Err(format!("{} failed: {error}", self.describe())),
+            None => Ok(()),
+        }
+    }
+
+    /// The adapter that runs the shaders: "Name (Backend, class)".
+    pub fn describe(&self) -> String {
+        adapter::describe(&self.info)
     }
 
     pub fn info(&self) -> &wgpu::AdapterInfo {
@@ -703,6 +749,20 @@ impl Gpu {
 
     /// Like [`Gpu::run`], and says how long it took.
     pub fn run_timed(
+        &mut self,
+        runner: &mut Runner,
+        program: &Program,
+        size: GridSize,
+        input: &Input<'_>,
+    ) -> Result<(Grid, Timing), String> {
+        self.check()?;
+        let result = self.submit(runner, program, size, input);
+        // A failed device explains any error that followed from it.
+        self.check()?;
+        result
+    }
+
+    fn submit(
         &mut self,
         runner: &mut Runner,
         program: &Program,

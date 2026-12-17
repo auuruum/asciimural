@@ -1,4 +1,4 @@
-//! Finding a hardware GPU or the software adapter, and what to tell the
+//! Finding hardware GPUs or the software adapter, and what to tell the
 //! user when there is none.
 
 use std::fmt;
@@ -21,6 +21,9 @@ pub enum OpenError {
     NoHardware,
     /// No software adapter; the message says what to install.
     NoSoftware(String),
+    /// Adapters of the requested kind exist (named here), but none can run
+    /// compute shaders.
+    NoCompute(String),
     /// The adapter refused to open a device.
     Device(String),
 }
@@ -32,6 +35,9 @@ impl fmt::Display for OpenError {
             OpenError::NoSoftware(hint) => {
                 write!(f, "no software GPU adapter for shaders on the CPU: {hint}")
             }
+            OpenError::NoCompute(names) => {
+                write!(f, "{names} can't run compute shaders, which shaders need")
+            }
             OpenError::Device(e) => write!(f, "can't open the GPU device: {e}"),
         }
     }
@@ -39,46 +45,76 @@ impl fmt::Display for OpenError {
 
 impl std::error::Error for OpenError {}
 
-pub(crate) fn pick(choice: AdapterChoice) -> Result<wgpu::Adapter, OpenError> {
+/// Every adapter of the class `choice` asks for that can run shaders, best
+/// first, within the backends `WGPU_BACKEND` allows.
+pub(crate) fn candidates(choice: AdapterChoice) -> Result<Vec<wgpu::Adapter>, OpenError> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all());
     let adapters = pollster::block_on(instance.enumerate_adapters(backends));
-    let usable = |a: &wgpu::Adapter| {
-        let d = a.get_downlevel_capabilities();
-        d.flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
-    };
-    let software = |a: &wgpu::Adapter| a.get_info().device_type == wgpu::DeviceType::Cpu;
-    let rank = |a: &wgpu::Adapter| match a.get_info().device_type {
-        wgpu::DeviceType::DiscreteGpu => 0,
-        wgpu::DeviceType::IntegratedGpu => 1,
-        wgpu::DeviceType::VirtualGpu => 2,
-        wgpu::DeviceType::Other => 3,
-        wgpu::DeviceType::Cpu => 4,
-    };
-    let backend_rank = |a: &wgpu::Adapter| match a.get_info().backend {
-        wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
-        _ => 1,
-    };
-    let mut hardware: Vec<_> = adapters
+    let found: Vec<_> = adapters
         .iter()
-        .filter(|a| usable(a) && !software(a))
+        .map(|a| {
+            let flags = a.get_downlevel_capabilities().flags;
+            (
+                a.get_info(),
+                flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS),
+            )
+        })
         .collect();
-    hardware.sort_by_key(|a| (rank(a), backend_rank(a)));
-    let mut soft: Vec<_> = adapters
-        .iter()
-        .filter(|a| usable(a) && software(a))
-        .collect();
-    soft.sort_by_key(|a| backend_rank(a));
-    let found = match choice {
-        AdapterChoice::Hardware => hardware.first(),
-        AdapterChoice::Software => soft.first(),
-        AdapterChoice::Any => hardware.first().or(soft.first()),
+    let order = select(&found, choice)?;
+    Ok(order.into_iter().map(|i| adapters[i].clone()).collect())
+}
+
+/// Which of `found` (and whether each has compute) to try, in order. Never
+/// an adapter of another class than `choice` asks for.
+pub(crate) fn select(
+    found: &[(wgpu::AdapterInfo, bool)],
+    choice: AdapterChoice,
+) -> Result<Vec<usize>, OpenError> {
+    let software = |i: &usize| found[*i].0.device_type == wgpu::DeviceType::Cpu;
+    let wanted = |i: &usize| match choice {
+        AdapterChoice::Hardware => !software(i),
+        AdapterChoice::Software => software(i),
+        AdapterChoice::Any => true,
     };
-    match (found, choice) {
-        (Some(a), _) => Ok((*a).clone()),
-        (None, AdapterChoice::Hardware) => Err(OpenError::NoHardware),
-        (None, _) => Err(OpenError::NoSoftware(install_hint())),
+    let (mut usable, without): (Vec<_>, Vec<_>) =
+        (0..found.len()).filter(wanted).partition(|&i| found[i].1);
+    usable.sort_by_key(|&i| {
+        let info = &found[i].0;
+        let class = match info.device_type {
+            wgpu::DeviceType::DiscreteGpu => 0,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            wgpu::DeviceType::VirtualGpu => 2,
+            wgpu::DeviceType::Other => 3,
+            wgpu::DeviceType::Cpu => 4,
+        };
+        // DirectX 12 before Vulkan, like the live Windows wallpaper.
+        let backend = match info.backend {
+            wgpu::Backend::Dx12 => 0,
+            wgpu::Backend::Vulkan | wgpu::Backend::Metal => 1,
+            _ => 2,
+        };
+        (class, backend)
+    });
+    if !usable.is_empty() {
+        return Ok(usable);
+    }
+    if !without.is_empty() {
+        let names: Vec<_> = without.iter().map(|&i| describe(&found[i].0)).collect();
+        return Err(OpenError::NoCompute(names.join(", ")));
+    }
+    Err(match choice {
+        AdapterChoice::Hardware => OpenError::NoHardware,
+        _ => OpenError::NoSoftware(install_hint()),
+    })
+}
+
+/// "Name (Backend, class)", for logs and reports.
+pub(crate) fn describe(info: &wgpu::AdapterInfo) -> String {
+    match info.device_type {
+        wgpu::DeviceType::Cpu => format!("{} ({:?}, software)", info.name, info.backend),
+        class => format!("{} ({:?}, {class:?})", info.name, info.backend),
     }
 }
 
@@ -90,12 +126,20 @@ pub fn install_hint() -> String {
             .into();
     }
     if cfg!(windows) {
-        return "WARP, Windows' software adapter, did not start; update Windows or use the GPU \
-                (renderer = \"gpu\")"
-            .into();
+        return windows_hint(wgpu::Backends::from_env()).into();
     }
     let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     linux_hint(&os)
+}
+
+/// Why there is no WARP, given the `WGPU_BACKEND` filter.
+pub(crate) fn windows_hint(filter: Option<wgpu::Backends>) -> &'static str {
+    if filter.is_some_and(|b| !b.contains(wgpu::Backends::DX12)) {
+        return "WGPU_BACKEND excludes DirectX 12, which WARP, Windows' software adapter, needs; \
+                add dx12 to it or unset it";
+    }
+    "WARP, Windows' software adapter, did not start; update Windows or use the GPU \
+     (renderer = \"gpu\")"
 }
 
 /// The install command for Mesa's lavapipe, from `/etc/os-release`.

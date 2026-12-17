@@ -34,7 +34,8 @@ asciimural render horizon.asc --time 2 --cursor 640,360 --size 1280x720 --out st
   The pointer is held at the requested position throughout a replay.
 - Both commands take `--adapter software|gpu|any` and `--character-size`
   (6–24). For PNGs, `render` defaults to software and `check` to any
-  (hardware preferred). For Mesa package names see [config](config.md).
+  (hardware preferred). `render` prints the adapter a shader ran on.
+  An explicit choice never falls back to the other class. For Mesa package names see [config](config.md).
 - Cost is measured separately at 1920×1080 with 12 px characters, header
   defaults and the declared fps. Hardware: 2 ms/frame. Software and Wasm:
   5% of one core. Adapters that aren't available are reported as notes;

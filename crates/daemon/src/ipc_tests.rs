@@ -830,6 +830,61 @@ async fn cpu_playback_matches_frame_goldens() {
     });
 }
 
+/// WARP and lavapipe are measured by CPU time. The guard slows a shader
+/// that is over budget there, then stops it, on its own screen only.
+#[tokio::test]
+async fn an_over_budget_software_shader_is_stopped_on_its_own_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        "[screens.default]\nwallpaper = 'planet'\n",
+    )
+    .unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| {
+        for id in [1, 2] {
+            host.screen(&screen(id));
+            host.renderer_changed(id, Some(ActiveRenderer::Cpu));
+        }
+    });
+    desktop.draw(1, 1).await;
+    desktop.draw(2, 1).await;
+    // Screen 1 uses 60% of a core, screen 2 a twentieth of that.
+    let play = |seconds: u32, from: u32| {
+        desktop.call(move |host| {
+            let start = Instant::now() + Duration::from_secs(u64::from(from));
+            for frame in 0..seconds * 10 {
+                let now = start + Duration::from_millis(u64::from(frame) * 100);
+                for (id, cpu) in [(1, 60), (2, 3)] {
+                    host.frame(id, now).unwrap();
+                    let drawn = Drawn {
+                        presented: true,
+                        cpu: Duration::from_millis(cpu),
+                        software: true,
+                        ..Drawn::default()
+                    };
+                    host.shown(id, now, drawn);
+                }
+            }
+            [1, 2].map(|id| host.shows_shader(id))
+        })
+    };
+    assert_eq!(play(5, 1), [true, true], "slowed down first");
+    let mut client = desktop.connect().await;
+    let now = status(&mut client).await;
+    let warning = |s: &Status, name: &str| {
+        let screen = s.screens.iter().find(|s| s.name == name).unwrap();
+        screen.wallpaper.as_ref().unwrap().warning.clone()
+    };
+    let slowed = warning(&now, "DP-1").unwrap();
+    assert!(slowed.contains("on the software adapter"), "{slowed}");
+    assert_eq!(play(20, 6), [false, true], "then stopped");
+    let now = status(&mut client).await;
+    let stopped = warning(&now, "DP-1").unwrap();
+    assert!(stopped.contains("too slow for this screen"), "{stopped}");
+    assert_eq!(warning(&now, "DP-2"), None);
+}
+
 #[tokio::test]
 async fn resuming_playback_keeps_coverage_and_caps_independent() {
     let dir = tempfile::tempdir().unwrap();

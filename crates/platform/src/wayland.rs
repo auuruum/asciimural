@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use asciimural_render_cpu::{Font, Renderer};
 use asciimural_render_gpu::ShaderError;
-use asciimural_shader::{AdapterChoice, Runner};
+use asciimural_shader::Runner;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_dispatch2, delegate_registry,
@@ -65,9 +65,10 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 };
 
 use crate::hyprland::{self, Hyprland};
+use crate::software::Software;
 use crate::{
     ActiveRenderer, Area, Button, Drawn, Error, Host, MouseMode, NotSupported, Picture,
-    PointerEvent, RendererMode, Screen, ScreenId, Waker, process,
+    PointerEvent, RendererMode, Screen, ScreenId, Waker, process, spent,
 };
 
 /// The layer-shell namespace, visible in `hyprctl layers`.
@@ -204,7 +205,7 @@ fn run(conn: Connection, host: Box<dyn Host>) -> Result<(), Error> {
         views: Vec::new(),
         gpu: None,
         cpu: None,
-        software: None,
+        software: Software::new(),
         next_id: 1,
         pointer: None,
         keyboard: keyboard::Keyboard::default(),
@@ -260,10 +261,8 @@ fn run(conn: Connection, host: Box<dyn Host>) -> Result<(), Error> {
             log::info!("no screen draws on the GPU; closing the GPU device");
             state.gpu = None;
         }
-        if matches!(state.software, Some(Ok(_))) && !state.views.iter().any(|v| v.software) {
-            log::info!("no screen runs a shader on the CPU; closing the software adapter");
-            state.software = None;
-        }
+        let used = state.views.iter().any(|v| v.software);
+        state.software.release_unless(used);
         state.report_adapters();
         if state.polling() {
             if state.poll_at <= now {
@@ -386,9 +385,8 @@ struct State {
     views: Vec<View>,
     gpu: Option<gpu::Gpu>,
     cpu: Option<Renderer>,
-    /// The software adapter for shaders drawn on the CPU, opened on first
-    /// use; the error says what to install.
-    software: Option<Result<asciimural_shader::Gpu, String>>,
+    /// The software adapter for shaders drawn on the CPU.
+    software: Software,
     next_id: ScreenId,
     pointer: Option<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
     keyboard: keyboard::Keyboard,
@@ -450,14 +448,7 @@ impl State {
         let now = crate::Adapters {
             gpu: self.gpu.as_ref().map(gpu::Gpu::adapter_name),
             gpu_memory: self.gpu.as_ref().map_or(0, gpu::Gpu::memory_bytes),
-            software: match &self.software {
-                Some(Ok(g)) => Some(format!(
-                    "{} ({:?}, software)",
-                    g.info().name,
-                    g.info().backend
-                )),
-                _ => None,
-            },
+            software: self.software.name(),
         };
         if now != self.reported {
             self.reported = now.clone();
@@ -588,7 +579,7 @@ impl State {
                 id,
                 now,
                 Drawn {
-                    cpu: spent(cpu_before),
+                    cpu: spent(cpu_before, process::cpu_time()),
                     video_memory: surface.memory_bytes(),
                     ..Drawn::default()
                 },
@@ -603,7 +594,9 @@ impl State {
         match gpu.draw(surface, &frame, &texture, size) {
             Ok(()) => {}
             Err(ShaderError::Gpu(e)) => return Err(e),
-            Err(ShaderError::Shader(e)) => {
+            // With `auto` the software adapter can still run it.
+            Err(ShaderError::Compute(e)) if v.mode == RendererMode::Auto => return Err(e),
+            Err(ShaderError::Shader(e) | ShaderError::Compute(e)) => {
                 drop(texture);
                 log::error!("{}: {e}", v.name);
                 self.host.wallpaper_failed(id, &e);
@@ -620,7 +613,7 @@ impl State {
         gpu.present(texture)?;
         let drawn = Drawn {
             presented: true,
-            cpu: spent(cpu_before),
+            cpu: spent(cpu_before, process::cpu_time()),
             gpu: if shader {
                 surface.take_gpu_time()
             } else {
@@ -666,17 +659,7 @@ impl State {
             }
             Picture::Shader(shader) => {
                 v.software = true;
-                let software = self.software.get_or_insert_with(|| {
-                    let gpu = asciimural_shader::Gpu::open(AdapterChoice::Software)
-                        .map_err(|e| e.to_string())?;
-                    log::info!("software adapter for shaders: {}", gpu.info().name);
-                    Ok(gpu)
-                });
-                let result = match software {
-                    Ok(gpu) => gpu.draw(&mut v.runner, shader),
-                    Err(e) => Err(e.clone()),
-                };
-                match result {
+                match self.software.draw(&mut v.runner, shader) {
                     Ok(g) => {
                         grid = g;
                         &grid
@@ -704,7 +687,7 @@ impl State {
         }
         let drawn = Drawn {
             presented: shown,
-            cpu: spent(cpu_before),
+            cpu: spent(cpu_before, process::cpu_time()),
             gpu: None,
             software: v.software,
             video_memory: 0,
@@ -840,14 +823,6 @@ impl State {
                 self.host.covered(v.id, c);
             }
         }
-    }
-}
-
-/// Process CPU time since `before`.
-fn spent(before: Option<Duration>) -> Duration {
-    match (before, process::cpu_time()) {
-        (Some(a), Some(b)) => b.saturating_sub(a),
-        _ => Duration::ZERO,
     }
 }
 

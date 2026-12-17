@@ -26,6 +26,11 @@ impl Shaders {
         }
         Ok(self.gpu.as_mut().expect("just opened"))
     }
+
+    /// The adapter that ran shaders, if any ran.
+    pub fn adapter(&self) -> Option<String> {
+        self.gpu.as_ref().map(shader::Gpu::describe)
+    }
 }
 
 /// Renders the frame `still` describes into a new canvas.

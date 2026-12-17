@@ -335,6 +335,56 @@ screenshots.
   GPU column) and record CPU, RAM and VRAM from `resources --watch`
   against the CPU path.
 
+#### Shader wallpapers and WARP (#37; native verification pending)
+
+A shader in `auto` or `gpu` runs on the DirectX 12 or Vulkan hardware that
+presents it. In `cpu`, or in `auto` after hardware failed, it runs on WARP;
+the cells are read back and drawn with GDI like any CPU frame, so WARP never
+presents. `gpu` never uses WARP and `cpu` never uses hardware: when the
+allowed class or `WGPU_BACKEND` leaves no adapter with compute shaders, that
+screen shows an error wallpaper with the reason. WARP is closed when no
+screen runs a shader on it.
+
+The budget guard is the same as on Linux: GPU time on hardware, and on WARP
+the process CPU time of the frame, worker threads included. A canvas that
+waits for the shell while another screen draws isn't charged for that screen.
+
+Evidence so far, kept apart:
+
+- **Automated, every OS:** Host-loop tests with fake devices cover the
+  policy of each mode, missing compute, rejected shaders, per-screen
+  isolation, parameters and CPU accounting. A daemon test drives the guard
+  from over budget to slowed to stopped on one of two screens.
+- **Software adapter (WARP on Windows CI, lavapipe on Linux CI):** with
+  `WGPU_BACKEND=dx12 ASCIIMURAL_REQUIRE_GPU_TEST=software`, CI requires the
+  shader goldens, shader/CPU parity, the software path through the Host loop
+  and the refusal of an over-budget shader. Each prints the adapter that
+  ran. A Windows Server runner is not a client desktop.
+- **Hardware, unverified on Windows:** `hardware_presentation` (see above)
+  now also presents a shader frame. For hardware goldens run
+  `ASCIIMURAL_SHADER_ADAPTER=gpu cargo test -p asciimural --test
+  script_goldens -- --nocapture` with `WGPU_BACKEND=dx12`, then `vulkan`.
+
+Repeat on Windows 10 and 11 with the scratch config, `renderer = "auto"` and
+`RUST_LOG=asciimural_platform=info,asciimural_daemon=debug`. Record GPU,
+driver, build and `asciimural resources --json`; no screenshots.
+
+- [ ] `planet` on one screen, `fire-shader` on another. Both animate behind
+  the icons at their fps; `resources` shows `gpu`, the adapter and a GPU
+  time per frame. Change a parameter and the character size in the app:
+  the shader follows without a restart.
+- [ ] Set one screen to `cpu`. Only that screen moves to
+  `Microsoft Basic Render Driver (Dx12, software)`; note its CPU share and
+  compare it with Task Manager. Pick Moon there: WARP closes.
+- [ ] `WGPU_BACKEND=gl`: `auto`, `gpu` and `cpu` each show an error
+  wallpaper naming what is missing. `WGPU_BACKEND=vulkan`: hardware works,
+  `cpu` says the filter excludes WARP.
+- [ ] On a PC or VM without a GPU, `auto` plays the shader on WARP and the
+  app marks the screen heavy ("software adapter: no GPU").
+- [ ] `asciimural set --force` an over-budget shader on one screen with
+  `cpu`: within seconds its fps is halved, then it stops with an error
+  wallpaper; the other screen and `status` keep working.
+
 #### Lock, sleep and display power (#28; native verification pending)
 
 The Windows listener checks the current session at startup and after wake

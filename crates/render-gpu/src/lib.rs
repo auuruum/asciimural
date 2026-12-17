@@ -148,6 +148,8 @@ pub struct Renderer {
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// Shader wallpapers' pipelines, made on first use.
     shaders: Option<cells::Shaders>,
+    /// The device runs compute shaders, which shader wallpapers need.
+    compute: bool,
     /// The device measures GPU time.
     timestamps: bool,
     /// A hardware device without timestamps: shader frames are timed by
@@ -169,6 +171,10 @@ impl Renderer {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let limits = adapter.limits();
+        let compute = adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS);
         // Shader wallpapers report their GPU time to the budget guard.
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         // The guard measures the software adapter by CPU time instead.
@@ -264,6 +270,7 @@ impl Renderer {
             font: Font::bundled(),
             pipelines: HashMap::new(),
             shaders: None,
+            compute,
             timestamps,
             wall_timing,
             belt,
