@@ -19,6 +19,7 @@
 //! reopened after everything that depended on it was closed, and a shader
 //! that can't run only fails its own wallpaper. All attempts are bounded.
 
+mod coverage;
 mod graphics;
 mod pointer;
 mod recovery;
@@ -66,6 +67,8 @@ enum Event {
     Resumed(u64),
     Screen(Screen),
     Removed(ScreenId),
+    /// A fullscreen app started or stopped covering the screen.
+    Covered(ScreenId, bool),
     Detached(ScreenId),
     /// A window was attached for the screen: its `attachment` number.
     Restored(ScreenId, u64, NativeWindow),
@@ -1241,6 +1244,12 @@ fn serve_with(
                     out.release_window(painter.pump.as_ref());
                 }
                 host.screen_removed(id);
+                Ok(())
+            }
+            Some(Event::Covered(id, covered)) => {
+                if outputs.contains_key(&id) {
+                    host.covered(id, covered);
+                }
                 Ok(())
             }
             Some(Event::Detached(id)) => {
