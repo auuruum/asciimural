@@ -18,6 +18,8 @@ pub use asciimural_shader::ShaderFrame;
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod gnome;
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+mod gpu;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod hyprland;
 pub mod login;

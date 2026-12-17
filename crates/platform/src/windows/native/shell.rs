@@ -4,7 +4,8 @@
 mod displays;
 mod session;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender, TryRecvError};
@@ -24,8 +25,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
 use super::super::layout::{self, Kind, Slot, Window};
-use super::{DisplayPath, Event, Outputs, Pump, pointer, recovery::Retry, topology::Scan};
-use crate::Area;
+use super::graphics::{self, NativeWindow};
+use super::{
+    DisplayPath, Event, Outputs, Pump, Request, pointer,
+    recovery::Retry,
+    topology::{Attach, Scan},
+};
+use crate::{Area, ScreenId};
 
 const LOST: &str =
     "Can't verify desktop stacking. Restore Windows Explorer or check display settings.";
@@ -213,6 +219,50 @@ thread_local! {
     static WAITING_FOR_SLOT: Cell<bool> = const { Cell::new(false) };
     static SLOT_SHOWN: Cell<bool> = const { Cell::new(false) };
     static SURFACE_TOKEN: Cell<isize> = const { Cell::new(0) };
+    /// Hidden GPU windows whose swapchains the Host may still hold.
+    static RETIRED: RefCell<Vec<(HWND, isize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Destroys one of our windows, unless its handle was recycled.
+fn destroy(hwnd: HWND, token: isize) {
+    // SAFETY: compare IDs before touching a potentially stale handle.
+    unsafe {
+        if GetWindowThreadProcessId(hwnd, null_mut()) == GetCurrentThreadId()
+            && GetWindowLongPtrW(hwnd, GWLP_USERDATA) & !1 == token
+        {
+            ShowWindow(hwnd, SW_HIDE);
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
+/// The Host closed its swapchain on `hwnd`.
+fn release(hwnd: usize, outputs: &mut Outputs<Surface>) {
+    let retired = RETIRED.with_borrow_mut(|retired| {
+        let at = retired.iter().position(|&(h, _)| h as usize == hwnd)?;
+        Some(retired.swap_remove(at))
+    });
+    if let Some((hwnd, token)) = retired {
+        destroy(hwnd, token);
+    } else if let Some(surface) = outputs
+        .views
+        .values_mut()
+        .filter_map(|view| view.surface.as_mut())
+        .find(|surface| surface.hwnd as usize == hwnd)
+    {
+        surface.released = true;
+    }
+}
+
+/// Destroys retired GPU windows when the shell thread stops.
+struct Retired;
+
+impl Drop for Retired {
+    fn drop(&mut self) {
+        for (hwnd, token) in RETIRED.take() {
+            destroy(hwnd, token);
+        }
+    }
 }
 
 // A hidden top-level window receives broadcasts even with no wallpaper
@@ -412,10 +462,25 @@ struct Surface {
     explorer: Explorer,
     slot: Slot,
     visible: bool,
+    kind: graphics::Kind,
+    /// The Host knows this window and may present to it.
+    announced: bool,
+    /// The Host closed every swapchain on it.
+    released: bool,
+}
+
+impl Attach for Surface {
+    fn announce(&mut self) -> NativeWindow {
+        self.announced = true;
+        NativeWindow {
+            hwnd: self.hwnd as usize,
+            kind: self.kind,
+        }
+    }
 }
 
 impl Surface {
-    fn attach(explorer: Explorer, slot: Slot) -> Result<Self> {
+    fn attach(explorer: Explorer, slot: Slot, kind: graphics::Kind) -> Result<Self> {
         let parent = slot.parent as HWND;
         // SAFETY: create a hidden child directly in its final parent. Class
         // and procedure live for the process; no borrowed creation data.
@@ -426,8 +491,15 @@ impl Surface {
             {
                 return Err(UNSUPPORTED);
             }
+            // A flip-model swap chain is the window's only content: no GDI
+            // redirection surface. GDI, and Vulkan drivers that blit, need
+            // a layered child to be visible under a raised desktop's Progman.
+            let style = match kind {
+                graphics::Kind::Dxgi => WS_EX_NOREDIRECTIONBITMAP,
+                graphics::Kind::Gdi | graphics::Kind::Vulkan => WS_EX_LAYERED,
+            };
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                style | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 CLASS,
                 null(),
                 WS_CHILD | WS_DISABLED,
@@ -454,15 +526,28 @@ impl Surface {
                 explorer,
                 slot,
                 visible: false,
+                kind,
+                announced: false,
+                released: false,
             };
-            if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
+            if style == WS_EX_LAYERED && SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
                 return Err(UNSUPPORTED);
             }
             Ok(surface)
         }
     }
 
+    /// Positions the window over `pixels`. A GPU window is shown right
+    /// away: the Host presents to it once the shell announced it.
     fn place(&mut self, pixels: Area) -> Result<()> {
+        self.position(pixels)?;
+        if self.kind != graphics::Kind::Gdi {
+            self.show()?;
+        }
+        Ok(())
+    }
+
+    fn position(&mut self, pixels: Area) -> Result<()> {
         let parent = self.slot.parent as HWND;
         // SAFETY: map both signed corners to the verified shell parent's
         // client space. Only move our own child, never a shell window.
@@ -571,6 +656,31 @@ impl Surface {
         Ok(())
     }
 
+    /// Shows the window after proving it is still in a safe slot.
+    fn show(&mut self) -> Result<()> {
+        if self.visible {
+            return Ok(());
+        }
+        self.verify()?;
+        // SAFETY: only our own verified child.
+        if unsafe {
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        } == 0
+        {
+            return Err(LOST);
+        }
+        self.visible = true;
+        self.verify()
+    }
+
     fn present(&mut self, canvas: &Canvas) -> Result<()> {
         let (width, height) = (canvas.width(), canvas.height());
         let info = BITMAPINFO {
@@ -587,24 +697,12 @@ impl Surface {
         };
         // SAFETY: the worker owns the HWND. The canvas is contiguous BGRA
         // (DWORD-aligned rows) and lives through the synchronous GDI copy.
+        if self.kind != graphics::Kind::Gdi {
+            // GDI stops working on an HWND after a flip-model present.
+            return Err(PAINT_FAILED);
+        }
+        self.show()?;
         unsafe {
-            if !self.visible {
-                self.verify()?;
-                if SetWindowPos(
-                    self.hwnd,
-                    null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                ) == 0
-                {
-                    return Err(LOST);
-                }
-                self.visible = true;
-                self.verify()?;
-            }
             let dc = GetDC(self.hwnd);
             if dc.is_null() {
                 return Err(PAINT_FAILED);
@@ -635,18 +733,23 @@ impl Surface {
 
 impl Drop for Surface {
     fn drop(&mut self) {
-        // SAFETY: only touch our own child, not a recycled foreign handle.
-        unsafe {
-            if self.owned() {
-                ShowWindow(self.hwnd, SW_HIDE);
-                DestroyWindow(self.hwnd);
-            }
+        if !self.owned() {
+            return;
+        }
+        if self.kind != graphics::Kind::Gdi && self.announced && !self.released {
+            // Hide it now; destroy it once the Host closed its swapchain.
+            // SAFETY: our own child, checked above.
+            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            RETIRED.with_borrow_mut(|retired| retired.push((self.hwnd, self.token)));
+        } else {
+            destroy(self.hwnd, self.token);
         }
     }
 }
 
 fn reconcile(
     outputs: &mut Outputs<Surface>,
+    kinds: &BTreeMap<ScreenId, graphics::Kind>,
     watch: &mut ShellWatch,
     events: &Sender<Event>,
 ) -> Result<(Explorer, Slot, Scan)> {
@@ -664,7 +767,10 @@ fn reconcile(
     let scan = outputs.sync(
         paths,
         events,
-        || Surface::attach(explorer, slot),
+        |id| {
+            let kind = kinds.get(&id).copied().unwrap_or(graphics::Kind::Gdi);
+            Surface::attach(explorer, slot, kind)
+        },
         |surface, pixels| {
             if surface.explorer != explorer || surface.slot.parent != slot.parent {
                 return Err(LOST);
@@ -715,10 +821,15 @@ pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<
     let mut was_inactive = false;
     pointer::win32::start(Arc::clone(&input));
     let mut watch = ShellWatch::default();
+    // Dropped after `outputs`, whose GPU windows it then destroys.
+    let _retired = Retired;
     let mut outputs = Outputs::<Surface>::default();
+    let mut kinds = BTreeMap::new();
     let (send, frames) = mpsc::channel();
+    let (send_request, requests) = mpsc::channel();
     let pump = Pump {
         frames: send,
+        requests: send_request,
         // SAFETY: this thread already has a queue. Only a wake-up, no pointers.
         wake: Box::new(move || unsafe { PostThreadMessageW(thread_id, WM_APP, 0, 0) != 0 }),
     };
@@ -801,7 +912,8 @@ pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<
                 .deadline()
                 .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            let scan = reconcile(&mut outputs, &mut watch, events);
+            let scan = reconcile(&mut outputs, &kinds, &mut watch, events);
+            kinds.retain(|id, _| outputs.views.contains_key(id));
             // A partial scan also published removals, detached unsafe views
             // and updated sizes. Healthy screens needn't wait for retries.
             if scan.is_ok() && suspended && !session::suspended() {
@@ -859,6 +971,29 @@ pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<
                 }
             }
         }
+        while let Ok(request) = requests.try_recv() {
+            match request {
+                Request::Window(id, kind) => {
+                    kinds.insert(id, kind);
+                    if let Some(view) = outputs.views.get_mut(&id)
+                        && view.surface.as_ref().is_some_and(|s| s.kind != kind)
+                    {
+                        // A fresh window per presentation API.
+                        view.detach(events)?;
+                        retry.request(Instant::now());
+                    }
+                }
+                Request::Release(hwnd) => release(hwnd, &mut outputs),
+                Request::Replace(id) => {
+                    if let Some(view) = outputs.views.get_mut(&id)
+                        && view.surface.is_some()
+                    {
+                        view.detach(events)?;
+                    }
+                    retry.request(Instant::now());
+                }
+            }
+        }
         for (id, view) in &outputs.views {
             if !suspended && view.surface.as_ref().is_some_and(Surface::damaged) {
                 events.send(Event::Invalidate(*id)).map_err(|_| LOST)?;
@@ -872,8 +1007,15 @@ pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<
                             .send(Event::Returned(frame, false))
                             .map_err(|_| LOST)?;
                     } else if let Some(view) = outputs.views.get_mut(&frame.id) {
-                        let presented = match view.present(&frame, Surface::present) {
-                            Ok(presented) => presented,
+                        // Submitted before the Host asked for a GPU window.
+                        let gdi = view
+                            .surface
+                            .as_ref()
+                            .is_some_and(|s| s.kind == graphics::Kind::Gdi);
+                        let presented = match view.present(&frame, |surface, canvas| {
+                            if gdi { surface.present(canvas) } else { Ok(()) }
+                        }) {
+                            Ok(presented) => presented && gdi,
                             Err(reason) => {
                                 input.unavailable();
                                 view.detach(events)?;

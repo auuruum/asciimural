@@ -87,6 +87,7 @@ See `docs/autostart.md`.
 | Classic: a top-level WorkerW below the icon host contains our child. Raised: Progman contains DefView → our layered child → WorkerW, front to back. | [Source audit](research/windows/desktop.md) and offscreen layout tests. Neither desktop verified. |
 | Mouse: motion, buttons and wheel over bare desktop; `everywhere` adds motion over apps only. Explorer keeps all input. | [Input verification and remaining native checks](testing/windows-input.md). |
 | No wallpaper keyboard acquisition, even with an enabled config from another OS. Preserve the settings for supported backends. | Opted-in script and Settings/Customize tests. Native keyboard support is [deferred](roadmap.md). |
+| GPU: `renderer = "gpu"` presents through DirectX 12, then Vulkan, on a fresh child window per API; never WARP. See [ADR 0030](adr/0030-windows-gpu-windows.md). | Offscreen Host tests with a fake device, hidden-window native test; neither desktop verified. See [checklist](#hardware-rendering-36-native-verification-pending). |
 | Fullscreen detection: the foreground window covers a monitor, or `SHQueryUserNotificationState`. | not yet |
 | Opt-in login startup: owned per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry, daemon only. | Policy and offscreen Settings tests; native sign-in pending. See [checklist](testing/windows-login.md). |
 | Tray: `tray-icon`. | not yet |
@@ -268,6 +269,71 @@ and desktop observations, not screenshots.
 The automated Host tests simulate coverage; native fullscreen, session and
 power events are verified separately. The offscreen checks do not measure
 Windows timer jitter or GDI/Explorer performance.
+
+#### Hardware rendering (#36; native verification pending)
+
+With `renderer = "gpu"`, each screen asks the shell for a window for
+DirectX 12 (a flip-model child with no redirection surface) or, if DirectX
+12 can't present there, Vulkan (a layered child). A changed renderer setting
+always gets a fresh window; GDI is never used on a window that had a
+swapchain. One device per adapter serves every screen it can present to,
+low-power hardware first. Frames keep the CPU path's per-screen timer
+pacing with a mailbox swapchain when available; a static wallpaper presents
+once and then submits nothing, even after Explorer damage. If no hardware
+API can present, the screen shows an error wallpaper with the reason and
+keeps running on GDI; other screens are unaffected. `auto` and `cpu` keep
+the GDI path.
+
+Evidence so far, kept apart:
+
+- **Automated, every OS:** Host-loop tests drive the GPU path with a fake
+  device: window kinds, DirectX 12 → Vulkan fallback, missing hardware,
+  device failure, Explorer loss, mixed-DPI resize, idle submissions and
+  independent pacing.
+- **Offscreen parity:** `hardware_matches_cpu_pixels` and
+  `software_matches_cpu_pixels` in `asciimural-render-gpu` run on every
+  Vulkan, Metal or DirectX 12 adapter and print which one ran (`--
+  --nocapture`). A software run (WARP, lavapipe) is not hardware evidence;
+  a skip passes unless `ASCIIMURAL_REQUIRE_GPU_TEST` is `software`,
+  `hardware` or `1` (any adapter). CI requires software parity on Linux
+  (lavapipe) and Windows (WARP through DirectX 12).
+- **Native, unverified on a desktop:** on a Windows machine with a GPU,
+  `ASCIIMURAL_REQUIRE_GPU_TEST=hardware cargo test -p asciimural-platform
+  hardware_presentation` presents on hidden, short-lived windows and names
+  the adapter. It proves device and swapchain creation, not Explorer
+  stacking.
+
+Repeat on Windows 10 and 11, once on the **classic** and once on the
+**raised** desktop (the daemon logs `Explorer: classic desktop` or
+`raised desktop`). Use the scratch config from the static check with
+`renderer = "gpu"` and `RUST_LOG=asciimural_platform=info,asciimural_daemon=debug`.
+Record the build, GPU and driver, layout, scale and observations; no
+screenshots.
+
+- [ ] Static Moon and animated `fire` on separate screens. Both appear
+  behind the icons; icons, selection, drag, context menus and Win+D behave
+  as with the CPU path. Logs show `presenting with DirectX 12` and
+  `GPU device: …`; `asciimural status` shows `gpu` and the adapter.
+- [ ] Moon reports zero FPS once drawn and stays visible after display
+  damage (open and close a window over it, Win+D twice).
+- [ ] Switch one screen to `cpu`, then back to `gpu`, while the other keeps
+  animating. Each switch draws on a fresh window with no black or stale
+  frame, and no hidden windows accumulate (count `asciimural.Wallpaper`
+  windows in Spy++ or a similar window inspector).
+- [ ] Force Vulkan with `WGPU_BACKEND=vulkan`. Repeat the first two checks;
+  note any blank first frame before the first present.
+- [ ] Hide the GPU with `WGPU_BACKEND=gl`: each screen shows an error
+  wallpaper naming the missing hardware API, `status` and IPC keep working
+  and choosing `cpu` restores playback.
+- [ ] Mixed DPI: change one screen's scale and resolution, rotate it and
+  hot-plug a third display. Wallpapers fill each screen, pointer effects
+  line up and the 60 Hz screen keeps its pace when another runs at a
+  different refresh rate.
+- [ ] Restart Explorer and lock/unlock: the wallpaper returns on the GPU
+  without duplicate windows; a static scene repaints once.
+- [ ] On a hybrid laptop, confirm the low-power GPU is used (Task Manager's
+  GPU column) and record CPU, RAM and VRAM from `resources --watch`
+  against the CPU path.
 
 #### Lock, sleep and display power (#28; native verification pending)
 

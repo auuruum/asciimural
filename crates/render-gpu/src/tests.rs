@@ -5,20 +5,66 @@ use asciimural_render_cpu::{Canvas, PixelFormat};
 
 use super::*;
 
-#[test]
-fn matches_cpu_pixels() {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
-        Ok(adapter) => adapter,
-        Err(e) if std::env::var_os("ASCIIMURAL_REQUIRE_GPU_TEST").is_none() => {
-            eprintln!("skipping GPU parity: {e}");
-            return;
-        }
-        Err(e) => panic!("GPU parity needs an adapter: {e}"),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Hardware,
+    Software,
+}
+
+/// Every Vulkan, Metal or DirectX 12 adapter of `class` that the
+/// environment enables (`WGPU_BACKEND`). A software run (lavapipe, WARP)
+/// is never evidence for hardware. `ASCIIMURAL_REQUIRE_GPU_TEST` turns a
+/// skip into a failure: `hardware` or `software` require that class, any
+/// other value requires some adapter.
+fn adapters(class: Class) -> Vec<wgpu::Adapter> {
+    let native = wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12;
+    let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all()) & native;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let all = pollster::block_on(instance.enumerate_adapters(backends));
+    let found: Vec<_> = all
+        .iter()
+        .filter(|a| {
+            (a.get_info().device_type == wgpu::DeviceType::Cpu) == (class == Class::Software)
+        })
+        .cloned()
+        .collect();
+    let require = std::env::var("ASCIIMURAL_REQUIRE_GPU_TEST").unwrap_or_default();
+    let required = match require.as_str() {
+        "" => false,
+        "hardware" => class == Class::Hardware,
+        "software" => class == Class::Software,
+        _ => all.is_empty(),
     };
-    eprintln!("GPU parity on {:?}", adapter.get_info());
-    let mut gpu = Renderer::new(&adapter, || {}).unwrap();
+    if found.is_empty() {
+        assert!(!required, "GPU parity ({class:?}) needs an adapter");
+        eprintln!("GPU parity ({class:?}): skipped, no adapter");
+    }
+    for adapter in &found {
+        let info = adapter.get_info();
+        eprintln!("GPU parity ({class:?}): {} ({:?})", info.name, info.backend);
+    }
+    found
+}
+
+#[test]
+fn hardware_matches_cpu_pixels() {
+    for adapter in adapters(Class::Hardware) {
+        matches_cpu_pixels(&adapter);
+    }
+}
+
+#[test]
+fn software_matches_cpu_pixels() {
+    for adapter in adapters(Class::Software) {
+        matches_cpu_pixels(&adapter);
+    }
+}
+
+fn matches_cpu_pixels(adapter: &wgpu::Adapter) {
+    let mut gpu = Renderer::new(adapter, || {}).unwrap();
     let mut cpu = asciimural_render_cpu::Renderer::new(Font::bundled());
     let (w, h) = (577, 321);
 

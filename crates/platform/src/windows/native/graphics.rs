@@ -1,0 +1,143 @@
+//! Hardware presentation for one output at a time. The policy here is
+//! portable so it runs in tests on every OS; the wgpu device code is in
+//! `hardware.rs` (Windows only).
+//!
+//! Every presentation API gets a window of its own. DXGI documents that
+//! GDI stops working on an HWND after its first flip-model present, even
+//! after the swap chain is gone, and Khronos documents DXGI → Vulkan
+//! failures on a reused HWND (docs/research/windows/graphics.md).
+
+#[cfg(windows)]
+mod hardware;
+#[cfg(windows)]
+pub(super) use hardware::Hardware;
+
+use crate::{Adapters, Frame, ScreenId};
+
+/// What a native presentation window was created for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// A layered child, drawn with GDI by the shell thread.
+    Gdi,
+    /// A child without a redirection surface, for a flip-model DXGI swap
+    /// chain (DirectX 12).
+    Dxgi,
+    /// A layered child for a Vulkan swapchain. Drivers may present by
+    /// blitting to the redirection surface, which a raised desktop's
+    /// Progman doesn't have for non-layered children.
+    Vulkan,
+}
+
+/// A window the shell attached behind the icons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NativeWindow {
+    pub hwnd: usize,
+    pub kind: Kind,
+}
+
+/// A hardware presentation API, most preferred first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Api {
+    Dx12,
+    Vulkan,
+}
+
+impl Api {
+    pub fn window(self) -> Kind {
+        match self {
+            Api::Dx12 => Kind::Dxgi,
+            Api::Vulkan => Kind::Vulkan,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Api::Dx12 => "DirectX 12",
+            Api::Vulkan => "Vulkan",
+        }
+    }
+}
+
+/// What drawing a GPU frame did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shown {
+    Presented,
+    /// The screen already shows this frame.
+    Unchanged,
+    /// No swapchain image yet (timeout or occlusion): try again shortly.
+    Later,
+}
+
+/// Why a GPU frame wasn't presented.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Failure {
+    /// The window's swapchain failed (for example, Explorer destroyed the
+    /// window); its device still works.
+    Surface(String),
+    /// The device failed; every screen it serves is affected.
+    Device(String),
+}
+
+/// Hardware devices and swapchains for the outputs on the GPU path. One
+/// device is shared by every output its adapter can present to.
+pub(super) trait Graphics {
+    /// The most preferred hardware API not in `tried` that has a usable
+    /// adapter. Never a software adapter: `gpu` must not silently become
+    /// WARP. Later APIs are only probed when earlier ones are unavailable,
+    /// so a working DirectX 12 never loads Vulkan drivers.
+    fn next_api(&mut self, tried: &[Api]) -> Option<Api>;
+    /// Starts presenting screen `id` with `api` on `window`. The window
+    /// stays valid until [`Graphics::close`].
+    fn open(&mut self, id: ScreenId, api: Api, window: NativeWindow) -> Result<(), String>;
+    /// Draws and presents a frame of `size` pixels. `force` presents even
+    /// if the screen already shows it.
+    fn draw(
+        &mut self,
+        id: ScreenId,
+        frame: &Frame<'_>,
+        size: (u32, u32),
+        force: bool,
+    ) -> Result<Shown, Failure>;
+    /// Stops presenting to the screen's window and frees its swapchain.
+    /// Closes a device that no screen uses any more.
+    fn close(&mut self, id: ScreenId);
+    /// Screens whose device failed since the last call, and why. Their
+    /// swapchains are already closed.
+    fn failures(&mut self) -> Vec<(ScreenId, String)>;
+    /// The devices that are open now.
+    fn adapters(&self) -> Adapters;
+    /// Video memory held for this screen's swapchain and buffers.
+    fn video_memory(&self, id: ScreenId) -> u64;
+}
+
+/// Stands in for hardware where there is none: no API is available.
+#[cfg_attr(windows, allow(dead_code))]
+pub(super) struct NoGraphics;
+
+impl Graphics for NoGraphics {
+    fn next_api(&mut self, _: &[Api]) -> Option<Api> {
+        None
+    }
+    fn open(&mut self, _: ScreenId, _: Api, _: NativeWindow) -> Result<(), String> {
+        Err("no GPU".into())
+    }
+    fn draw(
+        &mut self,
+        _: ScreenId,
+        _: &Frame<'_>,
+        _: (u32, u32),
+        _: bool,
+    ) -> Result<Shown, Failure> {
+        Err(Failure::Device("no GPU".into()))
+    }
+    fn close(&mut self, _: ScreenId) {}
+    fn failures(&mut self) -> Vec<(ScreenId, String)> {
+        Vec::new()
+    }
+    fn adapters(&self) -> Adapters {
+        Adapters::default()
+    }
+    fn video_memory(&self, _: ScreenId) -> u64 {
+        0
+    }
+}

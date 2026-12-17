@@ -4,8 +4,26 @@ use std::sync::mpsc::Sender;
 
 use sha2::{Digest, Sha256};
 
+use super::graphics::NativeWindow;
 use super::{Canvas, Event, Submission};
 use crate::{Area, Screen, ScreenId};
+
+/// A window attached for one view.
+pub(super) trait Attach {
+    /// The Host is about to learn about this window. From now on only the
+    /// Host may release a GPU window (see `Request::Release`).
+    fn announce(&mut self) -> NativeWindow;
+}
+
+#[cfg(test)]
+impl Attach for () {
+    fn announce(&mut self) -> NativeWindow {
+        NativeWindow {
+            hwnd: 0,
+            kind: super::graphics::Kind::Gdi,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct DisplayPath {
@@ -99,12 +117,12 @@ pub(super) enum Scan {
     Partial(&'static str),
 }
 
-impl<S> Outputs<S> {
+impl<S: Attach> Outputs<S> {
     pub fn sync(
         &mut self,
         mut paths: Vec<DisplayPath>,
         events: &Sender<Event>,
-        mut open: impl FnMut() -> Result<S, &'static str>,
+        mut open: impl FnMut(ScreenId) -> Result<S, &'static str>,
         mut place: impl FnMut(&mut S, Area) -> Result<(), &'static str>,
     ) -> Result<Scan, &'static str> {
         // GDI source surfaces cannot overlap. Clones have the same source
@@ -226,7 +244,7 @@ impl<S> Outputs<S> {
                 // keep the Host's screen identity and scene.
                 view.detach(events)?;
             }
-            match open().and_then(|mut surface| {
+            match open(screen.id).and_then(|mut surface| {
                 place(&mut surface, *pixels)?;
                 Ok(surface)
             }) {
@@ -248,10 +266,11 @@ impl<S> Outputs<S> {
         }
         for (screen, pixels) in next {
             if let Some(view) = self.views.get_mut(&screen.id) {
-                if let Some(surface) = pending.remove(&screen.id) {
+                if let Some(mut surface) = pending.remove(&screen.id) {
+                    let window = surface.announce();
                     view.surface = Some(surface);
                     events
-                        .send(Event::Restored(screen.id, view.attachment))
+                        .send(Event::Restored(screen.id, view.attachment, window))
                         .map_err(|_| "Host stopped")?;
                 }
                 if view.surface.is_none() || (view.screen == screen && pixels == view.pixels) {
@@ -259,9 +278,11 @@ impl<S> Outputs<S> {
                 }
                 view.screen.clone_from(&screen);
                 view.pixels = pixels;
-            } else if let Some(surface) = pending.remove(&screen.id) {
+            } else if let Some(mut surface) = pending.remove(&screen.id) {
+                let window = surface.announce();
+                let id = screen.id;
                 self.views.insert(
-                    screen.id,
+                    id,
                     View {
                         screen: screen.clone(),
                         pixels,
@@ -269,6 +290,13 @@ impl<S> Outputs<S> {
                         attachment: 0,
                     },
                 );
+                events
+                    .send(Event::Screen(screen))
+                    .map_err(|_| "Host stopped")?;
+                events
+                    .send(Event::Restored(id, 0, window))
+                    .map_err(|_| "Host stopped")?;
+                continue;
             } else {
                 continue;
             }

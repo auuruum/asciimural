@@ -24,6 +24,10 @@ asciimural-render-cpu.workspace = true
 [target.'cfg(windows)'.dependencies]
 sha2.workspace = true
 asciimural-render-cpu.workspace = true
+asciimural-render-gpu.workspace = true
+pollster.workspace = true
+raw-window-handle.workspace = true
+wgpu.workspace = true
 windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Accessibility"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Devices_Display",

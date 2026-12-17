@@ -1,5 +1,7 @@
 //! Drive the same Host loop without opening windows or messaging Explorer.
 
+mod gpu;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
@@ -15,10 +17,19 @@ pub(super) struct Still {
     history: Vec<Screen>,
     error: Option<String>,
     quit: bool,
-    ticks_per_color: Option<usize>,
-    ticks: BTreeMap<ScreenId, Vec<Instant>>,
+    pub ticks_per_color: Option<usize>,
+    pub ticks: BTreeMap<ScreenId, Vec<Instant>>,
     skipped: usize,
     pub pointer_events: Vec<(ScreenId, PointerEvent)>,
+    pub mode: RendererMode,
+    pub failed: Vec<(ScreenId, String)>,
+    pub renderers: Vec<(ScreenId, Option<ActiveRenderer>)>,
+    pub adapters: Vec<Adapters>,
+    pub drawn: Vec<(ScreenId, Drawn)>,
+    /// Quit on this many wakes; earlier wakes reload settings.
+    pub quit_after_wakes: usize,
+    /// Renderer settings that each wake applies in turn.
+    pub modes_on_wake: Vec<RendererMode>,
 }
 
 impl Host for Still {
@@ -26,7 +37,11 @@ impl Host for Still {
         Ok(())
     }
     fn woken(&mut self) {
-        self.quit = true;
+        if !self.modes_on_wake.is_empty() {
+            self.mode = self.modes_on_wake.remove(0);
+        }
+        self.quit_after_wakes = self.quit_after_wakes.saturating_sub(1);
+        self.quit = self.quit_after_wakes == 0;
     }
     fn should_quit(&self) -> bool {
         self.quit
@@ -36,16 +51,18 @@ impl Host for Still {
         MouseMode::Off
     }
     fn renderer_mode(&self, _: ScreenId) -> RendererMode {
-        RendererMode::Cpu
+        self.mode
     }
     fn shows_shader(&self, _: ScreenId) -> bool {
         false
     }
-    fn wallpaper_failed(&mut self, _: ScreenId, _: &str) {
-        unreachable!()
+    fn wallpaper_failed(&mut self, id: ScreenId, message: &str) {
+        assert_ne!(self.mode, RendererMode::Cpu, "{message}");
+        self.failed.push((id, message.to_owned()));
     }
-    fn renderer_changed(&mut self, _: ScreenId, renderer: Option<ActiveRenderer>) {
-        assert!(renderer.is_none() || renderer == Some(ActiveRenderer::Cpu));
+    fn renderer_changed(&mut self, id: ScreenId, renderer: Option<ActiveRenderer>) {
+        assert!(self.mode == RendererMode::Gpu || renderer != Some(ActiveRenderer::Gpu));
+        self.renderers.push((id, renderer));
     }
     fn redraw(&mut self, id: ScreenId) {
         self.dirty.insert(id);
@@ -89,9 +106,12 @@ impl Host for Still {
             background: Rgb::BLACK,
         })
     }
-    fn adapters(&mut self, _: Adapters) {}
+    fn adapters(&mut self, adapters: Adapters) {
+        self.adapters.push(adapters);
+    }
     fn shown(&mut self, id: ScreenId, _: Instant, drawn: Drawn) {
         assert!(self.screens.contains_key(&id));
+        self.drawn.push((id, drawn));
         if drawn.presented {
             self.shown += 1;
         } else {
@@ -113,10 +133,17 @@ pub(super) fn still() -> Still {
         ticks: BTreeMap::new(),
         skipped: 0,
         pointer_events: Vec::new(),
+        mode: RendererMode::Cpu,
+        failed: Vec::new(),
+        renderers: Vec::new(),
+        adapters: Vec::new(),
+        drawn: Vec::new(),
+        quit_after_wakes: 1,
+        modes_on_wake: Vec::new(),
     }
 }
 
-fn display(target: &str, x: i32, width: u32, dpi: u32) -> DisplayPath {
+pub(super) fn display(target: &str, x: i32, width: u32, dpi: u32) -> DisplayPath {
     DisplayPath {
         target: target.into(),
         model: "Same model".into(),
@@ -138,6 +165,7 @@ fn mixed_dpi_screens_report_logical_layout_but_present_full_source_pixels() {
     let (frames, receive) = mpsc::channel();
     send.send(Event::Ready(Pump {
         frames,
+        requests: mpsc::channel().0,
         wake: Box::new(|| true),
     }))
     .unwrap();
@@ -148,7 +176,7 @@ fn mixed_dpi_screens_report_logical_layout_but_present_full_source_pixels() {
             .sync(
                 vec![display("a", -1920, 1920, 144), display("b", 0, 2560, 96)],
                 &send,
-                || Ok(()),
+                |_| Ok(()),
                 |_, pixels| {
                     opened.push((pixels.x, pixels.width));
                     Ok(())
@@ -193,6 +221,11 @@ fn mixed_dpi_screens_report_logical_layout_but_present_full_source_pixels() {
 fn docking_rotation_and_primary_changes_do_not_swap_or_duplicate_surfaces() {
     use std::cell::Cell;
     struct Window<'a>(&'a Cell<u32>);
+    impl topology::Attach for Window<'_> {
+        fn announce(&mut self) -> graphics::NativeWindow {
+            ().announce()
+        }
+    }
     impl Drop for Window<'_> {
         fn drop(&mut self) {
             self.0.set(self.0.get() - 1);
@@ -204,6 +237,7 @@ fn docking_rotation_and_primary_changes_do_not_swap_or_duplicate_surfaces() {
     let (frames, _receive) = mpsc::channel();
     send.send(Event::Ready(Pump {
         frames,
+        requests: mpsc::channel().0,
         wake: Box::new(|| true),
     }))
     .unwrap();
@@ -215,7 +249,7 @@ fn docking_rotation_and_primary_changes_do_not_swap_or_duplicate_surfaces() {
             .sync(
                 paths,
                 &send,
-                || {
+                |_| {
                     count.set(count.get() + 1);
                     Ok(Window(&count))
                 },
@@ -268,6 +302,11 @@ fn lost_surface_is_replaced_without_reconnecting_a_surviving_output() {
         origin: Cell<i32>,
         live: &'a RefCell<Vec<i32>>,
     }
+    impl topology::Attach for Window<'_> {
+        fn announce(&mut self) -> graphics::NativeWindow {
+            ().announce()
+        }
+    }
     impl Drop for Window<'_> {
         fn drop(&mut self) {
             self.live.borrow_mut().retain(|x| *x != self.origin.get());
@@ -283,7 +322,7 @@ fn lost_surface_is_replaced_without_reconnecting_a_surviving_output() {
         outputs.sync(
             paths,
             &send,
-            || {
+            |_| {
                 Ok(Window {
                     origin: Cell::new(i32::MIN),
                     live: &live,
@@ -329,7 +368,7 @@ fn transient_attach_failure_never_advertises_an_unplaced_screen() {
     let result = outputs.sync(
         vec![display("a", 0, 1920, 96), display("b", 1920, 1920, 96)],
         &send,
-        || Ok(()),
+        |_| Ok(()),
         |_, pixels| {
             if pixels.x == 0 {
                 Ok(())
@@ -343,7 +382,7 @@ fn transient_attach_failure_never_advertises_an_unplaced_screen() {
         .sync(
             vec![display("b", 0, 2560, 96)],
             &send,
-            || Ok(()),
+            |_| Ok(()),
             |_, _| Ok(()),
         )
         .unwrap();
@@ -360,13 +399,14 @@ fn mirrored_targets_share_one_assignment_distinct_from_both_extended_views() {
     let (frames, _receive) = mpsc::channel();
     send.send(Event::Ready(Pump {
         frames,
+        requests: mpsc::channel().0,
         wake: Box::new(|| true),
     }))
     .unwrap();
     let mut outputs = Outputs::default();
     let mut scan = |paths| {
         outputs
-            .sync(paths, &send, || Ok(()), |_, _| Ok(()))
+            .sync(paths, &send, |_| Ok(()), |_, _| Ok(()))
             .unwrap()
     };
     let a = || display("a", 0, 1920, 96);
@@ -394,6 +434,7 @@ fn ambiguous_targets_get_no_persistent_key_even_inside_a_clone_group() {
     let (frames, _receive) = mpsc::channel();
     send.send(Event::Ready(Pump {
         frames,
+        requests: mpsc::channel().0,
         wake: Box::new(|| true),
     }))
     .unwrap();
@@ -408,7 +449,7 @@ fn ambiguous_targets_get_no_persistent_key_even_inside_a_clone_group() {
                 display("valid", 3840, 1920, 96),
             ],
             &send,
-            || Ok(()),
+            |_| Ok(()),
             |_, _| Ok(()),
         )
         .unwrap();
@@ -442,6 +483,7 @@ fn animated_views_wake_on_their_own_refresh_deadlines() {
     let (frames, receive) = mpsc::channel();
     send.send(Event::Ready(Pump {
         frames,
+        requests: mpsc::channel().0,
         wake: Box::new(|| true),
     }))
     .unwrap();
@@ -493,6 +535,7 @@ fn identical_cpu_frames_do_not_submit_again() {
     let (frames, receive) = mpsc::channel();
     send.send(Event::Ready(Pump {
         frames,
+        requests: mpsc::channel().0,
         wake: Box::new(|| true),
     }))
     .unwrap();
@@ -532,7 +575,7 @@ fn one_failed_monitor_does_not_block_a_retained_screen_on_resume() {
     let mut outputs = Outputs::default();
     let paths = || vec![display("a", 0, 8, 96), display("b", 8, 8, 96)];
     outputs
-        .sync(paths(), &send, || Ok(()), |_, _| Ok(()))
+        .sync(paths(), &send, |_| Ok(()), |_, _| Ok(()))
         .unwrap();
     let mut host = still();
     send.send(Event::Suspended).unwrap();
@@ -540,7 +583,7 @@ fn one_failed_monitor_does_not_block_a_retained_screen_on_resume() {
         .sync(
             vec![display("a", 0, 16, 96), display("b", 16, 12, 96)],
             &send,
-            || Err("failed to attach"),
+            |_| Err("failed to attach"),
             |_, area| if area.x == 0 { Err("lost") } else { Ok(()) },
         )
         .unwrap();
@@ -561,6 +604,7 @@ fn sleep_discards_pending_damage_and_repaints_only_retained_screens_after_rescan
     let (frames, receive) = mpsc::channel();
     send.send(Event::Ready(Pump {
         frames,
+        requests: mpsc::channel().0,
         wake: Box::new(|| true),
     }))
     .unwrap();
@@ -569,7 +613,7 @@ fn sleep_discards_pending_damage_and_repaints_only_retained_screens_after_rescan
         let a = display("a", 0, 8, 96);
         let b = display("b", 8, 8, 96);
         outputs
-            .sync(vec![a.clone(), b], &send, || Ok(()), |_, _| Ok(()))
+            .sync(vec![a.clone(), b], &send, |_| Ok(()), |_, _| Ok(()))
             .unwrap();
         let first = receive
             .recv_timeout(Duration::from_secs(5))
@@ -589,7 +633,7 @@ fn sleep_discards_pending_damage_and_repaints_only_retained_screens_after_rescan
             Err(RecvTimeoutError::Timeout)
         ));
         outputs
-            .sync(vec![a], &send, || Ok(()), |_, _| Ok(()))
+            .sync(vec![a], &send, |_| Ok(()), |_, _| Ok(()))
             .unwrap();
         send.send(Event::Resumed(42)).unwrap();
         let repaint = receive
@@ -618,6 +662,7 @@ fn idle_wallpaper_does_not_submit_to_a_lost_window_and_repaints_on_return() {
     let (frames, receive) = mpsc::channel();
     send.send(Event::Ready(Pump {
         frames,
+        requests: mpsc::channel().0,
         wake: Box::new(|| true),
     }))
     .unwrap();
@@ -626,7 +671,7 @@ fn idle_wallpaper_does_not_submit_to_a_lost_window_and_repaints_on_return() {
         let mut path = display("a", 0, 8, 96);
         path.pixels.height = 8;
         outputs
-            .sync(vec![path.clone()], &send, || Ok(()), |_, _| Ok(()))
+            .sync(vec![path.clone()], &send, |_| Ok(()), |_, _| Ok(()))
             .unwrap();
         let frame = receive
             .recv_timeout(Duration::from_secs(5))
@@ -639,7 +684,7 @@ fn idle_wallpaper_does_not_submit_to_a_lost_window_and_repaints_on_return() {
                 .sync(
                     vec![path.clone()],
                     &send,
-                    || Err("Explorer absent"),
+                    |_| Err("Explorer absent"),
                     |_, _| Err("lost window")
                 )
                 .is_err()
@@ -653,7 +698,7 @@ fn idle_wallpaper_does_not_submit_to_a_lost_window_and_repaints_on_return() {
             Err(RecvTimeoutError::Timeout)
         ));
         outputs
-            .sync(vec![path], &send, || Ok(()), |_, _| Ok(()))
+            .sync(vec![path], &send, |_| Ok(()), |_, _| Ok(()))
             .unwrap();
         send.send(Event::DesktopStatus(None)).unwrap();
         let frame = receive
@@ -673,7 +718,7 @@ fn idle_wallpaper_does_not_submit_to_a_lost_window_and_repaints_on_return() {
             let mut primary = display("a", 0, 8, 96);
             primary.pixels.height = 8;
             outputs
-                .sync(vec![primary, dock], &send, || Ok(()), |_, _| Ok(()))
+                .sync(vec![primary, dock], &send, |_| Ok(()), |_, _| Ok(()))
                 .unwrap();
             for _ in 0..if round == 0 { 2 } else { 1 } {
                 let frame = receive
@@ -708,6 +753,7 @@ fn a_frame_in_flight_at_shell_loss_is_not_counted_on_the_replacement() {
     let (frames, receive) = mpsc::channel();
     send.send(Event::Ready(Pump {
         frames,
+        requests: mpsc::channel().0,
         wake: Box::new(|| true),
     }))
     .unwrap();
@@ -716,7 +762,7 @@ fn a_frame_in_flight_at_shell_loss_is_not_counted_on_the_replacement() {
         let mut path = display("a", 0, 8, 96);
         path.pixels.height = 8;
         outputs
-            .sync(vec![path.clone()], &send, || Ok(()), |_, _| Ok(()))
+            .sync(vec![path.clone()], &send, |_| Ok(()), |_, _| Ok(()))
             .unwrap();
         let old = receive
             .recv_timeout(Duration::from_secs(5))
@@ -728,13 +774,13 @@ fn a_frame_in_flight_at_shell_loss_is_not_counted_on_the_replacement() {
                 .sync(
                     vec![path.clone()],
                     &send,
-                    || Err("Explorer absent"),
+                    |_| Err("Explorer absent"),
                     |_, _| Err("lost window")
                 )
                 .is_err()
         );
         outputs
-            .sync(vec![path], &send, || Ok(()), |_, _| Ok(()))
+            .sync(vec![path], &send, |_| Ok(()), |_, _| Ok(()))
             .unwrap();
         let view = outputs.views.get_mut(&id).unwrap();
         let submitted = view
@@ -828,6 +874,7 @@ fn static_surface_repaints_on_damage_then_keeps_serving_after_stack_loss() {
     let (frames, receive) = mpsc::channel();
     let pump = Pump {
         frames,
+        requests: mpsc::channel().0,
         wake: Box::new(|| true),
     };
     send.send(Event::Ready(pump)).unwrap();

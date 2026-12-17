@@ -47,6 +47,16 @@ Source review only. No builds, runtime tests or desktop observations. [Tier 1](.
 - Use [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes) kernel + user deltas (100 ns, all threads) for [one-core percentages](../../../crates/daemon/src/usage.rs), including WARP workers. Use [GetProcessMemoryInfo](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getprocessmemoryinfo) [`WorkingSetSize`, not private commit](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex) for resident bytes.
 - Query [DXGI video memory](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/nf-dxgi1_4-idxgiadapter3-queryvideomemoryinfo) **inside each owning process**, per adapter/node. Keep local and non-local [`CurrentUsage` distinct from `Budget`](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/ns-dxgi1_4-dxgi_query_video_memory_info) and from [screen estimates](../../../crates/ipc/src/lib.rs#L240). [CLI app discovery](../../../crates/cli/src/resources.rs#L18) needs role identification and self-reported usage or `None`, not the CLI's DXGI reading.
 
+## Implementation for #36 (native verification pending)
+
+- [ADR 0030](../../adr/0030-windows-gpu-windows.md): swapchains live on the Host thread and present into windows the
+  shell thread owns; each API gets a fresh window ([shell](../../../crates/platform/src/windows/native/shell.rs)), and a GPU window is destroyed only after the Host reports its swapchain closed.
+- [`Hardware`](../../../crates/platform/src/windows/native/graphics/hardware.rs) tries DX12, then Vulkan (probed only when DX12 can't serve), integrated before discrete,
+  never `Cpu`. It shares one device per adapter, prefers mailbox presentation under the Host's per-screen pacing and catches the Vulkan surface panic.
+- The [Host loop](../../../crates/platform/src/windows/native.rs) separates surface loss (fresh window, at most three in a row) from device
+  failure (error wallpaper on GDI until the setting changes). `auto` stays on GDI; shaders on Windows, promotion, device recovery and adapter preferences are later tickets.
+- [Shared presentation](../../../crates/platform/src/gpu.rs) is the former Wayland swapchain code, parameterized by present mode.
+
 ## Unresolved gates — not tested
 
 - Verify packaged imports and startup on clean 1809, current Windows 10 and 11 including 24H2. No whole-binary or Vulkan driver floor established. Exercise no Vulkan, FXC-only, supported DXC, WARP-only and no usable compute; resolve the [Vulkan panic path](https://docs.rs/crate/wgpu-hal/30.0.2/source/src/vulkan/instance.rs#507) before promising universal fallback.
