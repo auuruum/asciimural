@@ -1,9 +1,11 @@
 //! The Explorer tree is private, not a Win32 contract. See
 //! docs/research/windows/desktop.md. Never reposition a shell window.
 
+mod diagnostics;
 mod displays;
 mod fullscreen;
 mod session;
+pub(crate) use diagnostics::diagnose_desktop;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;

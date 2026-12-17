@@ -3,7 +3,7 @@
 use std::io;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use asciimural_daemon::doctor::{self, Report, Severity};
+use asciimural_daemon::doctor::{self, Check, Report, Severity};
 use asciimural_ipc::Profile;
 use egui::{Color32, Frame, Margin, Stroke, Ui};
 
@@ -17,6 +17,7 @@ pub(crate) struct Diagnostics {
     profile: Option<Profile>,
     run: Run,
     export: Export,
+    native_open: bool,
 }
 
 enum Run {
@@ -32,6 +33,7 @@ impl Diagnostics {
             profile,
             run: Run::Idle,
             export: Export::default(),
+            native_open: false,
         }
     }
 
@@ -50,6 +52,7 @@ impl Diagnostics {
         self.export.poll();
         let can_run = !matches!(self.run, Run::Checking(_)) && !self.export.busy();
         if action(ui, "Run diagnostics", can_run) {
+            self.native_open = false;
             self.export = Export::default();
             let profile = self.profile.clone();
             self.run = match worker(ui, move || {
@@ -100,7 +103,7 @@ impl Diagnostics {
                 ),
                 Run::Ready(report) => {
                     self.export.status(ui);
-                    show_report(ui, report);
+                    show_report(ui, report, &mut self.native_open);
                 }
             }
         });
@@ -114,7 +117,7 @@ impl Diagnostics {
     }
 }
 
-fn show_report(ui: &mut Ui, report: &Report) {
+fn show_report(ui: &mut Ui, report: &Report, native_open: &mut bool) {
     let (os, arch) = report.platform();
     widgets::label(
         ui,
@@ -122,7 +125,23 @@ fn show_report(ui: &mut Ui, report: &Report) {
         theme::mono(12.0),
         theme::TEXT_2,
     );
-    for check in report.checks() {
+    show_checks(ui, report.profile_checks());
+    ui.add_space(12.0);
+    let label = if *native_open {
+        "Hide native checks"
+    } else {
+        "Show native checks"
+    };
+    if action(ui, label, true) {
+        *native_open = !*native_open;
+    }
+    if *native_open {
+        show_checks(ui, report.native_checks());
+    }
+}
+
+fn show_checks(ui: &mut Ui, checks: &[Check]) {
+    for check in checks {
         ui.add_space(12.0);
         ui.separator();
         ui.add_space(10.0);

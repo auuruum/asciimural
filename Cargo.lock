@@ -400,8 +400,10 @@ dependencies = [
  "asciimural-render-gpu",
  "asciimural-sdk",
  "asciimural-shader",
+ "directories",
  "libc",
  "log",
+ "objc2-core-graphics",
  "objc2-metal 0.3.2",
  "pollster",
  "raw-window-handle",
@@ -416,6 +418,7 @@ dependencies = [
  "wgpu",
  "windows",
  "windows-sys 0.61.2",
+ "x11rb",
  "xkbcommon",
  "zbus",
 ]

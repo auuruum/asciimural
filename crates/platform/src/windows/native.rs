@@ -26,6 +26,8 @@ mod recovery;
 mod session;
 #[cfg(windows)]
 mod shell;
+#[cfg(windows)]
+pub(crate) use shell::diagnose_desktop;
 #[cfg(test)]
 mod tests;
 mod topology;

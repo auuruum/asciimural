@@ -4,7 +4,7 @@
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Devices::Display::*;
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, WIN32_ERROR};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
@@ -14,6 +14,16 @@ use super::{Area, DisplayPath, Result};
 const QUERY_FAILED: &str = "Can't read the active displays. Check Windows display settings.";
 
 pub(super) fn query() -> Result<Vec<DisplayPath>> {
+    let (paths, modes) = active_paths().map_err(|_| QUERY_FAILED)?;
+    if paths.is_empty() {
+        return Err(QUERY_FAILED);
+    }
+    paths.into_iter().map(|path| read(path, &modes)).collect()
+}
+
+type Paths = (Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>);
+
+pub(super) fn active_paths() -> std::result::Result<Paths, WIN32_ERROR> {
     // Don't request virtual modes: modeInfoIdx is a full 32-bit index.
     const FLAGS: u32 = QDC_ONLY_ACTIVE_PATHS;
     for _ in 0..3 {
@@ -21,11 +31,12 @@ pub(super) fn query() -> Result<Vec<DisplayPath>> {
         // SAFETY: both counts are writable. Allocate the reported number of
         // elements, retrying a concurrent hotplug with fresh buffer sizes.
         unsafe {
-            if GetDisplayConfigBufferSizes(FLAGS, &mut n, &mut m) != ERROR_SUCCESS
-                || n == 0
-                || m == 0
-            {
-                return Err(QUERY_FAILED);
+            let status = GetDisplayConfigBufferSizes(FLAGS, &mut n, &mut m);
+            if status != ERROR_SUCCESS {
+                return Err(status);
+            }
+            if n == 0 {
+                return Ok((Vec::new(), Vec::new()));
             }
             let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n as usize];
             let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); m as usize];
@@ -38,18 +49,15 @@ pub(super) fn query() -> Result<Vec<DisplayPath>> {
                 null_mut(),
             ) {
                 ERROR_INSUFFICIENT_BUFFER => continue,
-                ERROR_SUCCESS if n > 0 => (),
-                _ => return Err(QUERY_FAILED),
+                ERROR_SUCCESS => (),
+                status => return Err(status),
             }
+            paths.truncate(n as usize);
             modes.truncate(m as usize);
-            return paths
-                .into_iter()
-                .take(n as usize)
-                .map(|p| read(p, &modes))
-                .collect();
+            return Ok((paths, modes));
         }
     }
-    Err(QUERY_FAILED)
+    Err(ERROR_INSUFFICIENT_BUFFER)
 }
 
 fn string(units: &[u16]) -> String {

@@ -237,6 +237,9 @@ fn settings_copy_matches_both_doctor_formats_without_exposing_profile_data() {
     ready.recv_timeout(Duration::from_secs(8)).unwrap();
     h.step();
     assert!(h.output().platform_output.commands.is_empty());
+    assert!(h.query_by_label("renderer_cpu · ok · info").is_none());
+    h.get_by_label("Show native checks").click();
+    h.run();
     for check in json["checks"].as_array().unwrap() {
         let caption = format!(
             "{} · {} · {}",
@@ -245,11 +248,18 @@ fn settings_copy_matches_both_doctor_formats_without_exposing_profile_data() {
             check["severity"].as_str().unwrap()
         );
         h.get_by_label(&caption);
-        h.get_by_label(check["summary"].as_str().unwrap());
+        assert!(
+            h.query_all_by_label(check["summary"].as_str().unwrap())
+                .next()
+                .is_some()
+        );
         if let Some(suggestion) = check["suggestion"].as_str() {
-            h.get_by_label(suggestion);
+            assert!(h.query_all_by_label(suggestion).next().is_some());
         }
     }
+    h.get_by_label("Hide native checks").click();
+    h.run();
+    assert!(h.query_by_label("renderer_cpu · ok · info").is_none());
     h.get_by_label("Copy report").click();
     h.step();
     let [OutputCommand::CopyText(copied)] = h.output().platform_output.commands.as_slice() else {
@@ -462,4 +472,225 @@ fn set_profile_read_only(data: &Path, read_only: bool) {
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
+}
+
+#[cfg(target_os = "linux")]
+fn native_doctor(copy: &Copy) -> Command {
+    let mut command = copy.doctor();
+    command
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("DISPLAY")
+        .env_remove("XDG_CURRENT_DESKTOP")
+        .env("XDG_RUNTIME_DIR", copy.runtime())
+        // No real driver or desktop needed; noop is not a playback backend.
+        .env("WGPU_BACKEND", "noop");
+    command
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn headless_doctor_reports_missing_evidence_and_offline_renderers_in_both_formats() {
+    let copy = Copy::new();
+    let value = report(&native_doctor(&copy).arg("--json").output().unwrap(), 0);
+    for (id, state) in [
+        ("session", "missing"),
+        ("desktop_host", "unavailable"),
+        ("displays", "unavailable"),
+        ("renderer_cpu", "ok"),
+        ("adapter_hardware", "missing"),
+        ("adapter_software", "missing"),
+        ("login", "unsupported"),
+        ("ipc", "offline"),
+    ] {
+        assert_eq!(check(&value, id)["state"], state, "{id}: {value}");
+    }
+    let text = native_doctor(&copy).output().unwrap();
+    assert!(text.status.success());
+    assert!(text.stderr.is_empty());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("[warning] session: (missing)"), "{text}");
+    assert!(text.contains("adapter_hardware: (missing)"), "{text}");
+    assert!(!copy.data().exists());
+    assert!(!copy.runtime().exists());
+}
+
+#[cfg(target_os = "linux")]
+async fn wayland_doctor(
+    copy: &Copy,
+    json: bool,
+) -> (tokio::process::Child, tokio::net::UnixStream) {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let socket = copy.root.path().join(if json {
+        "wayland-json"
+    } else {
+        "wayland-human"
+    });
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let mut command = native_doctor(copy);
+    command
+        .env("WAYLAND_DISPLAY", socket)
+        .env("XDG_CURRENT_DESKTOP", "GNOME:private-desktop");
+    if json {
+        command.arg("--json");
+    }
+    let mut child = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let peer = timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            peer = listener.accept() => peer.unwrap().0,
+            status = child.wait() => panic!("doctor exited without contacting the Wayland registry: {status:?}"),
+        }
+    }).await.unwrap();
+    let mut peer = peer;
+    let mut requests = [0; 24];
+    // wl_display.get_registry and wl_display.sync, 12 bytes each.
+    timeout(Duration::from_secs(1), peer.read_exact(&mut requests))
+        .await
+        .unwrap()
+        .unwrap();
+    (child, peer)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wayland_native_timeout_preserves_offline_and_graphics_checks() {
+    for json in [true, false] {
+        let copy = Copy::new();
+        let (child, _stalled) = wayland_doctor(&copy, json).await;
+        let output = timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        if json {
+            let value = report(&output, 0);
+            let session = check(&value, "session");
+            assert_eq!(session["state"], "timed_out");
+            assert!(session["suggestion"].is_string());
+            assert_eq!(check(&value, "ipc")["state"], "offline");
+            assert_eq!(check(&value, "adapter_hardware")["state"], "missing");
+        } else {
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+            assert!(String::from_utf8_lossy(&output.stdout).contains("session: (timed_out)"));
+        }
+        assert!(!copy.data().exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wayland_native_error_is_failed_not_unsupported_and_does_not_leak() {
+    use tokio::io::AsyncWriteExt;
+
+    for json in [true, false] {
+        let copy = Copy::new();
+        fs::create_dir(copy.data()).unwrap();
+        fs::write(
+            copy.data().join("config.toml"),
+            "renderer = 'private-config'",
+        )
+        .unwrap();
+        let (child, mut peer) = wayland_doctor(&copy, json).await;
+        // A genuine wl_display.error with intentionally sensitive server text.
+        let reason = b"private-user at /private/native/path\0";
+        let len = (20 + reason.len()).next_multiple_of(4);
+        let mut event = Vec::new();
+        for word in [1u32, (len as u32) << 16, 1, 0, reason.len() as u32] {
+            event.extend(word.to_ne_bytes());
+        }
+        event.extend(reason);
+        event.resize(len, 0);
+        peer.write_all(&event).await.unwrap();
+        let output = timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        if json {
+            let value = report(&output, 1);
+            assert_eq!(check(&value, "session")["state"], "failed");
+            assert_eq!(check(&value, "desktop_host")["state"], "unavailable");
+            assert_eq!(check(&value, "config")["state"], "invalid");
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("session: (failed)"));
+        }
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-"));
+        assert!(!copy.runtime().exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_forwarding_is_not_probed_and_does_not_make_x11_playback_supported() {
+    let copy = Copy::new();
+    let output = native_doctor(&copy)
+        .env("DISPLAY", "private-ssh-host:10.0")
+        .arg("--json")
+        .output()
+        .unwrap();
+    let value = report(&output, 0);
+    assert_eq!(check(&value, "session")["state"], "unavailable");
+    assert_eq!(check(&value, "desktop_host")["state"], "unsupported");
+    assert_eq!(check(&value, "displays")["state"], "unavailable");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-ssh-host"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_reports_xdg_login_registration_without_starting_or_exporting_it() {
+    let copy = Copy::new();
+    fs::remove_file(copy.exe.parent().unwrap().join("portable.flag")).unwrap();
+    let config = copy.root.path().join("private-config-home");
+    let autostart = config.join("autostart");
+    fs::create_dir_all(&autostart).unwrap();
+    let startup = autostart.join("asciimural.desktop");
+    let contents = b"[Desktop Entry]\nType=Application\nExec=/private-exe daemon\n";
+    fs::write(&startup, contents).unwrap();
+    let run = || {
+        native_doctor(&copy)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_DATA_HOME", copy.root.path().join("unused-data"))
+            .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert_eq!(check(&report(&output, 0), "login")["state"], "ok");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-"));
+    assert_eq!(fs::read(&startup).unwrap(), contents);
+    fs::write(&startup, [contents.as_slice(), b"Hidden=true\n"].concat()).unwrap();
+    assert_eq!(check(&report(&run(), 0), "login")["state"], "missing");
+    assert!(!copy.runtime().exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_explains_a_missing_saved_gpu_without_exporting_its_name() {
+    let copy = Copy::new();
+    fs::create_dir(copy.data()).unwrap();
+    fs::write(
+        copy.data().join("config.toml"),
+        "renderer = 'gpu'\ngpu = 'private adapter name'\n",
+    )
+    .unwrap();
+    let output = native_doctor(&copy).arg("--json").output().unwrap();
+    let value = report(&output, 0);
+    assert_eq!(check(&value, "config")["state"], "ok");
+    assert_eq!(check(&value, "adapter_preferred")["state"], "missing");
+    assert!(check(&value, "adapter_preferred")["suggestion"].is_string());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private adapter name"));
+    let output = native_doctor(&copy).output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("adapter_preferred: (missing)"));
+    assert!(!text.contains("private adapter name"));
 }
