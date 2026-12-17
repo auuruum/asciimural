@@ -275,6 +275,17 @@ pub fn wallpaper_path(spec: &str) -> Result<Option<PathBuf>, String> {
     }))
 }
 
+/// Whether two `wallpaper` settings name the same built-in or file path.
+pub(crate) fn same_wallpaper(a: &str, b: &str) -> bool {
+    let path = |spec| wallpaper_path(spec).ok().flatten();
+    a == b || path(a).is_some_and(|a| path(b) == Some(a))
+}
+
+/// The text of the file `spec` names, as it is on disk now.
+pub(crate) fn wallpaper_text(spec: &str) -> Option<String> {
+    read_disk(&wallpaper_path(spec).ok()??, MAX_FILE_BYTES).ok()
+}
+
 pub(crate) fn looks_like_path(spec: &str) -> bool {
     spec.contains(['/', '\\'])
         || Path::new(spec)

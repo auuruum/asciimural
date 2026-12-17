@@ -170,7 +170,7 @@ fn diagram(app: &mut App, ui: &mut Ui, width: f32) {
         if let Some(entry) = app.entry(&spec).cloned() {
             let mut look = app.remote.look(s);
             look.character_size = SCREEN_FONT;
-            let params = entry.params(&app.remote.config);
+            let params = entry.params_as(&app.remote.config, &spec);
             app.previews.show(
                 ui,
                 &format!("screen:{}", s.name),

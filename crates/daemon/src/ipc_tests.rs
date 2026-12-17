@@ -11,7 +11,7 @@ use std::{fs, path::Path};
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
 
-const WAIT: Duration = Duration::from_secs(8);
+pub(super) const WAIT: Duration = Duration::from_secs(8);
 
 enum DesktopEvent {
     Wake,
@@ -19,28 +19,25 @@ enum DesktopEvent {
     Quit,
 }
 
-struct Desktop {
-    endpoint: Endpoint,
+pub(super) struct Desktop {
+    pub(super) endpoint: Endpoint,
     send: Sender<DesktopEvent>,
     thread: Option<thread::JoinHandle<()>>,
     server: Option<server::Server>,
 }
 
 impl Desktop {
-    fn start(dir: &Path) -> Self {
+    pub(super) fn start(dir: &Path) -> Self {
         let endpoint = Endpoint::in_directory(dir.join("ipc")).unwrap();
+        Self::start_at(endpoint, dir.join("config.toml"), dir.join("wallpapers"))
+    }
+
+    pub(super) fn start_at(endpoint: Endpoint, config: PathBuf, library: PathBuf) -> Self {
         let (work, inbox) = mpsc::channel();
         let live = Arc::new(Live::new());
         let server = server::Server::start(endpoint.clone(), live.clone(), work.clone()).unwrap();
-        let settings = Settings::open(dir.join("config.toml")).unwrap();
-        let mut daemon = Daemon::new(
-            settings,
-            dir.join("wallpapers"),
-            endpoint.clone(),
-            live,
-            work,
-            inbox,
-        );
+        let settings = Settings::open(config).unwrap();
+        let mut daemon = Daemon::new(settings, library, endpoint.clone(), live, work, inbox);
         let (send, events) = mpsc::channel();
         let wake = send.clone();
         let thread = thread::spawn(move || {
@@ -65,7 +62,10 @@ impl Desktop {
         }
     }
 
-    fn call<T: Send + 'static>(&self, f: impl FnOnce(&mut Daemon) -> T + Send + 'static) -> T {
+    pub(super) fn call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Daemon) -> T + Send + 'static,
+    ) -> T {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send
             .send(DesktopEvent::Call(Box::new(move |daemon| {
@@ -75,11 +75,11 @@ impl Desktop {
         rx.recv_timeout(WAIT).unwrap()
     }
 
-    async fn connect(&self) -> Client {
+    pub(super) async fn connect(&self) -> Client {
         Client::connect(&self.endpoint).await.unwrap()
     }
 
-    async fn draw(&self, id: u32, n: usize) {
+    pub(super) async fn draw(&self, id: u32, n: usize) {
         timeout(WAIT, async {
             loop {
                 if self.call(move |host| {
@@ -121,7 +121,7 @@ impl Drop for Desktop {
     }
 }
 
-async fn event(sub: &mut Subscription, want: impl Fn(&Event) -> bool) -> Event {
+pub(super) async fn event(sub: &mut Subscription, want: impl Fn(&Event) -> bool) -> Event {
     timeout(WAIT, async {
         loop {
             let event = sub.next_event().await.unwrap();
@@ -134,21 +134,21 @@ async fn event(sub: &mut Subscription, want: impl Fn(&Event) -> bool) -> Event {
     .expect("expected subscription event")
 }
 
-async fn status(client: &mut Client) -> Status {
+pub(super) async fn status(client: &mut Client) -> Status {
     let Response::Status { status } = client.request(Request::Status).await.unwrap() else {
         panic!("expected status")
     };
     status
 }
 
-async fn ok(client: &mut Client, request: Request) {
+pub(super) async fn ok(client: &mut Client, request: Request) {
     assert!(matches!(
         client.request(request).await.unwrap(),
         Response::Ok
     ));
 }
 
-async fn rejected(client: &mut Client, request: Request, code: ErrorCode) {
+pub(super) async fn rejected(client: &mut Client, request: Request, code: ErrorCode) {
     match client.request(request).await {
         Err(ClientError::Rejected(f)) => assert_eq!(f.code, code, "{f}"),
         _ => panic!("expected {code:?} rejection"),

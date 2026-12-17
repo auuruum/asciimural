@@ -7,7 +7,7 @@ use asciimural_platform::{Button, Key};
 use asciimural_render_cpu::{Canvas, PixelFormat, Renderer};
 use std::{fs, path::Path};
 
-fn fixture(dir: &Path, name: &str, frame: &str, input: Vec<Input>) -> String {
+pub(super) fn fixture(dir: &Path, name: &str, frame: &str, input: Vec<Input>) -> String {
     let path = dir.join(format!("{name}.asc"));
     let wasm = wat::parse_str(format!(
         r#"(module
@@ -100,7 +100,7 @@ fn with_screens(dir: &Path, config: Config, ids: std::ops::RangeInclusive<Screen
     daemon
 }
 
-const COUNT_FRAMES: &str = "
+pub(super) const COUNT_FRAMES: &str = "
     (global.set $red (i32.add (global.get $red) (i32.const 1)))
     (i32.store8 (i32.const 1032) (global.get $red))";
 
@@ -173,7 +173,7 @@ fn crash_timeout_and_memory_limit_only_replace_the_failed_screen() {
     assert_ne!(first, second, "the healthy screen kept drawing");
 }
 
-fn toml_path(path: &str) -> String {
+pub(super) fn toml_path(path: &str) -> String {
     // Use double-quoted paths, escaping Windows separators.
     format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
 }

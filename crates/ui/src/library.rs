@@ -37,7 +37,8 @@ fn hero(app: &mut App, ui: &mut Ui, width: f32) {
         pos2(outer.right() - PAD, outer.bottom()),
     );
     ui.painter().rect_filled(rect, 10, theme::WELL);
-    let Some(entry) = app.selected.as_deref().and_then(|s| app.entry(s)).cloned() else {
+    let selected = app.selected.clone().unwrap_or_default();
+    let Some(entry) = app.entry(&selected).cloned() else {
         let g = widgets::galley(
             ui,
             "Loading wallpapers",
@@ -48,8 +49,8 @@ fn hero(app: &mut App, ui: &mut Ui, width: f32) {
         widgets::paint(ui.painter(), rect.center(), Align2::CENTER_CENTER, g);
         return;
     };
-    let look = app.gallery_look(&entry.spec, HERO_FONT);
-    let params = entry.params(&app.remote.config);
+    let look = app.gallery_look(&selected, HERO_FONT);
+    let params = entry.params_as(&app.remote.config, &selected);
     app.previews.show(
         ui,
         "hero",
@@ -64,7 +65,7 @@ fn hero(app: &mut App, ui: &mut Ui, width: f32) {
     );
 
     // Text and buttons sit on a black scrim at the bottom.
-    let screens = app.screens_showing(&entry.spec);
+    let screens = app.screens_showing(&selected);
     let over = if screens.is_empty() {
         "NOT ON ANY SCREEN".to_owned()
     } else {
@@ -144,13 +145,13 @@ fn hero(app: &mut App, ui: &mut Ui, width: f32) {
         .inner;
     if set {
         app.remote.send(Command::Request(Request::Set {
-            wallpaper: entry.spec.clone(),
+            wallpaper: selected.clone(),
             screen: None,
             checked: None,
         }));
     }
     if customize {
-        app.open_customize(&entry.spec, None);
+        app.open_customize(&selected, None);
     }
 }
 
