@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asciimural_render_cpu::{Font, Renderer};
-use asciimural_shader::{AdapterChoice, DrawError, Retry, Runner, SharedDevice};
+use asciimural_shader::{AdapterChoice, DrawError, GpuRequest, Retry, Runner, SharedDevice};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_dispatch2, delegate_registry,
@@ -67,8 +67,8 @@ use crate::auto::{Cost, GPU_IDLE};
 use crate::failure::Failure;
 use crate::hyprland::{self, Hyprland};
 use crate::{
-    ActiveRenderer, Area, Button, Drawn, Error, Host, MouseMode, NotSupported, Picture,
-    PointerEvent, RendererMode, Screen, ScreenId, Waker, process, spent,
+    ActiveRenderer, Area, Button, Drawn, Error, GpuPreference, Host, MouseMode, NotSupported,
+    Picture, PointerEvent, RendererMode, Screen, ScreenGpu, ScreenId, Waker, process, spent,
 };
 
 /// The layer-shell namespace, visible in `hyprctl layers`.
@@ -195,6 +195,7 @@ fn run(conn: Connection, host: Box<dyn Host>) -> Result<(), Error> {
         waker: waker.clone(),
         views: Vec::new(),
         gpu: None,
+        preference: GpuPreference::Auto,
         cpu: None,
         software: SharedDevice::new(AdapterChoice::Software),
         next_id: 1,
@@ -305,8 +306,11 @@ struct View {
     runner: Runner,
     /// The last frame was a shader run on the software adapter.
     software: bool,
-    /// The GPU failed here with `renderer = "auto"`: stay on the CPU.
-    no_gpu: bool,
+    /// Why the GPU can't be used here: stay on the CPU until a setting
+    /// changes.
+    no_gpu: Option<String>,
+    /// What [`Host::gpu_changed`] was last told.
+    reported_gpu: ScreenGpu,
     surface_retry: Retry,
     device_retry: Retry,
 }
@@ -363,6 +367,8 @@ struct State {
     waker: Waker,
     views: Vec<View>,
     gpu: Option<gpu::Gpu>,
+    /// The GPU setting last applied, which chose `gpu`.
+    preference: GpuPreference,
     cpu: Option<Renderer>,
     /// The software adapter for shaders drawn on the CPU.
     software: SharedDevice,
@@ -389,29 +395,50 @@ impl State {
             .position(|v| v.layer.wl_surface() == surface)
     }
 
+    /// Applies changed renderer and GPU settings and wallpaper kinds.
     fn update_renderer(&mut self) -> Result<(), Error> {
+        let preferred = *self.host.gpu_preference() != self.preference;
+        if preferred {
+            self.preference = self.host.gpu_preference().clone();
+            log::info!("GPU setting is now {}", self.preference);
+        }
         for v in &mut self.views {
             let mode = self.host.renderer_mode(v.id);
-            // The wallpaper can change without changing the renderer setting.
-            let promote = mode == RendererMode::Auto
-                && matches!(v.paint, Paint::Cpu)
+            // The wallpaper can change without changing the renderer
+            // setting. With `gpu`, a screen is only on the CPU to explain a
+            // failure: a newly chosen shader tries the GPU again.
+            let promote = matches!(v.paint, Paint::Cpu)
                 && self.host.shows_shader(v.id)
-                && !v.no_gpu;
-            if mode != v.mode || promote {
-                if mode != v.mode {
-                    v.no_gpu = false;
+                && match mode {
+                    RendererMode::Auto => v.no_gpu.is_none(),
+                    RendererMode::Gpu => true,
+                    RendererMode::Cpu => false,
+                };
+            // Only screens that use a GPU, or want one, care which.
+            let reopen = preferred
+                && mode != RendererMode::Cpu
+                && (!matches!(v.paint, Paint::Cpu) || v.no_gpu.is_some());
+            if mode != v.mode || promote || reopen {
+                if mode != v.mode || preferred || mode == RendererMode::Gpu {
+                    v.no_gpu = None;
                     v.surface_retry.reset();
                     v.device_retry.reset();
                 }
-                log::info!("{}: renderer setting is now {mode}", v.name);
+                if mode != v.mode {
+                    log::info!("{}: renderer setting is now {mode}", v.name);
+                }
                 v.mode = mode;
                 v.paint = Paint::Pending;
                 v.retry_at = None;
                 v.frame_pending = None;
                 v.runner.reset();
-                self.host.renderer_changed(v.id, None);
+                renderer_changed(&mut *self.host, v, None, None);
                 self.host.redraw(v.id);
             }
+        }
+        if preferred {
+            // No screen draws on it any more.
+            self.gpu = None;
         }
         if let Some(Err(e)) = self.gpu.as_ref().map(gpu::Gpu::check) {
             self.device_lost(&e)?;
@@ -457,7 +484,7 @@ impl State {
         v.paint = Paint::Pending;
         v.retry_at = Some(at);
         v.frame_pending = None;
-        self.host.renderer_changed(v.id, None);
+        renderer_changed(&mut *self.host, v, None, None);
         self.host.redraw(v.id);
     }
 
@@ -494,21 +521,32 @@ impl State {
     fn gpu_failed(&mut self, i: usize, error: &str) -> Result<(), Error> {
         let v = &mut self.views[i];
         if v.mode == RendererMode::Gpu {
-            return Err(Error::Failed(format!(
-                "{}: GPU renderer required: {error}",
+            if self.preference == GpuPreference::Auto {
+                return Err(Error::Failed(format!(
+                    "{}: GPU renderer required: {error}",
+                    v.name
+                )));
+            }
+            // Only the chosen GPU is ruled out, and Settings needs a
+            // running daemon to choose another: say so on the screen.
+            log::error!("{}: the chosen GPU can't be used: {error}", v.name);
+            let message = format!(
+                "The GPU renderer can't draw on this display: {error}. \
+                 Choose another GPU, or CPU or Auto in the renderer setting."
+            );
+            self.host.wallpaper_failed(v.id, &message);
+        } else {
+            log::warn!(
+                "{}: GPU renderer failed ({error}); using CPU renderer",
                 v.name
-            )));
+            );
         }
-        log::warn!(
-            "{}: GPU renderer failed ({error}); using CPU renderer",
-            v.name
-        );
-        v.no_gpu = true;
+        v.no_gpu = Some(error.to_owned());
         v.device_retry.recovered();
         v.paint = Paint::Cpu;
         v.retry_at = None;
         v.frame_pending = None;
-        self.host.renderer_changed(v.id, Some(ActiveRenderer::Cpu));
+        renderer_changed(&mut *self.host, v, Some(ActiveRenderer::Cpu), None);
         self.host.redraw(v.id);
         Ok(())
     }
@@ -543,7 +581,7 @@ impl State {
         v.paint = Paint::Pending;
         v.frame_pending = None;
         v.retry_at = None;
-        self.host.renderer_changed(v.id, None);
+        renderer_changed(&mut *self.host, v, None, None);
         self.host.redraw(v.id);
         None
     }
@@ -553,14 +591,23 @@ impl State {
         let surface = if let Some(gpu) = &self.gpu {
             gpu.surface(&self.conn, &v.layer)?
         } else {
-            let (gpu, surface) = gpu::Gpu::new(&self.conn, &v.layer, &self.waker)?;
+            let request = GpuRequest {
+                preference: self.preference.clone(),
+                compute: self.host.shows_shader(v.id),
+            };
+            let (gpu, surface) = gpu::Gpu::new(&self.conn, &v.layer, &self.waker, &request)?;
             self.gpu = Some(gpu);
             surface
         };
         v.paint = Paint::Gpu(Box::new(surface));
         v.shm = None;
         log::info!("{}: using GPU renderer", v.name);
-        self.host.renderer_changed(v.id, Some(ActiveRenderer::Gpu));
+        renderer_changed(
+            &mut *self.host,
+            v,
+            Some(ActiveRenderer::Gpu),
+            self.gpu.as_ref(),
+        );
         Ok(())
     }
 
@@ -572,14 +619,16 @@ impl State {
             // move there when drawing them on the CPU gets expensive.
             let gpu = match v.mode {
                 RendererMode::Gpu => true,
-                RendererMode::Auto => (v.want_gpu || self.host.shows_shader(v.id)) && !v.no_gpu,
+                RendererMode::Auto => {
+                    (v.want_gpu || self.host.shows_shader(v.id)) && v.no_gpu.is_none()
+                }
                 RendererMode::Cpu => false,
             };
             if !gpu {
                 log::info!("{}: using CPU renderer", v.name);
                 v.paint = Paint::Cpu;
                 v.cost.reset();
-                self.host.renderer_changed(v.id, Some(ActiveRenderer::Cpu));
+                renderer_changed(&mut *self.host, v, Some(ActiveRenderer::Cpu), None);
             } else if let Err(e) = self.start_gpu(i) {
                 if let Some(Err(lost)) = self.gpu.as_ref().map(gpu::Gpu::check) {
                     self.device_lost(&lost)?;
@@ -737,7 +786,7 @@ impl State {
         let shown = buffers
             .show(cpu, picture, &frame.placement, frame.background, &surface)
             .map_err(error)?;
-        if v.mode == RendererMode::Auto && !v.no_gpu && !v.software {
+        if v.mode == RendererMode::Auto && v.no_gpu.is_none() && !v.software {
             v.measure(started, now);
         }
         if shown {
@@ -883,6 +932,26 @@ impl State {
             }
         }
     }
+}
+
+/// Tells the host how screen `v` is presented now: first which GPU does it,
+/// or why none can.
+fn renderer_changed(
+    host: &mut dyn Host,
+    v: &mut View,
+    renderer: Option<ActiveRenderer>,
+    gpu: Option<&gpu::Gpu>,
+) {
+    let now = match (gpu, &v.no_gpu) {
+        (Some(gpu), _) => ScreenGpu::Used(gpu.adapter_name()),
+        (None, Some(error)) => ScreenGpu::Unavailable(error.clone()),
+        (None, None) => ScreenGpu::Unused,
+    };
+    if now != v.reported_gpu {
+        v.reported_gpu = now.clone();
+        host.gpu_changed(v.id, now);
+    }
+    host.renderer_changed(v.id, renderer);
 }
 
 fn set_input_region(compositor: &CompositorState, v: &View, mode: MouseMode) {
@@ -1049,7 +1118,8 @@ impl OutputHandler for State {
             mode: self.host.renderer_mode(id),
             runner: Runner::new(),
             software: false,
-            no_gpu: false,
+            no_gpu: None,
+            reported_gpu: ScreenGpu::Unused,
             surface_retry: Retry::surface(),
             device_retry: Retry::device(),
         };

@@ -11,6 +11,7 @@ use crate::theme::{self, Weight};
 use crate::widgets::{self, ButtonKind, SEGMENTS_SETTINGS};
 
 mod diagnostics;
+mod gpu;
 mod resources;
 
 pub(crate) use diagnostics::Diagnostics;
@@ -22,6 +23,8 @@ enum Control {
     Switch(bool),
     Segments(&'static [&'static str], Option<usize>),
     Path(String),
+    /// Opens a choice list under its row.
+    Choices(gpu::Choices),
 }
 
 struct Row {
@@ -151,12 +154,15 @@ fn column(app: &mut App, ui: &mut Ui) {
         ),
         (
             "Rendering",
-            vec![Row {
-                label: "Renderer",
-                hint: renderer_hint.into(),
-                control: Control::Segments(&["Auto", "GPU", "CPU"], Some(renderer)),
-                enabled: editable,
-            }],
+            vec![
+                Row {
+                    label: "Renderer",
+                    hint: renderer_hint.into(),
+                    control: Control::Segments(&["Auto", "GPU", "CPU"], Some(renderer)),
+                    enabled: editable,
+                },
+                gpu::row(app, editable),
+            ],
         ),
         (
             "Mouse \u{b7} Keyboard",
@@ -254,6 +260,11 @@ fn card(ui: &mut Ui, rows: &[Row], accent: egui::Color32) -> Option<Picked> {
                     if let Some(p) = row_ui(ui, row, accent) {
                         picked = Some(p);
                     }
+                    if let Control::Choices(choices) = &row.control
+                        && let Some(i) = choices.under(ui, row)
+                    {
+                        picked = Some((row.label, Some(i)));
+                    }
                 },
             );
         });
@@ -320,6 +331,11 @@ fn row_ui(ui: &mut Ui, row: &Row, accent: egui::Color32) -> Option<Picked> {
                 .x
                 + 12.0
                 + 120.0
+        }
+        Control::Choices(c) => {
+            let font = theme::inter(13.0, Weight::Medium);
+            let g = widgets::galley(ui, &c.title(), font, theme::TEXT, 0.0);
+            g.size().x + 36.0
         }
         Control::Switch(_) => 44.0,
     };
@@ -418,6 +434,15 @@ fn row_ui(ui: &mut Ui, row: &Row, accent: egui::Color32) -> Option<Picked> {
                     }
                     out
                 }
+                Control::Choices(c) => {
+                    let title = c.title();
+                    let r = widgets::button(ui, &title, ButtonKind::Ghost, 34.0, 0.0, row.enabled);
+                    r.widget_info(|| {
+                        let label = format!("{}: {}", row.label, c.current());
+                        egui::WidgetInfo::labeled(egui::Role::Button, row.enabled, label)
+                    });
+                    r.clicked().then_some((row.label, None))
+                }
                 Control::Switch(_) => None,
             },
         )
@@ -436,6 +461,17 @@ fn change(app: &mut App, label: &str, value: Option<usize>) {
         ("Frame rate cap", Some(i)) => Edit::FpsCap(FPS_CAPS[i]),
         ("Renderer", Some(i)) => {
             Edit::Renderer([RendererMode::Auto, RendererMode::Gpu, RendererMode::Cpu][i])
+        }
+        ("GPU", None) => {
+            app.gpu_open = !app.gpu_open;
+            return;
+        }
+        ("GPU", Some(i)) => {
+            app.gpu_open = false;
+            let Some(gpu) = gpu::Choices::of(app).pick(i) else {
+                return;
+            };
+            Edit::Gpu(gpu)
         }
         ("Mouse reacts", Some(i)) => {
             Edit::Mouse([MouseMode::Desktop, MouseMode::Everywhere, MouseMode::Off][i])

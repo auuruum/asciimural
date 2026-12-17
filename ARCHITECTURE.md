@@ -83,7 +83,9 @@ The daemon implements `asciimural_platform::Host`, and the backend calls it:
   scenes or apply a runtime flag. IPC accept, reads, writes, library scans,
   and settings/scene preparation do not run on the compositor thread.
 
-The backend follows the daemon's `renderer` setting. In `auto`, a shader starts on the GPU; other art
+The backend follows the daemon's `renderer` setting, and `gpu_preference` for
+which GPU that is; `gpu_changed` reports the one in use or why there is none
+(ADR 0032). In `auto`, a shader starts on the GPU; other art
 starts on the CPU and moves to the GPU only when CPU drawing gets expensive,
 then back after 30 idle seconds (ADR 0021). A GPU surface failure switches
 that output to the CPU; device failure switches every output using that

@@ -9,6 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use asciimural_render_gpu::Renderer;
+use asciimural_shader::{GpuRequest, Kinds, Offer, OpenError, explain, has_compute};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
@@ -16,9 +17,9 @@ use wgpu::PresentMode;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
-use super::{Api, Failure, Graphics, Kept, Lost, NativeWindow, Shown};
+use super::{Api, Failure, Graphics, Kept, Lost, NO_HARDWARE, NativeWindow, Shown};
 use crate::gpu::{Surface, adapter_name, surface_config};
-use crate::{Adapters, Frame, ScreenId, Waker};
+use crate::{Adapters, Frame, GpuPreference, ScreenId, Waker};
 
 /// The Host loop paces each screen at its own refresh rate. A mailbox
 /// swapchain never blocks one screen on another's vblank; DXGI presents it
@@ -42,9 +43,17 @@ struct Device {
     adapter: wgpu::Adapter,
     name: String,
     renderer: Renderer,
+    /// The preference that chose this adapter. Under another one, the
+    /// adapters have to be compared again.
+    preference: GpuPreference,
 }
 
 impl Device {
+    /// Whether this is still the right adapter for `request`.
+    fn serves(&self, request: &GpuRequest) -> bool {
+        self.preference == request.preference && (!request.compute || has_compute(&self.adapter))
+    }
+
     /// Why the device is lost, if it is. wgpu notices this only when it
     /// submits or presents something, so ask the driver too.
     fn check(&self) -> Result<(), String> {
@@ -79,7 +88,9 @@ pub(in crate::windows) struct Hardware {
     /// The adapter `next_api` found, for the `open` that follows: listing
     /// adapters again would wake a sleeping discrete GPU a second time.
     /// Never a discrete GPU, which holding on to could keep awake.
-    found: Option<(Api, wgpu::Adapter)>,
+    found: Option<(Api, GpuRequest, wgpu::Adapter)>,
+    /// The kinds of GPU the APIs listed.
+    kinds: Kinds,
 }
 
 impl Hardware {
@@ -91,6 +102,7 @@ impl Hardware {
             next_device: 0,
             screens: BTreeMap::new(),
             found: None,
+            kinds: Kinds::default(),
         }
     }
 
@@ -109,24 +121,137 @@ impl Hardware {
         Some(instance.clone())
     }
 
-    /// Hardware adapters for `api`, low-power first: a wallpaper is light
-    /// work. WARP and other software adapters never qualify. wgpu opens
-    /// every adapter briefly to read its limits, even a discrete GPU that
-    /// isn't used in the end.
-    fn hardware(&mut self, api: Api) -> Vec<wgpu::Adapter> {
-        let Some(instance) = self.instance(api) else {
-            return Vec::new();
+    /// The adapters of `api` that `request` allows and that can present to
+    /// `surface` (if there is one already), best first. WARP and other
+    /// software adapters never qualify. wgpu opens every adapter briefly to
+    /// read its limits, even a discrete GPU that isn't used in the end.
+    fn hardware(
+        &mut self,
+        api: Api,
+        request: &GpuRequest,
+        surface: Option<&wgpu::Surface<'_>>,
+    ) -> Result<Vec<wgpu::Adapter>, OpenError> {
+        if api == Api::Dx12 {
+            // The first API asked: a GPU may have been removed.
+            self.kinds = Kinds::default();
+        }
+        let adapters = match self.instance(api) {
+            Some(instance) => pollster::block_on(instance.enumerate_adapters(api.backends())),
+            None => Vec::new(),
         };
-        let mut adapters: Vec<_> = pollster::block_on(instance.enumerate_adapters(api.backends()))
-            .into_iter()
-            .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+        let offers: Vec<_> = adapters
+            .iter()
+            .map(|a| Offer {
+                info: a.get_info(),
+                compute: has_compute(a),
+                presents: surface.is_none_or(|s| a.is_surface_supported(s)),
+            })
             .collect();
-        adapters.sort_by_key(|a| match a.get_info().device_type {
-            wgpu::DeviceType::IntegratedGpu => 0,
-            wgpu::DeviceType::DiscreteGpu => 1,
-            _ => 2,
-        });
-        adapters
+        let order = self.kinds.choose(&offers, request)?;
+        Ok(order.into_iter().map(|i| adapters[i].clone()).collect())
+    }
+
+    /// Opens a swapchain on `window`: on an open device that serves
+    /// `request`, else on the best adapter for it.
+    fn attach(
+        &mut self,
+        id: ScreenId,
+        api: Api,
+        request: &GpuRequest,
+        window: NativeWindow,
+    ) -> Result<(u32, Surface), String> {
+        let found = self
+            .found
+            .take()
+            .filter(|(a, r, _)| *a == api && r == request)
+            .map(|f| f.2);
+        for (&key, device) in &self.devices {
+            if device.api == api
+                && device.serves(request)
+                && let Some(surface) = share(device, window)?
+            {
+                log::info!("screen {id}: sharing {}", device.name);
+                return Ok((key, surface));
+            }
+        }
+        let instance = self
+            .instance(api)
+            .ok_or_else(|| format!("WGPU_BACKEND excludes {}", api.name()))?;
+        let surface = create_surface(&instance, window)?;
+        let mut failed: Option<(wgpu::Adapter, String)> = None;
+        // List the other adapters only if the one found earlier fails.
+        if let Some(adapter) = found.filter(|a| a.is_surface_supported(&surface)) {
+            match self.start(api, &instance, &adapter, &surface, request) {
+                Ok((key, config)) => return Ok((key, Surface::new(surface, config))),
+                Err(e) => failed = Some((adapter, e)),
+            }
+        }
+        let adapters = match self.hardware(api, request, Some(&surface)) {
+            Ok(adapters) => adapters,
+            Err(e) => return Err(failed.map_or_else(|| e.to_string(), |(_, e)| e)),
+        };
+        let refused = failed.as_ref().map(|(adapter, _)| adapter.clone());
+        let mut error = failed.map(|(_, e)| e);
+        for adapter in adapters {
+            if refused.as_ref().is_some_and(|a| same_adapter(a, &adapter)) {
+                continue;
+            }
+            // Another preference chose this adapter before. DirectX has only
+            // one device per adapter, so never open a second one.
+            if let Some((&key, device)) = self
+                .devices
+                .iter_mut()
+                .find(|(_, d)| same_adapter(&d.adapter, &adapter))
+            {
+                if let Some(surface) = share(device, window)? {
+                    device.preference = request.preference.clone();
+                    log::info!("screen {id}: sharing {}", device.name);
+                    return Ok((key, surface));
+                }
+                continue;
+            }
+            match self.start(api, &instance, &adapter, &surface, request) {
+                Ok((key, config)) => return Ok((key, Surface::new(surface, config))),
+                Err(e) => error = Some(e),
+            }
+        }
+        Err(error.unwrap_or_else(|| {
+            format!(
+                "no {} hardware adapter can present on this display",
+                api.name()
+            )
+        }))
+    }
+
+    /// Opens a device on `adapter`, configured for `surface`.
+    fn start(
+        &mut self,
+        api: Api,
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        surface: &wgpu::Surface<'_>,
+        request: &GpuRequest,
+    ) -> Result<(u32, wgpu::SurfaceConfiguration), String> {
+        let name = adapter_name(adapter);
+        let wake = self.wake.clone();
+        let (config, renderer) = surface_config(surface, adapter, PRESENT)
+            .and_then(|config| Ok((config, Renderer::new(adapter, move || wake.wake())?)))
+            .map_err(|e| format!("{name}: {e}"))?;
+        log::info!("GPU device: {name}");
+        let key = self.next_device;
+        self.next_device += 1;
+        self.devices.insert(
+            key,
+            Device {
+                api,
+                instance: instance.clone(),
+                adapter: adapter.clone(),
+                name,
+                renderer,
+                preference: request.preference.clone(),
+            },
+        );
+        Ok((key, config))
     }
 
     /// Closes devices no screen uses, then instances without devices.
@@ -144,6 +269,17 @@ impl Hardware {
             devices.values().any(|d| d.api == *api) || found.as_ref().is_some_and(|f| f.0 == *api)
         });
     }
+}
+
+/// A swapchain of an open device on `window`, if its adapter can present
+/// there.
+fn share(device: &Device, window: NativeWindow) -> Result<Option<Surface>, String> {
+    let surface = create_surface(&device.instance, window)?;
+    if !device.adapter.is_surface_supported(&surface) {
+        return Ok(None);
+    }
+    let config = surface_config(&surface, &device.adapter, PRESENT)?;
+    Ok(Some(Surface::new(surface, config)))
 }
 
 fn kept(surface: &Surface) -> Option<Kept> {
@@ -194,101 +330,57 @@ fn create_surface(
 }
 
 impl Graphics for Hardware {
-    fn next_api(&mut self, tried: &[Api]) -> Option<Api> {
-        let api = [Api::Dx12, Api::Vulkan].into_iter().find(|&api| {
+    fn next_api(&mut self, request: &GpuRequest, tried: &[Api]) -> Result<Api, String> {
+        let mut errors = Vec::new();
+        let mut next = None;
+        for api in [Api::Dx12, Api::Vulkan] {
             if tried.contains(&api) {
-                return false;
+                continue;
             }
-            if self.devices.values().any(|d| d.api == api)
-                || self.found.as_ref().is_some_and(|f| f.0 == api)
+            let mut open = self.devices.values();
+            if open.any(|d| d.api == api && d.serves(request))
+                || (self.found.as_ref()).is_some_and(|(a, r, _)| *a == api && r == request)
             {
-                return true;
+                next = Some(api);
+                break;
             }
-            let Some(adapter) = self.hardware(api).into_iter().next() else {
-                return false;
-            };
-            if adapter.get_info().device_type != wgpu::DeviceType::DiscreteGpu {
-                self.found = Some((api, adapter));
+            match self.hardware(api, request, None) {
+                Ok(adapters) => {
+                    self.found = None;
+                    if let Some(best) = adapters.into_iter().next() {
+                        let mut open = self.devices.values_mut();
+                        if let Some(device) = open.find(|d| same_adapter(&d.adapter, &best)) {
+                            // Chosen again under another preference.
+                            device.preference = request.preference.clone();
+                        } else if best.get_info().device_type != wgpu::DeviceType::DiscreteGpu {
+                            self.found = Some((api, request.clone(), best));
+                        }
+                    }
+                    next = Some(api);
+                    break;
+                }
+                Err(e) => errors.push((api.name(), e)),
             }
-            true
-        });
+        }
         self.drop_idle();
-        api
+        next.ok_or_else(|| {
+            if errors.iter().all(|(_, e)| *e == OpenError::NoHardware) {
+                NO_HARDWARE.into()
+            } else {
+                explain(&errors)
+            }
+        })
     }
 
-    fn open(&mut self, id: ScreenId, api: Api, window: NativeWindow) -> Result<(), Failure> {
+    fn open(
+        &mut self,
+        id: ScreenId,
+        api: Api,
+        request: &GpuRequest,
+        window: NativeWindow,
+    ) -> Result<(), Failure> {
         exists(window)?;
-        let instance = self
-            .instance(api)
-            .ok_or_else(|| Failure::Device(format!("WGPU_BACKEND excludes {}", api.name())))?;
-        let found = self.found.take().filter(|f| f.0 == api).map(|f| f.1);
-        let result = (|| {
-            // Share an open device when its adapter can present here.
-            for (&key, device) in self.devices.iter().filter(|(_, d)| d.api == api) {
-                let surface = create_surface(&device.instance, window)?;
-                if device.adapter.is_surface_supported(&surface) {
-                    let config = surface_config(&surface, &device.adapter, PRESENT)?;
-                    log::info!("screen {id}: sharing {}", device.name);
-                    return Ok((key, Surface::new(surface, config)));
-                }
-            }
-            let surface = create_surface(&instance, window)?;
-            let mut error = format!(
-                "no {} hardware adapter can present on this display",
-                api.name()
-            );
-            let mut refused = Vec::new();
-            // List the other adapters only if the one found earlier fails.
-            let mut listed = found.is_none();
-            let mut adapters = match found {
-                Some(adapter) => vec![adapter],
-                None => self.hardware(api),
-            }
-            .into_iter();
-            loop {
-                let Some(adapter) = adapters.next() else {
-                    if std::mem::replace(&mut listed, true) {
-                        break;
-                    }
-                    adapters = self.hardware(api).into_iter();
-                    continue;
-                };
-                let mut opened = self.devices.values().map(|d| &d.adapter);
-                if opened.any(|a| same_adapter(a, &adapter))
-                    || refused.iter().any(|a| same_adapter(a, &adapter))
-                    || !adapter.is_surface_supported(&surface)
-                {
-                    continue;
-                }
-                let wake = self.wake.clone();
-                let opened = surface_config(&surface, &adapter, PRESENT)
-                    .and_then(|config| Ok((config, Renderer::new(&adapter, move || wake.wake())?)));
-                match opened {
-                    Ok((config, renderer)) => {
-                        let name = adapter_name(&adapter);
-                        log::info!("GPU device: {name}");
-                        let key = self.next_device;
-                        self.next_device += 1;
-                        self.devices.insert(
-                            key,
-                            Device {
-                                api,
-                                instance: instance.clone(),
-                                adapter,
-                                name,
-                                renderer,
-                            },
-                        );
-                        return Ok((key, Surface::new(surface, config)));
-                    }
-                    Err(e) => {
-                        error = format!("{}: {e}", adapter_name(&adapter));
-                        refused.push(adapter);
-                    }
-                }
-            }
-            Err(error)
-        })();
+        let result = self.attach(id, api, request, window);
         match result {
             Ok((device, surface)) => {
                 let screen = Screen {
@@ -402,6 +494,11 @@ impl Graphics for Hardware {
         screens
     }
 
+    fn adapter(&self, id: ScreenId) -> Option<String> {
+        let device = self.screens.get(&id)?.device;
+        Some(self.devices.get(&device)?.name.clone())
+    }
+
     fn adapters(&self) -> Adapters {
         let names: Vec<_> = self.devices.values().map(|d| d.name.as_str()).collect();
         Adapters {
@@ -443,6 +540,13 @@ mod tests {
         GPU.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn any() -> GpuRequest {
+        GpuRequest {
+            compute: true,
+            ..GpuRequest::default()
+        }
+    }
+
     /// Two screens share one device. It closes with the last of them, and
     /// a closed screen hands back the picture it showed.
     #[test]
@@ -456,18 +560,18 @@ mod tests {
             placement,
             background: Rgb::BLACK,
         };
-        let Some(api) = hardware.next_api(&[]) else {
+        let Ok(api) = hardware.next_api(&any(), &[]) else {
             eprintln!("shared device: skipped, no DirectX 12 or Vulkan hardware");
             return;
         };
         let windows = [1, 2].map(|id| (id, Hidden::new(api.window())));
         for (id, window) in &windows {
-            assert_eq!(hardware.next_api(&[]), Some(api));
+            assert_eq!(hardware.next_api(&any(), &[]), Ok(api));
             let native = NativeWindow {
                 hwnd: window.0 as usize,
                 kind: api.window(),
             };
-            if let Err(e) = hardware.open(*id, api, native) {
+            if let Err(e) = hardware.open(*id, api, &any(), native) {
                 eprintln!("shared device: skipped, {e:?}");
                 return;
             }
@@ -488,6 +592,44 @@ mod tests {
         assert!(hardware.instances.is_empty());
     }
 
+    /// Choosing the GPU in use by name keeps its device, and a name that
+    /// doesn't exist is refused without touching it.
+    #[test]
+    fn hardware_is_shared_by_name_and_a_missing_one_is_explained() {
+        let _gpu = exclusive();
+        let mut hardware = Hardware::new(Waker::new(|| {}));
+        let Ok(api) = hardware.next_api(&any(), &[]) else {
+            eprintln!("named device: skipped, no DirectX 12 or Vulkan hardware");
+            return;
+        };
+        let windows = [1, 2].map(|_| Hidden::new(api.window()));
+        let native = |window: &Hidden| NativeWindow {
+            hwnd: window.0 as usize,
+            kind: api.window(),
+        };
+        if let Err(e) = hardware.open(1, api, &any(), native(&windows[0])) {
+            eprintln!("named device: skipped, {e:?}");
+            return;
+        }
+        let name = hardware.devices[&0].adapter.get_info().name;
+        let named = |name: &str| GpuRequest {
+            preference: GpuPreference::Named(name.into()),
+            compute: true,
+        };
+        let e = hardware.next_api(&named("No such GPU"), &[]).unwrap_err();
+        assert!(e.contains("\"No such GPU\" was not found"), "{e}");
+        assert!(e.contains(&name), "{e}");
+        assert_eq!(hardware.next_api(&named(&name), &[]), Ok(api));
+        hardware
+            .open(2, api, &named(&name), native(&windows[1]))
+            .unwrap();
+        assert_eq!(hardware.devices.len(), 1);
+        assert_eq!(hardware.adapter(1), hardware.adapter(2));
+        hardware.close(1);
+        hardware.close(2);
+        assert!(hardware.instances.is_empty());
+    }
+
     /// A destroyed window fails alone: before it has a swapchain, while it
     /// presents, and without taking the shared device with it.
     #[test]
@@ -500,7 +642,7 @@ mod tests {
             placement: Placement::for_art(2, 1, 64, 48, Font::bundled().cell_metrics(), Fit::Fit),
             background: Rgb::BLACK,
         };
-        let Some(api) = hardware.next_api(&[]) else {
+        let Ok(api) = hardware.next_api(&any(), &[]) else {
             eprintln!("destroyed window: skipped, no DirectX 12 or Vulkan hardware");
             return;
         };
@@ -510,7 +652,7 @@ mod tests {
             kind: api.window(),
         };
         for (id, window) in [(1, &first), (2, &second)] {
-            if let Err(e) = hardware.open(id, api, native(window)) {
+            if let Err(e) = hardware.open(id, api, &any(), native(window)) {
                 eprintln!("destroyed window: skipped, {e:?}");
                 return;
             }
@@ -519,7 +661,7 @@ mod tests {
         assert_eq!(hardware.draw(1, &frame, (0, 48), true), Ok(Shown::Later));
         let window = native(&gone);
         drop(gone);
-        let opened = hardware.open(3, api, window);
+        let opened = hardware.open(3, api, &any(), window);
         assert!(matches!(opened, Err(Failure::Surface(_))), "{opened:?}");
         drop(second);
         let drawn = hardware.draw(2, &frame, (64, 48), true);
@@ -543,7 +685,7 @@ mod tests {
             placement,
             background: Rgb::BLACK,
         };
-        if hardware.next_api(&[]) != Some(Api::Dx12) {
+        if hardware.next_api(&any(), &[]) != Ok(Api::Dx12) {
             eprintln!("removed device: skipped, no DirectX 12 hardware");
             return;
         }
@@ -553,7 +695,7 @@ mod tests {
                 hwnd: window.0 as usize,
                 kind: Kind::Dxgi,
             };
-            hardware.open(1, Api::Dx12, native)
+            hardware.open(1, Api::Dx12, &any(), native)
         };
         if let Err(e) = open(&mut hardware, &windows[0]) {
             eprintln!("removed device: skipped, {e:?}");
@@ -581,7 +723,7 @@ mod tests {
         }
         assert_eq!(hardware.adapters(), Adapters::default());
         assert!(hardware.instances.is_empty());
-        assert_eq!(hardware.next_api(&[]), Some(Api::Dx12));
+        assert_eq!(hardware.next_api(&any(), &[]), Ok(Api::Dx12));
         open(&mut hardware, &windows[1]).unwrap();
         assert!(hardware.draw(1, &frame, (64, 48), true).is_ok());
         assert!(hardware.failures().is_empty());
@@ -672,14 +814,14 @@ mod tests {
         let covering = Placement::covering(12.0, 64, 48, Font::bundled().cell_metrics());
         let mut tried = Vec::new();
         let mut presented = Vec::new();
-        while let Some(api) = hardware.next_api(&tried) {
+        while let Ok(api) = hardware.next_api(&any(), &tried) {
             tried.push(api);
             let window = Hidden::new(api.window());
             let native = NativeWindow {
                 hwnd: window.0 as usize,
                 kind: api.window(),
             };
-            if let Err(e) = hardware.open(1, api, native) {
+            if let Err(e) = hardware.open(1, api, &any(), native) {
                 eprintln!("hardware presentation ({}): {e:?}", api.name());
                 continue;
             }

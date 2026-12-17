@@ -277,7 +277,8 @@ DirectX 12 (a flip-model child with no redirection surface) or, if DirectX
 12 can't present there, Vulkan (a layered child). A changed renderer setting
 always gets a fresh window; GDI is never used on a window that had a
 swapchain. One device per adapter serves every screen it can present to,
-low-power hardware first. Frames keep the CPU path's per-screen timer
+low-power hardware first unless the [`gpu` setting](#gpu-preference-40-native-verification-pending)
+says otherwise. Frames keep the CPU path's per-screen timer
 pacing with a mailbox swapchain when available; a static wallpaper presents
 once and then submits nothing, even after Explorer damage. If no hardware
 API can present, the screen shows an error wallpaper with the reason and
@@ -482,6 +483,47 @@ the graphics driver for every app.
 - [ ] Reset while the session is locked; it recovers after unlock.
 - [ ] Reset with shader previews visible in the app: they freeze for a
   moment, then play on.
+
+#### GPU preference (#40; native verification pending)
+
+The `gpu` setting chooses among hardware GPUs on every OS with the same code.
+Windows asks per screen and may use two GPUs; Wayland uses one device for
+all screens. macOS and X11 have no live GPU backend yet: there it applies to
+previews and `check`. See [ADR 0032](adr/0032-gpu-preference.md).
+
+Evidence so far, kept apart:
+
+- **Automated, every OS:** the policy on made-up hybrid, single and missing
+  adapters, adapters that can't present or compute, and APIs that see
+  different GPUs (`asciimural-shader`). Host-loop tests with a fake device:
+  a changed setting during playback and while paused, a GPU that disappears,
+  one screen that can't use it, and no lookup for screens on the CPU
+  (`tests::preference`). Settings states are offscreen snapshots.
+- **Native, unverified:** `hardware_is_shared_by_name_and_a_missing_one_is_explained`
+  needs Windows with a GPU and only compiles so far.
+- **Real desktop, Linux only:** on Hyprland with one NVIDIA GPU and three
+  screens, every kind of value was applied while a shader played. A name that
+  doesn't exist moved `auto` to lavapipe and showed the error wallpaper with
+  `gpu`; the daemon kept running and the next valid choice recovered.
+- **Not covered by any run:** a real computer with two GPUs, on any OS.
+
+On a hybrid computer, with a shader playing and
+`RUST_LOG=asciimural_platform=info`. No screenshots.
+
+- [ ] Windows 10, Windows 11 and Linux (Wayland): choose each entry of
+  Settings → Rendering → GPU. `asciimural status` names the expected GPU for
+  each screen, and playback goes on within a second.
+- [ ] Power saving on battery: the discrete GPU sleeps again after the
+  switch and stays asleep while the shader plays. Light wallpapers never
+  wake it with any choice.
+- [ ] A screen wired to the discrete GPU next to the laptop's own: both play
+  with every choice, or say why not.
+- [ ] External GPU: choose it by name and unplug it. With `auto` the shader
+  goes on in software and Settings gives the reason; with `gpu` the screen
+  shows it. The daemon keeps running. Plug it in and choose it again.
+- [ ] macOS with two GPUs (Intel): previews and `check` run on the chosen
+  one. On Apple silicon every power choice uses the only GPU.
+- [ ] With the app open, the previews move to the chosen GPU.
 
 #### Lock, sleep and display power (#28; native verification pending)
 

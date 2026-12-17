@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use asciimural_core::asc::Content;
+use asciimural_core::config::GpuPreference;
 use asciimural_core::{Placement, Wallpaper};
 use asciimural_platform::process;
 use asciimural_render_cpu::Font;
@@ -82,12 +83,13 @@ impl Cost {
     }
 }
 
-/// Preflight for CLI selection and imports from the CLI or the app.
-pub fn validate(wallpaper: &Wallpaper) -> Result<(), String> {
+/// Preflight for CLI selection and imports from the CLI or the app, on the
+/// GPU the settings choose.
+pub fn validate(wallpaper: &Wallpaper, gpu: &GpuPreference) -> Result<(), String> {
     if matches!(wallpaper.content, Content::Static(_) | Content::Frames(_)) {
         return Ok(());
     }
-    let cost = measure(wallpaper, 60)?;
+    let cost = measure(wallpaper, 60, Some(gpu))?;
     if !cost.ok() {
         return Err(format!("over budget: {}", cost.over().join("; ")));
     }
@@ -95,8 +97,14 @@ pub fn validate(wallpaper: &Wallpaper) -> Result<(), String> {
 }
 
 /// Measures `wallpaper` over `frames` frames. Static and frames
-/// wallpapers cost nothing worth measuring.
-pub fn measure(wallpaper: &Wallpaper, frames: u32) -> Result<Cost, String> {
+/// wallpapers cost nothing worth measuring. A shader is measured on the
+/// hardware GPU `gpu` asks for and on the software adapter; with `None` no
+/// GPU is touched.
+pub fn measure(
+    wallpaper: &Wallpaper,
+    frames: u32,
+    gpu: Option<&GpuPreference>,
+) -> Result<Cost, String> {
     let metrics = Font::bundled().cell_metrics();
     let p = Placement::covering(CHARACTER_SIZE, SCREEN.0, SCREEN.1, metrics);
     let fps = wallpaper.fps().unwrap_or(0.0);
@@ -119,8 +127,10 @@ pub fn measure(wallpaper: &Wallpaper, frames: u32) -> Result<Cost, String> {
                 .iter()
                 .map(asciimural_core::asc::Param::default_value)
                 .collect();
-            match shader::Gpu::open(shader::AdapterChoice::Hardware) {
-                Ok(mut gpu) => {
+            let hardware =
+                gpu.map(|gpu| shader::Gpu::open_preferred(shader::AdapterChoice::Hardware, gpu));
+            match hardware {
+                Some(Ok(mut gpu)) => {
                     let (per_frame, _) = run(&mut gpu, &program, size, &params, frames, fps)?;
                     cost.gpu_ms = Some(Measure {
                         on: gpu.info().name.clone(),
@@ -128,7 +138,10 @@ pub fn measure(wallpaper: &Wallpaper, frames: u32) -> Result<Cost, String> {
                         budget: GPU_BUDGET.as_secs_f64() * 1000.0,
                     });
                 }
-                Err(e) => cost.notes.push(format!("not measured on a GPU: {e}")),
+                Some(Err(e)) => cost.notes.push(format!("not measured on a GPU: {e}")),
+                None => cost
+                    .notes
+                    .push("not measured on a GPU: only the software adapter was asked for".into()),
             }
             match shader::Gpu::open(shader::AdapterChoice::Software) {
                 Ok(mut gpu) => {

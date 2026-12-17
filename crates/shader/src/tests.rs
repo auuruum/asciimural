@@ -1,4 +1,5 @@
 use asciimural_core::asc::ParamValue;
+use asciimural_core::config::GpuPreference;
 use asciimural_core::{Rgb, Wallpaper};
 
 use std::cell::{Cell as Shared, RefCell};
@@ -154,17 +155,18 @@ fn each_choice_tries_only_its_own_adapter_class() {
         (found(DeviceType::IntegratedGpu, Backend::Dx12), true),
         (found(DeviceType::DiscreteGpu, Backend::Vulkan), true),
     ];
-    let order = |choice| adapter::select(&all, choice).unwrap();
-    assert_eq!(order(AdapterChoice::Hardware), [4, 3, 2]);
+    let select = |found: &[_], choice| adapter::select(found, choice, &GpuPreference::Auto);
+    let order = |choice| select(&all, choice).unwrap();
+    assert_eq!(order(AdapterChoice::Hardware), [3, 2, 4], "low power first");
     assert_eq!(order(AdapterChoice::Software), [1, 0], "WARP first");
-    assert_eq!(order(AdapterChoice::Any), [4, 3, 2, 1, 0]);
+    assert_eq!(order(AdapterChoice::Any), [3, 2, 4, 1, 0]);
 
     // A missing class is an error, never the other class.
     assert_eq!(
-        adapter::select(&all[..2], AdapterChoice::Hardware),
+        select(&all[..2], AdapterChoice::Hardware),
         Err(OpenError::NoHardware)
     );
-    let e = adapter::select(&all[2..], AdapterChoice::Software).unwrap_err();
+    let e = select(&all[2..], AdapterChoice::Software).unwrap_err();
     assert!(e.to_string().contains("no software GPU adapter"), "{e}");
 }
 
@@ -174,15 +176,268 @@ fn adapters_without_compute_are_skipped_and_named() {
     let old = (found(DeviceType::DiscreteGpu, Backend::Gl), false);
     let warp = (found(DeviceType::Cpu, Backend::Dx12), true);
     let all = [old.clone(), warp.clone()];
-    assert_eq!(adapter::select(&all, AdapterChoice::Any), Ok(vec![1]));
-    let e = adapter::select(&all, AdapterChoice::Hardware).unwrap_err();
+    let select = |found: &[_], choice| adapter::select(found, choice, &GpuPreference::Auto);
+    assert_eq!(select(&all, AdapterChoice::Any), Ok(vec![1]));
+    let e = select(&all, AdapterChoice::Hardware).unwrap_err();
     assert_eq!(
         e.to_string(),
         "DiscreteGpu (Gl, DiscreteGpu) can't run compute shaders, which shaders need"
     );
     let soft = [(warp.0, false)];
-    let e = adapter::select(&soft, AdapterChoice::Software).unwrap_err();
+    let e = select(&soft, AdapterChoice::Software).unwrap_err();
     assert_eq!(e, OpenError::NoCompute("Cpu (Dx12, software)".into()));
+}
+
+/// A hardware adapter for the preference tests.
+fn offer(name: &str, device_type: wgpu::DeviceType, backend: wgpu::Backend) -> Offer {
+    Offer {
+        info: wgpu::AdapterInfo {
+            name: name.into(),
+            ..found(device_type, backend)
+        },
+        compute: true,
+        presents: true,
+    }
+}
+
+const PREFERENCES: [GpuPreference; 3] = [
+    GpuPreference::Auto,
+    GpuPreference::PowerSaving,
+    GpuPreference::HighPerformance,
+];
+
+fn choose(offers: &[Offer], preference: &GpuPreference) -> Result<Vec<usize>, String> {
+    let request = GpuRequest {
+        preference: preference.clone(),
+        compute: true,
+    };
+    let chosen = Kinds::default().choose(offers, &request);
+    chosen.map_err(|e| e.to_string())
+}
+
+fn name(name: &str) -> GpuPreference {
+    GpuPreference::Named(name.into())
+}
+
+/// Hybrid computers as each OS lists them.
+#[test]
+fn a_hybrid_computer_uses_the_gpu_the_preference_asks_for() {
+    use wgpu::{Backend, DeviceType::*};
+    for backend in [Backend::Dx12, Backend::Vulkan, Backend::Metal] {
+        let gpus = [
+            offer("GeForce", DiscreteGpu, backend),
+            offer("Iris", IntegratedGpu, backend),
+            offer("llvmpipe", Cpu, backend),
+        ];
+        let [auto, saving, fast] = PREFERENCES.map(|p| choose(&gpus, &p).unwrap());
+        assert_eq!(auto, [1, 0], "any GPU, low power first");
+        assert_eq!(saving, [1], "never wakes the discrete GPU");
+        assert_eq!(fast, [0], "never silently the slow one");
+        assert_eq!(choose(&gpus, &name("geforce")), Ok(vec![0]));
+        assert_eq!(choose(&gpus, &name("Iris")), Ok(vec![1]));
+        // A software adapter isn't a GPU to choose.
+        let e = choose(&gpus, &name("llvmpipe")).unwrap_err();
+        assert!(
+            e.contains("\"llvmpipe\" was not found (found: GeForce, Iris)"),
+            "{e}"
+        );
+    }
+}
+
+#[test]
+fn the_only_gpu_serves_every_power_preference() {
+    use wgpu::{Backend, DeviceType::*};
+    for kind in [IntegratedGpu, DiscreteGpu, VirtualGpu, Other] {
+        let only = [offer("Only", kind, Backend::Vulkan)];
+        for preference in PREFERENCES {
+            assert_eq!(choose(&only, &preference), Ok(vec![0]), "{kind:?}");
+        }
+    }
+    // None at all: only software, or nothing.
+    for none in [&[offer("WARP", Cpu, Backend::Dx12)][..], &[]] {
+        for preference in PREFERENCES {
+            let e = choose(none, &preference).unwrap_err();
+            assert_eq!(e, "no hardware GPU found");
+        }
+        let e = choose(none, &name("Radeon")).unwrap_err();
+        assert!(e.contains("\"Radeon\" was not found, nor any other"), "{e}");
+    }
+}
+
+#[test]
+fn a_preference_holds_across_graphics_apis() {
+    use wgpu::{Backend, DeviceType::*};
+    let dx12 = [
+        offer("Iris", IntegratedGpu, Backend::Dx12),
+        offer("GeForce", DiscreteGpu, Backend::Dx12),
+    ];
+    // This Vulkan driver only knows one of them.
+    for (preference, only) in [
+        (GpuPreference::HighPerformance, &dx12[0]),
+        (GpuPreference::PowerSaving, &dx12[1]),
+    ] {
+        let request = GpuRequest {
+            preference,
+            compute: false,
+        };
+        let mut vulkan = only.clone();
+        vulkan.info.backend = Backend::Vulkan;
+        let vulkan = [vulkan];
+        let mut kinds = Kinds::default();
+        kinds.choose(&dx12, &request).unwrap();
+        let e = kinds.choose(&vulkan, &request).unwrap_err();
+        assert!(matches!(e, OpenError::NotFound { .. }), "{e}");
+        // It is fine where it is the only GPU.
+        assert_eq!(Kinds::default().choose(&vulkan, &request), Ok(vec![0]));
+    }
+}
+
+#[test]
+fn incompatible_gpus_are_skipped_or_explained_per_screen() {
+    use wgpu::{Backend, DeviceType::*};
+    let gpus = |iris: (bool, bool), geforce: (bool, bool)| {
+        let with = |name, kind, (presents, compute)| Offer {
+            presents,
+            compute,
+            ..offer(name, kind, Backend::Vulkan)
+        };
+        [
+            with("Iris", IntegratedGpu, iris),
+            with("GeForce", DiscreteGpu, geforce),
+        ]
+    };
+    let (good, blind, old) = ((true, true), (false, true), (true, false));
+    // Automatic moves on to a GPU that works here.
+    for broken in [blind, old] {
+        assert_eq!(
+            choose(&gpus(broken, good), &GpuPreference::Auto),
+            Ok(vec![1])
+        );
+    }
+    // An explicit choice explains itself instead.
+    for preference in [GpuPreference::PowerSaving, name("Iris")] {
+        let e = choose(&gpus(blind, good), &preference).unwrap_err();
+        assert_eq!(
+            e,
+            "Iris (Vulkan, IntegratedGpu) can't present on this screen"
+        );
+        let e = choose(&gpus(old, good), &preference).unwrap_err();
+        assert!(
+            e.contains("Iris (Vulkan, IntegratedGpu) can't run compute"),
+            "{e}"
+        );
+    }
+    let e = choose(&gpus(blind, blind), &GpuPreference::Auto).unwrap_err();
+    assert!(e.contains("Iris") && e.contains("GeForce"), "{e}");
+    // Only shaders need compute.
+    let plain = GpuRequest {
+        preference: name("Iris"),
+        compute: false,
+    };
+    assert_eq!(
+        Kinds::default().choose(&gpus(old, good), &plain),
+        Ok(vec![0])
+    );
+}
+
+#[test]
+fn a_gpu_is_recognized_by_the_names_drivers_give_it() {
+    use wgpu::{Backend, DeviceType::*};
+    let gpus = [
+        offer(
+            "AMD Radeon RX 6600 (RADV NAVI23)",
+            DiscreteGpu,
+            Backend::Vulkan,
+        ),
+        offer(
+            "AMD Radeon RX 6600 XT (RADV NAVI23)",
+            DiscreteGpu,
+            Backend::Vulkan,
+        ),
+        offer(
+            "AMD Radeon Graphics (RADV RENOIR)",
+            IntegratedGpu,
+            Backend::Vulkan,
+        ),
+        offer("NVIDIA GeForce RTX 4060/PCIe/SSE2", Other, Backend::Gl),
+        offer(
+            "Mesa Intel(R) UHD Graphics 770 (ADL-S GT1)",
+            IntegratedGpu,
+            Backend::Gl,
+        ),
+    ];
+    for (asked, index) in [
+        ("AMD Radeon RX 6600 (RADV NAVI23)", 0),
+        ("amd radeon rx 6600", 0),
+        ("AMD Radeon RX 6600 XT", 1),
+        ("NVIDIA GeForce RTX 4060", 3),
+        ("Intel(R) UHD Graphics 770", 4),
+    ] {
+        assert_eq!(choose(&gpus, &name(asked)), Ok(vec![index]), "{asked}");
+    }
+    // Another chip behind the same marketing name isn't the one asked for.
+    for other in [
+        "AMD Radeon Graphics (RADV RAPHAEL)",
+        "AMD Radeon",
+        "RTX 4060",
+    ] {
+        assert!(choose(&gpus, &name(other)).is_err(), "{other}");
+    }
+}
+
+#[test]
+fn failures_of_several_apis_are_explained_once() {
+    let missing = |found: &[&str]| OpenError::NotFound {
+        wanted: name("Radeon"),
+        found: found.iter().map(|&f| f.into()).collect(),
+    };
+    let none = OpenError::NoHardware;
+    let blind = OpenError::NoPresent("Radeon".into());
+    let one = |errors: &[(&str, OpenError)]| explain(errors);
+    assert_eq!(
+        one(&[("A", missing(&["Iris"])), ("B", missing(&["Iris/GL"]))]),
+        "the GPU \"Radeon\" was not found (found: Iris)"
+    );
+    assert_eq!(
+        one(&[("A", missing(&[])), ("B", missing(&["Iris"]))]),
+        "the GPU \"Radeon\" was not found (found: Iris)"
+    );
+    assert_eq!(
+        one(&[("A", none.clone()), ("B", none.clone())]),
+        none.to_string()
+    );
+    assert_eq!(one(&[("A", none), ("B", blind.clone())]), blind.to_string());
+    assert_eq!(
+        one(&[("A", blind), ("B", OpenError::Device("hung".into()))]),
+        "A: Radeon can't present on this screen; B: can't open the GPU device: hung"
+    );
+}
+
+#[test]
+fn every_hardware_gpu_is_listed_once_by_name() {
+    use wgpu::{Backend, DeviceType::*};
+    let infos = [
+        offer("NVIDIA GeForce RTX 4060/PCIe/SSE2", Other, Backend::Gl),
+        offer("Old Card/PCIe/SSE2", Other, Backend::Gl),
+        offer("NVIDIA GeForce RTX 4060", DiscreteGpu, Backend::Vulkan),
+        offer("NVIDIA GeForce RTX 4060", DiscreteGpu, Backend::Dx12),
+        offer("llvmpipe", Cpu, Backend::Vulkan),
+    ]
+    .map(|o| o.info);
+    let names = gpu_names(&infos);
+    assert_eq!(names, ["NVIDIA GeForce RTX 4060", "Old Card/PCIe/SSE2"]);
+    assert_eq!(find_gpu(&names, "nvidia geforce rtx 4060"), Some(0));
+    assert_eq!(find_gpu(&names, "Old Card"), Some(1));
+    assert_eq!(find_gpu(&names, "NVIDIA GeForce"), None);
+    // Every listed name can be chosen.
+    let offers = infos.map(|info| Offer {
+        info,
+        compute: true,
+        presents: true,
+    });
+    for listed in names {
+        assert!(choose(&offers, &name(&listed)).is_ok(), "{listed}");
+    }
 }
 
 #[test]
@@ -463,6 +718,8 @@ const MS: Duration = Duration::from_millis(1);
 struct Bench {
     device: SharedDevice,
     opened: Rc<RefCell<Vec<AdapterChoice>>>,
+    /// The preference each was opened with.
+    preferred: Rc<RefCell<Vec<GpuPreference>>>,
     /// Breaks the open device.
     broken: Rc<Shared<bool>>,
     /// No adapter can be opened.
@@ -474,11 +731,14 @@ struct Bench {
 impl Bench {
     fn new(choice: AdapterChoice) -> Bench {
         let opened = Rc::new(RefCell::new(Vec::new()));
+        let preferred = Rc::new(RefCell::new(Vec::new()));
+        let gpus = preferred.clone();
         let broken = Rc::new(Shared::new(false));
         let absent = Rc::new(Shared::new(false));
         let (log, switch, none) = (opened.clone(), broken.clone(), absent.clone());
-        let device = SharedDevice::with(choice, move |choice| {
+        let device = SharedDevice::with(choice, move |choice, gpu| {
             log.borrow_mut().push(choice);
+            gpus.borrow_mut().push(gpu.clone());
             if none.get() {
                 return Err("no adapter".into());
             }
@@ -492,6 +752,7 @@ impl Bench {
         Bench {
             device,
             opened,
+            preferred,
             broken,
             absent,
             program: compile("", source).unwrap(),
@@ -601,6 +862,34 @@ fn any_moves_to_software_once_hardware_keeps_failing() {
     b.draw(3_500, 0).unwrap();
     assert_eq!(b.device.name().as_deref(), Some("Soft"));
     assert_eq!(b.opened.borrow().last(), Some(&AdapterChoice::Software));
+}
+
+#[test]
+fn a_new_preference_reopens_the_device_and_forgets_failures() {
+    let mut b = Bench::new(AdapterChoice::Any);
+    assert!(!b.device.prefer(&GpuPreference::Auto));
+    b.draw(0, 0).unwrap();
+    b.lose(0);
+    b.draw(500, 0).unwrap();
+    b.lose(500);
+    b.draw(3_500, 0).unwrap();
+    b.lose(3_500);
+    b.draw(3_500, 0).unwrap();
+    assert_eq!(b.device.name().as_deref(), Some("Soft"));
+    // Any other GPU deserves a try, with all its attempts.
+    let named = GpuPreference::Named("Other".into());
+    assert!(b.device.prefer(&named));
+    assert_eq!(b.device.name(), None);
+    b.draw(3_501, 0).unwrap();
+    assert_eq!(b.device.name().as_deref(), Some("Hard"));
+    assert_eq!(b.preferred.borrow().last(), Some(&named));
+    assert!(!b.device.prefer(&named), "the same setting changes nothing");
+    assert_eq!(b.lose(3_502), Some(MS * 500));
+    // Nothing is opened just because a setting changed.
+    let opened = b.opened.borrow().len();
+    b.device.prefer(&GpuPreference::PowerSaving);
+    assert!(!b.device.prefer(&GpuPreference::HighPerformance));
+    assert_eq!(b.opened.borrow().len(), opened);
 }
 
 #[test]

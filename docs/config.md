@@ -33,6 +33,7 @@ without a restart. (Decision: `docs/adr/0013-config.md`.)
 
 ```toml
 renderer = "auto"
+gpu = "auto"
 
 [playback]
 pause_behind_fullscreen = true
@@ -71,11 +72,11 @@ It can be changed while the daemon is running.
 | Value | Meaning |
 |---|---|
 | `"auto"` (default) | Start shaders on hardware, other wallpapers on the CPU. A screen moves to the GPU once drawing it on the CPU takes more than 2% of one core (dense, fast wallpapers), and back to the CPU after 30 seconds without drawing; the GPU device closes when no screen needs it. If the GPU fails, log why and stay on the CPU; shaders first try it again (see below). |
-| `"gpu"` | Require hardware GPU rendering. If it keeps failing, the daemon exits with an error instead of falling back (Windows: see below). |
+| `"gpu"` | Require hardware GPU rendering. If it keeps failing, the daemon exits with an error instead of falling back (Windows, or with a [`gpu`](#gpu) other than `auto`: an error wallpaper, see below). |
 | `"cpu"` | Use shared-memory buffers. Shaders run on a software adapter; other kinds need no GPU API. |
 
 On Windows, `gpu` presents wallpapers through DirectX 12, or Vulkan when
-DirectX 12 can't present on that display, preferring low-power hardware and
+DirectX 12 can't present on that display, on the hardware [`gpu`](#gpu) allows and
 never WARP. A screen whose GPU can't present shows an error wallpaper saying
 why and the daemon keeps running; choose `cpu` or `auto` to clear it. `auto`
 plays shaders the same way and moves a screen to WARP if its hardware fails;
@@ -93,7 +94,7 @@ their last picture where the desktop allows it and open the GPU again after
 half a second, then after three more. If it fails a third time within a
 minute, `auto` runs the shader on the software adapter and `gpu` gives the
 reason. The software adapter is reopened the same way. Other screens keep
-playing. Set `renderer` again to start over. See
+playing. Change `renderer` or `gpu` to start over. See
 [ADR 0031](adr/0031-graphics-recovery.md).
 
 `WGPU_BACKEND` (for example `dx12` or `vulkan`) limits which graphics APIs
@@ -104,6 +105,39 @@ Mesa lavapipe on Linux (`vulkan-swrast` on Arch/CachyOS,
 `mesa-vulkan-drivers` on Debian/Ubuntu/Fedora, `libvulkan_lvp` on openSUSE).
 Windows uses WARP. macOS needs a hardware GPU. `asciimural render` defaults
 to software for shaders; use `--adapter gpu` or `--adapter any` to override.
+
+## `gpu`
+
+Which GPU draws when a screen uses one. Set it at the top of the file, or in
+the app under Settings → Rendering. It applies to all screens, changes while
+the daemon runs, and never decides whether a screen uses a GPU: that is
+`renderer`.
+
+| Value | Meaning |
+|---|---|
+| `"auto"` (default) | Any GPU that works, low-power ones first. |
+| `"power-saving"` | Never a discrete GPU while the computer has an integrated one. |
+| `"high-performance"` | Never an integrated GPU while the computer has a discrete one. |
+| a GPU's name | Only this GPU, for example `"NVIDIA GeForce RTX 4060"`. Case doesn't matter, and what the driver adds in parentheses or after a slash can be left out. |
+
+With a single GPU, the first three all use it. The GPU must be able to
+present on the screen and, for shaders, run compute. On Windows two screens
+can therefore end up on different GPUs.
+
+A value other than `auto` is never quietly replaced by another GPU. If the
+chosen one is missing or can't serve a screen, `renderer = "auto"` draws
+there on the CPU (shaders on the software adapter) and `renderer = "gpu"`
+shows an error wallpaper. `asciimural status` and Settings give the reason
+and name the GPU that each screen really uses. A GPU that comes back is used
+again after you change either setting or restart the daemon.
+
+Two identical GPUs have the same name and can't be told apart. Looking for
+GPUs can wake a sleeping one for a moment, so it happens only when a screen
+needs a GPU.
+
+Previews in the app, imports, `set` and `check` use the same setting.
+`--adapter` on the command line overrules it, and `render` ignores it. See
+[ADR 0032](adr/0032-gpu-preference.md).
 
 ## Shader parameters
 

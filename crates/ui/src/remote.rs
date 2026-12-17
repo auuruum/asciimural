@@ -9,6 +9,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use asciimural_core::asc::Content;
+use asciimural_core::config::GpuPreference;
 use asciimural_core::{Config, Wallpaper, builtin};
 use asciimural_ipc::{
     Client, ClientError, Endpoint, ErrorCode, Event, LibraryEntry, Profile, Request, Response,
@@ -1136,11 +1137,11 @@ fn load(
 /// Copies `.asc` files into the library folder `dir`. Returns how many
 /// were added, or the added count and failures. A bad file doesn't discard
 /// the rest of the drop. Files already there are left alone.
-pub fn import(paths: &[PathBuf], dir: &Path) -> Result<usize, String> {
+pub fn import(paths: &[PathBuf], dir: &Path, gpu: &GpuPreference) -> Result<usize, String> {
     let mut added = 0;
     let mut errors = Vec::new();
     for path in paths {
-        match asciimural_daemon::import(path, dir) {
+        match asciimural_daemon::import(path, dir, gpu) {
             Ok(result) => added += usize::from(result.added),
             Err(error) => errors.push(error),
         }
@@ -1548,6 +1549,8 @@ mod tests {
             refresh_mhz: None,
             wallpaper: None,
             renderer: None,
+            gpu: None,
+            gpu_problem: None,
             covered: false,
             fps: 0.0,
             heavy: None,
@@ -1743,7 +1746,7 @@ mod tests {
         let _watch = watch_library(&library, tx).unwrap();
         let path = dir.path().join("outside.asc");
         std::fs::write(&path, builtin::ALL[0].1).unwrap();
-        let imported = asciimural_daemon::import(&path, &library).unwrap();
+        let imported = asciimural_daemon::import(&path, &library, &GpuPreference::Auto).unwrap();
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
@@ -1765,7 +1768,7 @@ mod tests {
         std::fs::write(&bad, "not a wallpaper").unwrap();
         let text = include_str!("../../../examples/moon.asc");
         std::fs::write(&moon, text).unwrap();
-        let error = import(&[bad, moon.clone()], library.path()).unwrap_err();
+        let error = import(&[bad, moon.clone()], library.path(), &GpuPreference::Auto).unwrap_err();
         assert!(error.contains("broken.asc"), "{error}");
         let entries = asciimural_daemon::library(library.path()).unwrap();
         assert!(entries.iter().any(|e| !e.builtin && e.name == "Moon"));
@@ -1848,20 +1851,41 @@ mod tests {
         let library = tempfile::tempdir().unwrap();
         let moon = from.path().join("moon.asc");
         std::fs::write(&moon, builtin::ALL[1].1).unwrap();
-        assert_eq!(import(std::slice::from_ref(&moon), library.path()), Ok(1));
-        assert_eq!(import(std::slice::from_ref(&moon), library.path()), Ok(0));
+        assert_eq!(
+            import(
+                std::slice::from_ref(&moon),
+                library.path(),
+                &GpuPreference::Auto
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            import(
+                std::slice::from_ref(&moon),
+                library.path(),
+                &GpuPreference::Auto
+            ),
+            Ok(0)
+        );
         std::fs::write(&moon, builtin::ALL[0].1).unwrap();
-        assert_eq!(import(&[moon], library.path()), Ok(1));
+        assert_eq!(import(&[moon], library.path(), &GpuPreference::Auto), Ok(1));
         assert!(library.path().join("moon-2.asc").exists());
         // Dropping a file that is already in the library adds nothing.
         let inside = library.path().join("moon.asc");
-        assert_eq!(import(&[inside], library.path()), Ok(0));
+        assert_eq!(
+            import(&[inside], library.path(), &GpuPreference::Auto),
+            Ok(0)
+        );
 
         let bad = from.path().join("bad.asc");
         std::fs::write(&bad, "not a wallpaper").unwrap();
-        assert!(import(&[bad], library.path()).is_err());
+        assert!(import(&[bad], library.path(), &GpuPreference::Auto).is_err());
         let png = from.path().join("cat.png");
         std::fs::write(&png, "").unwrap();
-        assert!(import(&[png], library.path()).unwrap_err().contains(".asc"));
+        assert!(
+            import(&[png], library.path(), &GpuPreference::Auto)
+                .unwrap_err()
+                .contains(".asc")
+        );
     }
 }

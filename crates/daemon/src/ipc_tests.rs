@@ -1068,6 +1068,53 @@ async fn desktop_recovery_keeps_pause_and_assignments_on_the_same_ipc_connection
 }
 
 #[tokio::test]
+async fn the_gpu_setting_reaches_the_host_and_status_says_what_really_runs() {
+    use asciimural_platform::{GpuPreference, ScreenGpu};
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Desktop::start(dir.path());
+    let (_, mut sub) = desktop.connect().await.subscribe().await.unwrap();
+    let mut client = desktop.connect().await;
+    desktop.call(|host| {
+        assert_eq!(*host.gpu_preference(), GpuPreference::Auto);
+        host.screen(&screen(1));
+        host.gpu_changed(1, ScreenGpu::Used("Iris (Vulkan, IntegratedGpu)".into()));
+        host.renderer_changed(1, Some(ActiveRenderer::Gpu));
+    });
+    let current = status(&mut client).await;
+    let shown = (&current.screens[0].gpu, &current.screens[0].gpu_problem);
+    assert_eq!(shown, (&Some("Iris (Vulkan, IntegratedGpu)".into()), &None));
+
+    let Response::Settings { toml, .. } = client.request(Request::GetSettings).await.unwrap()
+    else {
+        panic!("settings")
+    };
+    let edited = toml.replace("gpu = \"auto\"", "gpu = \"Radeon\"");
+    assert_ne!(edited, toml);
+    let set = Request::SetSettings {
+        expected: toml,
+        toml: edited,
+    };
+    ok(&mut client, set).await;
+    let applied = desktop.call(|host| (host.gpu_preference().clone(), host.renderer_mode(1)));
+    let named = GpuPreference::Named("Radeon".into());
+    assert_eq!(applied, (named, RendererMode::Auto), "nothing else changed");
+
+    desktop.call(|host| {
+        host.gpu_changed(1, ScreenGpu::Unavailable("\"Radeon\" was not found".into()));
+        host.renderer_changed(1, Some(ActiveRenderer::Cpu));
+    });
+    event(&mut sub, |e| {
+        matches!(e, Event::ScreenChanged { screen }
+            if screen.gpu.is_none()
+                && screen.gpu_problem.as_deref() == Some("\"Radeon\" was not found"))
+    })
+    .await;
+    desktop.call(|host| host.gpu_changed(1, ScreenGpu::Unused));
+    let current = status(&mut client).await;
+    assert_eq!(current.screens[0].gpu_problem, None);
+}
+
+#[tokio::test]
 async fn status_observes_presentations_and_subscribers_can_reconnect() {
     let dir = tempfile::tempdir().unwrap();
     let desktop = Desktop::start(dir.path());

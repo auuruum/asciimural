@@ -38,12 +38,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use asciimural_render_cpu::{Canvas, Damage, Font, PixelFormat, Renderer, Shown};
-use asciimural_shader::{AdapterChoice, DrawError, Retry, Runner, SharedDevice};
+use asciimural_shader::{AdapterChoice, DrawError, GpuRequest, Retry, Runner, SharedDevice};
 
 use crate::auto::{Cost, GPU_IDLE};
 use crate::{
-    ActiveRenderer, Adapters, Drawn, Error, Host, Picture, RendererMode, Screen, ScreenId, Waker,
-    process, spent,
+    ActiveRenderer, Adapters, Drawn, Error, GpuPreference, Host, Picture, RendererMode, Screen,
+    ScreenGpu, ScreenId, Waker, process, spent,
 };
 use graphics::{Api, Failure, Graphics, Kept, Kind, Lost, NativeWindow};
 use topology::{DisplayPath, Outputs};
@@ -193,10 +193,14 @@ struct Output {
     /// The renderer setting last applied, and whether the screen showed a
     /// shader then.
     applied: Option<(RendererMode, bool)>,
+    /// The GPU setting last applied.
+    preference: GpuPreference,
+    /// What [`Host::gpu_changed`] was last told.
+    gpu: ScreenGpu,
     /// Hardware APIs that failed on this screen since the setting or the
     /// kind of wallpaper last asked for hardware.
     tried: Vec<Api>,
-    /// Why `auto` gave up on hardware here, until the next setting or shader.
+    /// Why hardware was given up here, until the next setting or shader.
     no_hardware: Option<String>,
     /// What drawing here on the CPU costs, for `auto`.
     cost: Cost,
@@ -237,6 +241,8 @@ impl Output {
             flight: None,
             path: Path::Cpu,
             applied: None,
+            preference: GpuPreference::Auto,
+            gpu: ScreenGpu::Unused,
             tried: Vec::new(),
             no_hardware: None,
             cost: Cost::default(),
@@ -280,6 +286,14 @@ impl Output {
     fn idle_at(&self) -> Option<Instant> {
         let auto = self.applied == Some((RendererMode::Auto, false));
         (auto && matches!(self.path, Path::Gpu(_))).then_some(self.gpu_active? + GPU_IDLE)
+    }
+
+    /// What this screen needs from a GPU.
+    fn request(&self) -> GpuRequest {
+        GpuRequest {
+            preference: self.preference.clone(),
+            compute: matches!(self.applied, Some((_, true))),
+        }
     }
 
     /// When to try a lost device again. Without a window, the next
@@ -383,8 +397,36 @@ impl Painter {
         }
     }
 
-    /// Applies a changed renderer setting or wallpaper kind. `gpu` presents
-    /// through a hardware swapchain, and so does `auto` for shaders, until
+    /// Tells the Host which GPU really presents the screen, or why none
+    /// does, when that changed.
+    fn report_gpu(&self, id: ScreenId, out: &mut Output, host: &mut dyn Host) {
+        let now = match (out.path, &out.no_hardware) {
+            (Path::Gpu(_), _) => self
+                .graphics
+                .adapter(id)
+                .map_or(ScreenGpu::Unused, ScreenGpu::Used),
+            (_, Some(error)) => ScreenGpu::Unavailable(error.clone()),
+            (_, None) => ScreenGpu::Unused,
+        };
+        if now != out.gpu {
+            out.gpu = now.clone();
+            host.gpu_changed(id, now);
+        }
+    }
+
+    fn renderer_changed(
+        &self,
+        id: ScreenId,
+        out: &mut Output,
+        host: &mut dyn Host,
+        renderer: Option<ActiveRenderer>,
+    ) {
+        self.report_gpu(id, out, host);
+        host.renderer_changed(id, renderer);
+    }
+
+    /// Applies a changed renderer or GPU setting or wallpaper kind. `gpu`
+    /// presents through a hardware swapchain, and so does `auto` for shaders, until
     /// hardware fails; everything else starts with GDI, and `auto` may move
     /// it later (see [`Painter::measure`]).
     fn apply_mode(
@@ -394,9 +436,13 @@ impl Painter {
         host: &mut dyn Host,
     ) -> Result<(), &'static str> {
         let (mode, shader) = (host.renderer_mode(id), host.shows_shader(id));
+        let preferred = *host.gpu_preference() != out.preference;
         let before = out.applied.replace((mode, shader));
-        if before == Some((mode, shader)) {
+        if before == Some((mode, shader)) && !preferred {
             return Ok(());
+        }
+        if preferred {
+            out.preference = host.gpu_preference().clone();
         }
         out.cost.reset();
         let hardware = match mode {
@@ -405,7 +451,8 @@ impl Painter {
             RendererMode::Cpu => false,
         };
         // A new setting or a newly chosen shader tries hardware again.
-        let retry = before.is_none_or(|(old, was_shader)| old != mode || (shader && !was_shader));
+        let retry = preferred
+            || before.is_none_or(|(old, was_shader)| old != mode || (shader && !was_shader));
         if retry {
             out.tried.clear();
             out.surface_retry.reset();
@@ -414,7 +461,18 @@ impl Painter {
         }
         match (hardware, out.path) {
             (true, Path::Cpu) if retry => self.start_gpu(id, out, host, None),
-            (true, _) | (false, Path::Cpu) => Ok(()),
+            // Another GPU is wanted: start over, on a fresh window.
+            (true, _) if preferred => {
+                out.kept = self.graphics.close(id).or(out.kept.take());
+                self.report_adapters(host);
+                out.repaint = true;
+                host.redraw(id);
+                self.start_gpu(id, out, host, None)
+            }
+            (true, _) | (false, Path::Cpu) => {
+                self.report_gpu(id, out, host);
+                Ok(())
+            }
             (false, _) => {
                 log::info!("screen {id}: renderer setting is {mode}; drawing on the CPU");
                 self.use_cpu(id, out, host)
@@ -430,15 +488,18 @@ impl Painter {
         host: &mut dyn Host,
         error: Option<String>,
     ) -> Result<(), &'static str> {
-        let Some(api) = self.graphics.next_api(&out.tried) else {
-            let error = error
-                .unwrap_or_else(|| "no DirectX 12 or Vulkan hardware GPU is available".to_owned());
-            // After a driver reset the adapter can take a moment to return.
-            return if out.device_retry.recovering() {
-                self.recover_device(id, out, host, &error)
-            } else {
-                self.fail_gpu(id, out, host, &error)
-            };
+        let api = match self.graphics.next_api(&out.request(), &out.tried) {
+            Ok(api) => api,
+            Err(missing) => {
+                let error = error.unwrap_or(missing);
+                // After a driver reset the adapter can take a moment to
+                // return.
+                return if out.device_retry.recovering() {
+                    self.recover_device(id, out, host, &error)
+                } else {
+                    self.fail_gpu(id, out, host, &error)
+                };
+            }
         };
         if out.path == Path::Cpu
             && let Some(shown) = &out.rasterized
@@ -455,7 +516,7 @@ impl Painter {
         out.retry_at = None;
         out.software = false;
         out.runner.reset();
-        host.renderer_changed(id, None);
+        self.renderer_changed(id, out, host, None);
         self.request_window(id, out, api.window())
     }
 
@@ -468,9 +529,11 @@ impl Painter {
         api: Api,
         window: NativeWindow,
     ) -> Result<(), &'static str> {
-        match self.graphics.open(id, api, window) {
+        match self.graphics.open(id, api, &out.request(), window) {
             Ok(()) => {
-                log::info!("screen {id}: presenting with {}", api.name());
+                let adapter = self.graphics.adapter(id);
+                let adapter = adapter.as_deref().unwrap_or(api.name());
+                log::info!("screen {id}: presenting with {adapter}");
                 out.path = Path::Gpu(api);
                 out.gpu_active = Some((self.now)());
                 out.repaint = true;
@@ -478,7 +541,7 @@ impl Painter {
                 if !out.in_flight {
                     out.canvas = None;
                 }
-                host.renderer_changed(id, Some(ActiveRenderer::Gpu));
+                self.renderer_changed(id, out, host, Some(ActiveRenderer::Gpu));
                 host.redraw(id);
                 self.report_adapters(host);
                 Ok(())
@@ -505,6 +568,7 @@ impl Painter {
         host: &mut dyn Host,
         error: &str,
     ) -> Result<(), &'static str> {
+        out.no_hardware = Some(error.to_owned());
         if let Some((RendererMode::Auto, shader)) = out.applied {
             if shader {
                 log::warn!(
@@ -513,16 +577,16 @@ impl Painter {
             } else {
                 log::warn!("screen {id}: GPU renderer failed ({error}); staying on the CPU");
             }
-            out.no_hardware = Some(error.to_owned());
             return self.use_cpu(id, out, host);
         }
         log::error!("screen {id}: GPU renderer unavailable: {error}");
+        let advice = match out.preference {
+            GpuPreference::Auto => "Choose CPU or Auto in the renderer setting.",
+            _ => "Choose another GPU, or CPU or Auto in the renderer setting.",
+        };
         host.wallpaper_failed(
             id,
-            &format!(
-                "The GPU renderer can't draw on this display: {error}. \
-                 Choose CPU or Auto in the renderer setting."
-            ),
+            &format!("The GPU renderer can't draw on this display: {error}. {advice}"),
         );
         // The error wallpaper replaced any shader.
         out.applied = Some((RendererMode::Gpu, false));
@@ -555,12 +619,12 @@ impl Painter {
             && out.window.is_some_and(|w| w.kind == Kind::Gdi)
             && out.attachment.is_some()
         {
-            host.renderer_changed(id, Some(ActiveRenderer::Cpu));
+            self.renderer_changed(id, out, host, Some(ActiveRenderer::Cpu));
             host.redraw(id);
             return Ok(());
         }
         out.release_window(self.pump.as_ref());
-        host.renderer_changed(id, None);
+        self.renderer_changed(id, out, host, None);
         self.request_window(id, out, Kind::Gdi)
     }
 
@@ -620,7 +684,7 @@ impl Painter {
         out.retry_at = None;
         match out.path {
             Path::Cpu if window.kind == Kind::Gdi => {
-                host.renderer_changed(id, Some(ActiveRenderer::Cpu));
+                self.renderer_changed(id, out, host, Some(ActiveRenderer::Cpu));
                 host.redraw(id);
                 Ok(())
             }
@@ -644,7 +708,7 @@ impl Painter {
         }
         out.release_window(self.pump.as_ref());
         out.attachment = None;
-        host.renderer_changed(id, None);
+        self.renderer_changed(id, out, host, None);
     }
 
     /// Draws the Host's next frame, or with `again` the picture kept from
@@ -879,7 +943,7 @@ impl Painter {
         log::warn!("screen {id}: GPU surface failed ({error}); trying a fresh window");
         out.repaint = true;
         out.release_window(self.pump.as_ref());
-        host.renderer_changed(id, None);
+        self.renderer_changed(id, out, host, None);
         host.redraw(id);
         self.request(Request::Replace(id))
     }
@@ -902,7 +966,7 @@ impl Painter {
             out.path = Path::Recovering(at);
             out.retry_at = None;
             out.repaint = true;
-            host.renderer_changed(id, None);
+            self.renderer_changed(id, out, host, None);
             host.redraw(id);
             return Ok(());
         }

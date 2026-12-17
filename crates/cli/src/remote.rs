@@ -27,7 +27,8 @@ fn set(
     if !force {
         wallpaper = asciimural_daemon::resolve(wallpaper, profile.library())?;
         let source = asciimural_daemon::load_source(&wallpaper)?;
-        asciimural_daemon::budget::validate(&source.wallpaper).map_err(|e| {
+        let gpu = asciimural_daemon::saved_gpu(profile.config());
+        asciimural_daemon::budget::validate(&source.wallpaper, &gpu).map_err(|e| {
             format!("{wallpaper}: {e}. Run `asciimural check` for details, or add --force to skip the cost check")
         })?;
         // The daemon reads the file again: it must be the version measured.
@@ -134,6 +135,12 @@ fn run_in(profile: Profile, request: Request) -> Result<(), BoxError> {
                     screen.fps,
                     if screen.covered { " (covered)" } else { "" }
                 );
+                if let Some(gpu) = screen.gpu {
+                    println!("  GPU: {}", printable(&gpu));
+                }
+                if let Some(problem) = screen.gpu_problem {
+                    println!("  GPU unavailable: {}", printable(&problem));
+                }
                 if let Some(h) = screen.heavy {
                     println!("  heavy: {}", h.detail.escape_debug());
                 }
@@ -147,4 +154,16 @@ fn run_in(profile: Profile, request: Request) -> Result<(), BoxError> {
         }
     }
     Ok(())
+}
+
+/// `text` from a driver or a settings file, safe for a terminal. Unlike
+/// `escape_debug`, it keeps quotes readable.
+fn printable(text: &str) -> String {
+    text.chars().fold(String::new(), |mut out, c| {
+        match c.is_control() {
+            true => out.extend(c.escape_debug()),
+            false => out.push(c),
+        }
+        out
+    })
 }

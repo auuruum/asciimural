@@ -15,6 +15,7 @@
 
 mod adapter;
 mod compile;
+mod gpus;
 mod recover;
 
 use std::collections::hash_map::DefaultHasher;
@@ -24,11 +25,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use asciimural_core::asc::{Param, ParamValue};
+use asciimural_core::config::GpuPreference;
 use asciimural_core::{Cell, Effects, Grid, InputState, Rgb, Wallpaper, effects};
 use bytemuck::{Pod, Zeroable};
 
-pub use adapter::{AdapterChoice, OpenError, install_hint};
+pub use adapter::{AdapterChoice, OpenError, has_compute, install_hint};
 pub use compile::CompileError;
+pub use gpus::{GpuRequest, Kinds, Offer, explain, find_gpu, gpu_names};
 pub use recover::{Compute, DrawError, Opened, Retry, SharedDevice};
 
 /// Seconds `dt` is capped to, so a paused screen doesn't jump.
@@ -659,19 +662,26 @@ pub struct Timing {
 }
 
 impl Gpu {
-    /// Opens a device on the adapter `choice` asks for.
+    /// Opens a device on the adapter `choice` asks for, on any GPU.
     pub fn open(choice: AdapterChoice) -> Result<Gpu, OpenError> {
+        Self::open_preferred(choice, &GpuPreference::Auto)
+    }
+
+    /// Opens a device on the adapter `choice` asks for. If that is hardware,
+    /// `gpu` says which; no other GPU replaces it.
+    pub fn open_preferred(choice: AdapterChoice, gpu: &GpuPreference) -> Result<Gpu, OpenError> {
+        let open = |choice| Self::open_preferred(choice, gpu);
         if choice == AdapterChoice::Any {
             // Merely enumerating a GPU doesn't mean it can open a device.
-            return Self::open(AdapterChoice::Hardware).or_else(|hardware| {
-                Self::open(AdapterChoice::Software).map_err(|software| match hardware {
+            return open(AdapterChoice::Hardware).or_else(|hardware| {
+                open(AdapterChoice::Software).map_err(|software| match hardware {
                     OpenError::NoHardware => software,
                     _ => OpenError::Device(format!("{hardware}; fallback failed: {software}")),
                 })
             });
         }
         let mut errors = Vec::new();
-        for adapter in adapter::candidates(choice)? {
+        for adapter in adapter::candidates(choice, gpu)? {
             match Self::on(&adapter) {
                 Ok(gpu) => return Ok(gpu),
                 Err(e) => errors.push(e),

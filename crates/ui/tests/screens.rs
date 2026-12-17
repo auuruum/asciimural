@@ -44,6 +44,8 @@ fn screen(
             warning: None,
         }),
         renderer: None,
+        gpu: None,
+        gpu_problem: None,
         covered: false,
         fps: 12.0,
         heavy: None,
@@ -459,6 +461,121 @@ fn settings() {
     a.tab = Tab::Settings;
     let mut h = harness(a);
     snapshot(&mut h, "settings");
+}
+
+/// A hybrid computer, whatever GPUs this one has.
+fn hybrid(gpu: &str) -> App {
+    let mut a = app();
+    a.tab = Tab::Settings;
+    a.gpus = vec![
+        "Intel(R) Iris(R) Xe Graphics".into(),
+        "NVIDIA GeForce RTX 4060 Laptop GPU".into(),
+    ];
+    let settings = a.remote.settings.clone();
+    let settings = settings.replace("gpu = \"auto\"", &format!("gpu = \"{gpu}\""));
+    let resources = a.remote.resources.take();
+    a.remote = Remote::fixed(a.remote.status, &settings, a.remote.library);
+    a.remote.resources = resources;
+    a
+}
+
+#[test]
+fn a_gpu_is_chosen_by_name_and_sent_without_the_renderer() {
+    use asciimural_core::config::{GpuPreference, RendererMode};
+    let _gpu = gpu();
+    let mut h = harness(hybrid("auto"));
+    h.run();
+    h.get_by_label("GPU: Automatic").click();
+    snapshot(&mut h, "settings_gpu_choices");
+    assert!(h.state().remote.sent.is_empty(), "opening changes nothing");
+    h.get_by_label("GPU: NVIDIA GeForce RTX 4060 Laptop GPU")
+        .click();
+    h.run();
+    let name = "NVIDIA GeForce RTX 4060 Laptop GPU";
+    let named = GpuPreference::Named(name.into());
+    let remote = &h.state().remote;
+    assert_eq!(remote.sent.len(), 1);
+    assert_eq!(remote.config.gpu, named);
+    assert_eq!(remote.config.renderer, RendererMode::Auto);
+    // Closed again; the same choice changes nothing.
+    assert!(h.query_by_label("GPU: Power saving").is_none());
+    h.get_by_role_and_label(Role::Button, &format!("GPU: {name}"))
+        .click();
+    h.run();
+    h.get_by_role_and_label(Role::RadioButton, &format!("GPU: {name}"))
+        .click();
+    h.run();
+    assert_eq!(h.state().remote.sent.len(), 1);
+    for (choice, gpu) in [
+        ("Power saving", GpuPreference::PowerSaving),
+        ("High performance", GpuPreference::HighPerformance),
+        ("Automatic", GpuPreference::Auto),
+    ] {
+        let current = h.state().remote.config.gpu.clone();
+        h.get_all_by_role(Role::Button)
+            .find(|n| {
+                n.accesskit_node()
+                    .label()
+                    .is_some_and(|l| l.starts_with("GPU: "))
+            })
+            .unwrap()
+            .click();
+        h.run();
+        h.get_by_role_and_label(Role::RadioButton, &format!("GPU: {choice}"))
+            .click();
+        h.run();
+        assert_ne!(h.state().remote.config.gpu, current);
+        assert_eq!(h.state().remote.config.gpu, gpu);
+    }
+}
+
+#[test]
+fn a_missing_gpu_stays_chosen_and_is_explained() {
+    let _gpu = gpu();
+    let mut a = hybrid("AMD Radeon RX 7600M XT");
+    let why = "the GPU \"AMD Radeon RX 7600M XT\" was not found (found: \
+               Intel(R) Iris(R) Xe Graphics, NVIDIA GeForce RTX 4060 Laptop GPU)";
+    for id in [0, 1] {
+        a.remote.status.screens[id].gpu_problem = Some(why.into());
+    }
+    let mut h = harness_sized(a, 1000.0);
+    h.run();
+    h.get_by_label(&format!("HDMI-A-1, DP-1: {why}"));
+    h.get_by_label("GPU: AMD Radeon RX 7600M XT").click();
+    snapshot(&mut h, "settings_gpu_missing");
+    assert!(h.state().remote.sent.is_empty());
+}
+
+#[test]
+fn screens_on_different_gpus_name_their_own() {
+    let _gpu = gpu();
+    let mut a = hybrid("auto");
+    let names = [
+        "Intel(R) Iris(R) Xe Graphics (Dx12, IntegratedGpu)",
+        "NVIDIA GeForce RTX 4060 Laptop GPU (Dx12, DiscreteGpu)",
+    ];
+    a.remote.status.screens[0].gpu = Some(names[0].into());
+    a.remote.status.screens[1].gpu = Some(names[1].into());
+    a.remote.resources.as_mut().unwrap().gpu = Some(names.join(", "));
+    snapshot(&mut harness_sized(a, 1000.0), "settings_two_gpus");
+}
+
+#[test]
+fn the_gpu_choice_is_kept_offline_and_with_the_cpu_renderer() {
+    let _gpu = gpu();
+    let mut a = hybrid("power-saving");
+    let settings = a
+        .remote
+        .settings
+        .replace("renderer = \"auto\"", "renderer = \"cpu\"");
+    a.remote = Remote::fixed(a.remote.status, &settings, a.remote.library);
+    a.remote.link = asciimural_ui::Link::Down("not running".into());
+    a.remote.status.screens.clear();
+    let mut h = harness(a);
+    h.run();
+    h.get_by_label("GPU: Power saving").click();
+    snapshot(&mut h, "settings_gpu_offline");
+    assert!(h.query_by_label("GPU: Automatic").is_none(), "disabled");
 }
 
 #[test]

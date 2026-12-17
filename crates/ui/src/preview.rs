@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use asciimural_core::asc::ParamValue;
-use asciimural_core::config::ScreenConfig;
+use asciimural_core::config::{GpuPreference, ScreenConfig};
 use asciimural_core::layout::CellMetrics;
 use asciimural_daemon::scene::{Compiled, Offscreen, Prepared, View};
 use asciimural_platform::{Button, PointerEvent, Screen};
@@ -98,6 +98,19 @@ impl Previews {
             map: HashMap::new(),
             next: None,
             shaders: Offscreen::new(asciimural_shader::AdapterChoice::Any),
+        }
+    }
+
+    /// Runs shader previews on the GPU the setting asks for, like the
+    /// wallpaper itself. Nothing is opened before a shader is shown.
+    pub fn prefer(&mut self, gpu: &GpuPreference) {
+        if self.shaders.prefer(gpu) {
+            for p in self.map.values_mut() {
+                p.runner.reset();
+                p.view.redraw();
+            }
+            // Those that showed why the last GPU failed start over.
+            self.map.retain(|_, p| !p.view.wallpaper.is_error());
         }
     }
 
@@ -417,6 +430,7 @@ mod tests {
         broken: Rc<Shared<bool>>,
         draws: Rc<Shared<usize>>,
         opened: Rc<RefCell<Vec<AdapterChoice>>>,
+        gpus: Rc<RefCell<Vec<GpuPreference>>>,
     }
 
     impl Bench {
@@ -435,11 +449,15 @@ mod tests {
             let broken = Rc::new(Shared::new(false));
             let draws = Rc::new(Shared::new(0));
             let opened = Rc::new(RefCell::new(Vec::new()));
+            let gpus = Rc::new(RefCell::new(Vec::new()));
             let mut previews = Previews::new(Clock::Frozen(start));
             let (switch, count, log) = (broken.clone(), draws.clone(), opened.clone());
-            previews.shaders =
-                Offscreen::with(SharedDevice::with(AdapterChoice::Any, move |choice| {
+            let asked = gpus.clone();
+            previews.shaders = Offscreen::with(SharedDevice::with(
+                AdapterChoice::Any,
+                move |choice, gpu| {
                     log.borrow_mut().push(choice);
+                    asked.borrow_mut().push(gpu.clone());
                     switch.set(false);
                     Ok(Box::new(Fake {
                         color: if choice == AdapterChoice::Software {
@@ -450,7 +468,8 @@ mod tests {
                         broken: switch.clone(),
                         draws: count.clone(),
                     }))
-                }));
+                },
+            ));
             Bench {
                 previews,
                 entries: vec![shader(1), shader(2), moon],
@@ -458,6 +477,7 @@ mod tests {
                 broken,
                 draws,
                 opened,
+                gpus,
             }
         }
 
@@ -526,6 +546,23 @@ mod tests {
         assert_eq!(h.state().opened.borrow().len(), 2);
         assert_eq!(h.state().draws.get(), draws + 2, "both play on");
         assert!(h.state().failed().is_empty(), "{:?}", h.state().failed());
+    }
+
+    #[test]
+    fn previews_follow_the_gpu_setting_without_opening_one_early() {
+        let mut h = harness();
+        at(&mut h, 100);
+        let named = GpuPreference::Named("Radeon".into());
+        let draws = h.state().draws.get();
+        for _ in 0..2 {
+            h.state_mut().previews.prefer(&named);
+        }
+        assert_eq!(*h.state().gpus.borrow(), [GpuPreference::Auto]);
+        at(&mut h, 200);
+        let b = h.state();
+        assert_eq!(*b.gpus.borrow(), [GpuPreference::Auto, named]);
+        assert_eq!(b.draws.get(), draws + 2, "both are drawn again");
+        assert!(b.failed().is_empty());
     }
 
     #[test]

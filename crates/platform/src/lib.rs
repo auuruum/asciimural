@@ -11,7 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub use asciimural_core::config::{MouseMode, RendererMode};
+pub use asciimural_core::config::{GpuPreference, MouseMode, RendererMode};
 use asciimural_core::{Grid, Placement, Rgb};
 pub use asciimural_sdk::{Button, Key};
 pub use asciimural_shader::ShaderFrame;
@@ -237,6 +237,18 @@ pub struct Adapters {
     pub software: Option<String>,
 }
 
+/// The hardware GPU behind one screen, whatever the setting asked for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ScreenGpu {
+    /// Nothing here needs a GPU (now).
+    #[default]
+    Unused,
+    /// The adapter that presents it, by name and API.
+    Used(String),
+    /// A GPU was asked for and can't be used here; the reason, for people.
+    Unavailable(String),
+}
+
 /// A screen's selected presentation path, not its renderer preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveRenderer {
@@ -259,6 +271,8 @@ pub trait Host {
     fn mouse_mode(&self) -> MouseMode;
     /// The renderer setting for this screen.
     fn renderer_mode(&self, id: ScreenId) -> RendererMode;
+    /// Which GPU screens use when their renderer needs one.
+    fn gpu_preference(&self) -> &GpuPreference;
     /// The screen shows a shader wallpaper: with `auto` it starts on the
     /// GPU, and on the CPU it runs on the software adapter.
     fn shows_shader(&self, id: ScreenId) -> bool;
@@ -266,6 +280,9 @@ pub trait Host {
     fn wallpaper_failed(&mut self, id: ScreenId, message: &str);
     /// A presentation path was selected, or cleared while it is being replaced.
     fn renderer_changed(&mut self, id: ScreenId, renderer: Option<ActiveRenderer>);
+    /// The GPU this screen really uses changed, or the reason it has none.
+    /// Comes before [`Host::renderer_changed`].
+    fn gpu_changed(&mut self, id: ScreenId, gpu: ScreenGpu);
     /// Request a fresh frame, e.g. after changing the presentation path.
     fn redraw(&mut self, id: ScreenId);
     /// Report a desktop attachment failure without stopping control requests.

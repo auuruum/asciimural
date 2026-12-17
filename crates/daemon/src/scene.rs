@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use asciimural_core::asc::{Input, ParamValue};
-use asciimural_core::config::{ColorChoice, ScreenConfig};
+use asciimural_core::config::{ColorChoice, GpuPreference, ScreenConfig};
 use asciimural_core::effects;
 use asciimural_core::input::Tracker;
 use asciimural_core::layout::CellMetrics;
@@ -738,6 +738,12 @@ impl Offscreen {
 
     pub fn with(device: shader::SharedDevice) -> Offscreen {
         Offscreen(device)
+    }
+
+    /// Uses the GPU `gpu` asks for from now on. Returns whether every
+    /// runner has to start over ([`shader::SharedDevice::prefer`]).
+    pub fn prefer(&mut self, gpu: &GpuPreference) -> bool {
+        self.0.prefer(gpu)
     }
 
     /// The cells `frame` shows, after any shader ran.

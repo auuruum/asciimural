@@ -119,6 +119,12 @@ key. Use defaults, show the warning, and do not target the label with
 `set` (returns `unknown_screen`). Global `set` and `next` retain disconnected
 Windows output assignments, including those hidden by mirroring.
 
+Two more additive v3 fields say which GPU presents a screen. `gpu` is its
+name with API and kind, as in `resources`. `gpu_problem` is why the screen
+can't use the GPU it was set to use, and is kept while the screen draws on
+the CPU instead. Either is absent when it doesn't apply, and from older
+daemons. Changes arrive as `screen_changed`.
+
 Version 2 adds `wallpaper.kind` (`static`, `frames`, `script`, `shader`, or
 `null` on error), `wallpaper.warning` (diagnostic string or `null`), and
 `screen.heavy` (`null` or `{reason, detail}`). Reasons: `software_no_gpu`,

@@ -3,7 +3,7 @@
 //! validates the result before writing it.
 
 use asciimural_core::asc::{Param, ParamValue};
-use asciimural_core::config::{ColorChoice, MouseMode, RendererMode, ScreenConfig};
+use asciimural_core::config::{ColorChoice, GpuPreference, MouseMode, RendererMode, ScreenConfig};
 use asciimural_core::{Config, Fit};
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
@@ -11,6 +11,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
     Renderer(RendererMode),
+    Gpu(GpuPreference),
     PauseBehindFullscreen(bool),
     SaveBattery(bool),
     FpsCap(u32),
@@ -43,6 +44,7 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String, String> {
             };
             set(root, "renderer", mode.into());
         }
+        Edit::Gpu(gpu) => set(root, "gpu", gpu.to_string().into()),
         Edit::PauseBehindFullscreen(on) => set(
             table(root, "playback"),
             "pause_behind_fullscreen",
@@ -220,6 +222,34 @@ mod tests {
         assert!(!c.system.tray && c.keyboard.enabled);
         assert!(!c.playback.save_battery && !c.playback.pause_behind_fullscreen);
         assert_eq!(text.lines().count(), Config::STARTER.lines().count());
+    }
+
+    #[test]
+    fn the_gpu_is_set_without_touching_the_renderer() {
+        let named = GpuPreference::Named("Radeon \"Pro\" 5500M".into());
+        // A file from before the setting existed, with tables and comments.
+        let old = "# mine\nrenderer = \"cpu\" # quiet\n\n[playback]\nfps_cap = 30\n";
+        for text in [Config::STARTER, old] {
+            let before = parsed(text);
+            let edited = apply(text, &Edit::Gpu(named.clone())).unwrap();
+            let after = parsed(&edited);
+            assert_eq!(after.gpu, named);
+            assert_eq!(
+                Config {
+                    gpu: before.gpu.clone(),
+                    ..after
+                },
+                before
+            );
+            let edited = apply(&edited, &Edit::Renderer(RendererMode::Gpu)).unwrap();
+            assert_eq!(parsed(&edited).gpu, named);
+        }
+        let edited = apply(old, &Edit::Gpu(named)).unwrap();
+        assert!(edited.starts_with("# mine\nrenderer = \"cpu\" # quiet\ngpu = "));
+        assert!(
+            edited.ends_with("\n\n[playback]\nfps_cap = 30\n"),
+            "{edited}"
+        );
     }
 
     #[test]

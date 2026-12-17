@@ -37,13 +37,13 @@ impl Desk {
 
     /// Breaks the device under the next frame and waits until the loop
     /// noticed.
-    fn hang(&self) {
+    pub(super) fn hang(&self) {
         self.log().hang = true;
         self.advance_until(|desk| !desk.log().hang && desk.log().dead.is_empty());
     }
 
     /// Lets frames come due until `done`.
-    fn advance_until(&self, done: impl Fn(&Desk) -> bool) {
+    pub(super) fn advance_until(&self, done: impl Fn(&Desk) -> bool) {
         let started = Instant::now();
         while !done(self) {
             assert!(started.elapsed() < WAIT, "nothing happened");

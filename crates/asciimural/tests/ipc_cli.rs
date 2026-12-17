@@ -170,7 +170,7 @@ async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
         (&["list"][..], "moon"),
         (
             &["status"][..],
-            "W-559aead08264d579 (1080x1920): moon, cpu, 0.0 fps\nUnknown-2 (1920x1080): moon, cpu, 0.0 fps\n  warning: Ambiguous display; using defaults",
+            "W-559aead08264d579 (1080x1920): moon, cpu, 0.0 fps\n  GPU: Iris (Dx12, IntegratedGpu)\nUnknown-2 (1920x1080): moon, cpu, 0.0 fps\n  GPU unavailable: the GPU \"Radeon\" was not found\n  warning: Ambiguous display; using defaults",
         ),
     ] {
         let mut cmd = command(dir.path());
@@ -253,6 +253,9 @@ async fn shipped_commands_use_the_scratch_endpoint_and_render_replies() {
                                 warning: None,
                             }),
                             renderer: Some(Renderer::Cpu),
+                            gpu: primary.then(|| "Iris (Dx12, IntegratedGpu)".into()),
+                            gpu_problem: (!primary)
+                                .then(|| "the GPU \"Radeon\" was not found".into()),
                             covered: false,
                             fps: 0.0,
                             heavy: None,

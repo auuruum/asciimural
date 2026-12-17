@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use asciimural_core::asc::MAX_FILE_BYTES;
+use asciimural_core::config::GpuPreference;
 use asciimural_core::{Config, Wallpaper, builtin};
 use asciimural_ipc::{ErrorCode, Failure, LibraryEntry};
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
@@ -188,6 +189,21 @@ fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> Result<&'a mut dyn Tab
         .or_insert(Item::Table(Table::new()))
         .as_table_like_mut()
         .ok_or_else(|| conflict(format!("{key} must be a table")))
+}
+
+/// The GPU setting in the file `config`, for commands that work without the
+/// daemon. Like there, a missing or broken file means the default.
+pub fn saved_gpu(config: &Path) -> GpuPreference {
+    match read_disk(config, MAX_SETTINGS) {
+        Ok(text) => match parse(config, &text) {
+            Ok(config) => config.gpu,
+            Err(e) => {
+                log::warn!("{e}; using any GPU");
+                GpuPreference::Auto
+            }
+        },
+        Err(_) => GpuPreference::Auto,
+    }
 }
 
 /// Loads a `wallpaper` setting: a built-in name or an `.asc` path.

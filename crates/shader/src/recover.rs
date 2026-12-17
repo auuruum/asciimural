@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use asciimural_core::Grid;
+use asciimural_core::config::GpuPreference;
 
 use crate::{AdapterChoice, Gpu, Runner, ShaderFrame};
 
@@ -114,6 +115,7 @@ pub enum DrawError {
 }
 
 pub type Opened = Result<Box<dyn Compute>, String>;
+type Open = dyn FnMut(AdapterChoice, &GpuPreference) -> Opened;
 
 enum State {
     Closed,
@@ -135,31 +137,54 @@ enum State {
 /// number of times, and [`AdapterChoice::Any`] then moves to the software
 /// adapter. The other choices never change the adapter class.
 pub struct SharedDevice {
-    open: Box<dyn FnMut(AdapterChoice) -> Opened>,
+    open: Box<Open>,
+    /// The choice it was made with...
+    asked: AdapterChoice,
+    /// ...and the one in use: software once hardware was given up.
     choice: AdapterChoice,
+    gpu: GpuPreference,
     state: State,
     retry: Retry,
 }
 
 impl SharedDevice {
     pub fn new(choice: AdapterChoice) -> SharedDevice {
-        SharedDevice::with(choice, |choice| match Gpu::open(choice) {
-            Ok(gpu) => Ok(Box::new(gpu)),
-            Err(e) => Err(e.to_string()),
+        SharedDevice::with(choice, |choice, gpu| {
+            match Gpu::open_preferred(choice, gpu) {
+                Ok(gpu) => Ok(Box::new(gpu)),
+                Err(e) => Err(e.to_string()),
+            }
         })
     }
 
     /// Opens devices with `open` instead of wgpu, for tests.
     pub fn with(
         choice: AdapterChoice,
-        open: impl FnMut(AdapterChoice) -> Opened + 'static,
+        open: impl FnMut(AdapterChoice, &GpuPreference) -> Opened + 'static,
     ) -> SharedDevice {
         SharedDevice {
             open: Box::new(open),
+            asked: choice,
             choice,
+            gpu: GpuPreference::Auto,
             state: State::Closed,
             retry: Retry::device(),
         }
+    }
+
+    /// Uses the GPU `gpu` asks for from now on. Returns whether that closed
+    /// the device: then reset every [`Runner`] that drew on it and draw
+    /// again. What failed before is forgotten, as with any new setting.
+    pub fn prefer(&mut self, gpu: &GpuPreference) -> bool {
+        if self.gpu == *gpu {
+            return false;
+        }
+        self.gpu = gpu.clone();
+        self.choice = self.asked;
+        self.retry.reset();
+        let closed = matches!(self.state, State::Closed);
+        self.state = State::Closed;
+        !closed
     }
 
     pub fn draw(
@@ -190,7 +215,7 @@ impl SharedDevice {
         };
         if reopen {
             let lost = matches!(self.state, State::Lost { .. });
-            match (self.open)(self.choice) {
+            match (self.open)(self.choice, &self.gpu) {
                 Ok(device) => {
                     log::info!("adapter for shaders: {}", device.name());
                     self.state = State::Open(device);

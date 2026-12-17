@@ -67,7 +67,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |cc| {
             setup(&cc.egui_ctx);
             let remote = Remote::connect(cc.egui_ctx.clone(), profile);
-            Ok(Box::new(App::new(remote, Clock::Real)))
+            let mut app = App::new(remote, Clock::Real);
+            // eframe lists every adapter to choose the window's.
+            if let Some(gpu) = &cc.wgpu_render_state {
+                let found: Vec<_> = gpu
+                    .available_adapters
+                    .iter()
+                    .map(|a| a.get_info())
+                    .collect();
+                app.gpus = asciimural_shader::gpu_names(&found);
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| format!("can't open the app window: {e}").into())

@@ -1,5 +1,7 @@
 //! Read-only process and screen measurements in Settings.
 
+use std::collections::BTreeSet;
+
 use asciimural_ipc::{ProcessUsage, Renderer};
 use egui::{Align2, Frame, Margin, Stroke, Ui, pos2};
 
@@ -83,6 +85,12 @@ pub(super) fn show(ui: &mut Ui, remote: &Remote) {
                         .as_ref()
                         .map_or_else(|| "—".into(), |p| process(p, None)),
                 );
+                // Which screen is on which GPU, when that differs.
+                let gpu_of = |id| {
+                    let screen = remote.status.screens.iter().find(|s| s.id == id);
+                    screen.and_then(|s| s.gpu.as_deref())
+                };
+                let gpus: BTreeSet<_> = r.screens.iter().filter_map(|s| gpu_of(s.id)).collect();
                 for s in &r.screens {
                     divider(ui);
                     let renderer = match s.renderer {
@@ -115,6 +123,11 @@ pub(super) fn show(ui: &mut Ui, remote: &Remote) {
                         theme::mono(12.0),
                         theme::TEXT_3,
                     );
+                    if gpus.len() > 1
+                        && let Some(gpu) = gpu_of(s.id)
+                    {
+                        widgets::paragraph(ui, gpu, theme::mono(12.0), theme::TEXT_3);
+                    }
                     if let Some(warning) = s
                         .wallpaper
                         .as_ref()

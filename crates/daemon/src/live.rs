@@ -182,6 +182,8 @@ impl Live {
             refresh_mhz: screen.refresh_mhz,
             wallpaper: None,
             renderer: None,
+            gpu: None,
+            gpu_problem: None,
             covered: false,
             fps: 0.0,
             heavy: None,
@@ -224,6 +226,20 @@ impl Live {
             }
             screen.renderer = renderer;
             self.emit(Event::RendererChanged { id, renderer });
+        }
+    }
+
+    /// The GPU that really presents a screen, or why none can.
+    pub fn gpu(&self, id: ScreenId, gpu: Option<String>, problem: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some((screen, _)) = state.screens.get_mut(&id)
+            && (screen.gpu != gpu || screen.gpu_problem != problem)
+        {
+            screen.gpu = gpu;
+            screen.gpu_problem = problem;
+            self.emit(Event::ScreenChanged {
+                screen: screen.clone(),
+            });
         }
     }
 
