@@ -55,7 +55,9 @@ jobs:
           WGPU_BACKEND: vulkan
         run: |
           cargo test -p asciimural-render-gpu -p asciimural-shader
-          cargo test -p asciimural --test script_goldens
+          cargo test -p asciimural --test script_goldens -- --nocapture
+          cargo test -p asciimural --test authoring over_budget -- --nocapture
+          cargo test -p asciimural-platform software_adapter -- --nocapture
 
       # Hosted runners have no GPU: this is WARP, not hardware evidence.
       - name: Require DirectX 12 software pixel parity on Windows
@@ -63,7 +65,14 @@ jobs:
         env:
           ASCIIMURAL_REQUIRE_GPU_TEST: software
           WGPU_BACKEND: dx12
-        run: cargo test -p asciimural-render-gpu software_matches_cpu_pixels -- --nocapture
+        # PowerShell would only report the last command's failure.
+        shell: bash
+        run: |
+          cargo test -p asciimural-render-gpu software -- --nocapture
+          cargo test -p asciimural-shader -- --nocapture
+          cargo test -p asciimural --test script_goldens -- --nocapture
+          cargo test -p asciimural --test authoring over_budget -- --nocapture
+          cargo test -p asciimural-platform software_adapter -- --nocapture
 
       - name: Check shader gallery on lavapipe
         if: runner.os == 'Linux'

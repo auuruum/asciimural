@@ -6,8 +6,9 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroIsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Duration;
 
-use asciimural_render_gpu::Renderer;
+use asciimural_render_gpu::{Renderer, ShaderError};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
@@ -241,12 +242,19 @@ impl Graphics for Hardware {
             Ok(None) => return Ok(Shown::Later),
             Err(e) => return Err(failure(&device.renderer, e)),
         };
-        if let Err(e) = surface.draw(&mut device.renderer, frame, &texture, size) {
-            return Err(failure(&device.renderer, e.to_string()));
+        match surface.draw(&mut device.renderer, frame, &texture, size) {
+            Ok(()) => {}
+            Err(ShaderError::Shader(e)) => return Err(Failure::Shader(e)),
+            Err(ShaderError::Compute(e)) => return Err(Failure::Compute(e)),
+            Err(ShaderError::Gpu(e)) => return Err(failure(&device.renderer, e)),
         }
         device.renderer.queue().present(texture);
         device.renderer.check().map_err(Failure::Device)?;
         Ok(Shown::Presented)
+    }
+
+    fn gpu_time(&mut self, id: ScreenId) -> Option<Duration> {
+        self.screens.get_mut(&id)?.1.take_gpu_time()
     }
 
     fn close(&mut self, id: ScreenId) {
@@ -299,6 +307,7 @@ impl Graphics for Hardware {
 mod tests {
     use asciimural_core::{Cell, Fit, Grid, Placement, Rgb};
     use asciimural_render_cpu::Font;
+    use asciimural_shader::{Finish, GridSize, Input, Mouse, Program};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
     };
@@ -347,7 +356,30 @@ mod tests {
         }
     }
 
-    /// Presents on every hardware API this machine offers, on a fresh
+    fn shader_frame<'a>(program: &'a Program, p: Placement, finish: &'a Finish) -> Frame<'a> {
+        Frame {
+            picture: Picture::Shader(crate::ShaderFrame {
+                program,
+                size: GridSize {
+                    cols: p.cols as u32,
+                    rows: p.rows as u32,
+                    aspect: p.cell_aspect(),
+                },
+                input: Input {
+                    scene: 1,
+                    time: 0.0,
+                    seed: 0,
+                    mouse: Mouse::default(),
+                    params: &[],
+                },
+                finish,
+            }),
+            placement: p,
+            background: Rgb::BLACK,
+        }
+    }
+
+    /// Presents a grid and a shader on every hardware API this machine offers, on a fresh
     /// hidden window each, and reports what actually ran. Software
     /// adapters (WARP) are never tried. `ASCIIMURAL_REQUIRE_GPU_TEST=
     /// hardware` fails instead of skipping.
@@ -356,6 +388,15 @@ mod tests {
         let mut hardware = Hardware::new(Waker::new(|| {}));
         let grid = Grid::new(2, 1, Cell::blank(Rgb::WHITE, Rgb::new(9, 30, 60)));
         let placement = Placement::for_art(2, 1, 64, 48, Font::bundled().cell_metrics(), Fit::Fit);
+        let wallpaper = asciimural_core::Wallpaper::parse(
+            "asciimural 1\nkind = \"shader\"\nname = \"t\"\nabi = 1\n---\n@wgsl\n\
+             fn cell(c: Cell) -> Out { return draw(35u, vec3f(1.0), vec3f(0.0)); }\n",
+        )
+        .unwrap()
+        .wallpaper;
+        let program = Program::compile(&wallpaper).unwrap();
+        let finish = Finish::none();
+        let covering = Placement::covering(12.0, 64, 48, Font::bundled().cell_metrics());
         let mut tried = Vec::new();
         let mut presented = Vec::new();
         while let Some(api) = hardware.next_api(&tried) {
@@ -389,6 +430,12 @@ mod tests {
                 assert_eq!(
                     hardware.draw(1, &frame, (64, 48), false),
                     Ok(Shown::Unchanged)
+                );
+                let shader = shader_frame(&program, covering, &finish);
+                assert_eq!(
+                    hardware.draw(1, &shader, (64, 48), false),
+                    Ok(Shown::Presented),
+                    "a shader on the same swapchain"
                 );
             }
             hardware.close(1);

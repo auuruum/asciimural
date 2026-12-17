@@ -29,6 +29,8 @@ pub mod manager;
 pub mod notify;
 pub mod power;
 pub mod process;
+#[cfg(any(windows, test, all(unix, not(target_os = "macos"))))]
+mod software;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod wayland;
 #[cfg(any(windows, test))]
@@ -193,6 +195,15 @@ pub enum Picture<'a> {
     /// A shader still to run: on the GPU it never leaves the GPU; on the
     /// CPU the backend runs it on the software adapter first.
     Shader(ShaderFrame<'a>),
+}
+
+/// Process CPU time since `before`, all threads. Zero when unavailable.
+#[cfg(any(windows, test, all(unix, not(target_os = "macos"))))]
+pub(crate) fn spent(before: Option<Duration>, now: Option<Duration>) -> Duration {
+    before
+        .zip(now)
+        .map(|(before, now)| now.saturating_sub(before))
+        .unwrap_or_default()
 }
 
 /// What drawing one frame cost, reported with [`Host::shown`].

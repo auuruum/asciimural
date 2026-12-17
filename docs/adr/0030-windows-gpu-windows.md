@@ -43,5 +43,8 @@ destroying the parent window also destroys our child while the Host may
 still hold its swapchain; the next present then fails like any surface
 loss. All of this needs native verification on both desktop layouts
 ([checklist](../platforms.md#hardware-rendering-36-native-verification-pending)).
-Automatic promotion, shaders on Windows, device-loss recovery and adapter
-preferences are separate decisions.
+Shaders use the same swapchains and follow the renderer policy of
+[0024](0024-shader-wallpapers.md): on the software adapter (WARP) their
+cells are read back and drawn with GDI, never presented from WARP. Automatic
+promotion, device-loss recovery and adapter preferences are separate
+decisions.

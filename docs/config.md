@@ -74,14 +74,20 @@ It can be changed while the daemon is running.
 | `"gpu"` | Require hardware GPU rendering. If it fails, the daemon exits with an error instead of falling back (Windows: see below). |
 | `"cpu"` | Use shared-memory buffers. Shaders run on a software adapter; other kinds need no GPU API. |
 
-On Windows, `gpu` presents static, frame and script wallpapers through
-DirectX 12, or Vulkan when DirectX 12 can't present on that display,
-preferring low-power hardware and never WARP. A screen whose GPU can't
-present shows an error wallpaper saying why and the daemon keeps running;
-choose `cpu` or `auto` to clear it. `auto` keeps these wallpapers on the
-CPU until automatic promotion arrives on Windows, and Windows shader
-playback is not available yet. `status` and `resources` show the renderer
-and adapter that actually run.
+On Windows, `gpu` presents wallpapers through DirectX 12, or Vulkan when
+DirectX 12 can't present on that display, preferring low-power hardware and
+never WARP. A screen whose GPU can't present shows an error wallpaper saying
+why and the daemon keeps running; choose `cpu` or `auto` to clear it. `auto`
+plays shaders the same way and moves a screen to WARP if its hardware fails;
+it tries hardware again when the setting changes or after another kind of
+wallpaper. `auto` keeps other wallpapers on the CPU until automatic
+promotion arrives on Windows. `cpu` never opens a hardware GPU. If no
+allowed adapter can run a shader, only that screen shows an error wallpaper
+with the reason. `status` and `resources` show the renderer and adapter that
+actually run.
+
+`WGPU_BACKEND` (for example `dx12` or `vulkan`) limits which graphics APIs
+are tried, for diagnosis. WARP needs `dx12`.
 
 Shaders in `auto` fall back to the same software adapter as `cpu`. Install
 Mesa lavapipe on Linux (`vulkan-swrast` on Arch/CachyOS,

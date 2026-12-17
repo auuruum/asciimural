@@ -202,33 +202,92 @@ fn matches_cpu_pixels(adapter: &wgpu::Adapter) {
 }
 
 #[test]
-fn shader_frames_match_the_cpu_path() {
-    use asciimural_core::effects::{InputState, Pointer, Ripple};
-    use asciimural_core::{Effects, Wallpaper};
-    use asciimural_shader::{AdapterChoice, Finish, GridSize, Input, Mouse, Program, Runner};
+fn hardware_shader_frames_match_the_cpu_path() {
+    for adapter in adapters(Class::Hardware) {
+        shader_frames_match_the_cpu_path(&adapter, asciimural_shader::AdapterChoice::Any);
+    }
+}
 
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
-        Ok(adapter) => adapter,
-        Err(e) if std::env::var_os("ASCIIMURAL_REQUIRE_GPU_TEST").is_none() => {
-            eprintln!("skipping shader parity: {e}");
-            return;
-        }
-        Err(e) => panic!("shader parity needs an adapter: {e}"),
+/// Both devices are software: this passes or fails without any hardware.
+#[test]
+fn software_shader_frames_match_the_cpu_path() {
+    for adapter in adapters(Class::Software) {
+        shader_frames_match_the_cpu_path(&adapter, asciimural_shader::AdapterChoice::Software);
+    }
+}
+
+#[test]
+fn a_gpu_without_compute_refuses_shaders_but_still_draws_grids() {
+    use asciimural_core::Wallpaper;
+    use asciimural_shader::{Finish, GridSize, Input, Mouse, Program, ShaderFrame};
+
+    let Some(adapter) = adapters(Class::Software)
+        .into_iter()
+        .chain(adapters(Class::Hardware))
+        .next()
+    else {
+        return;
     };
     let mut gpu = Renderer::new(&adapter, || {}).unwrap();
-    let cpu = asciimural_render_cpu::Renderer::new(Font::bundled());
-    // The reference runs on a device of its own; it follows the same
-    // optional-adapter policy as the first.
-    let mut shaders = match asciimural_shader::Gpu::open(AdapterChoice::Any) {
-        Ok(shaders) => shaders,
-        Err(e) if std::env::var_os("ASCIIMURAL_REQUIRE_GPU_TEST").is_none() => {
-            eprintln!("skipping shader parity: {e}");
-            return;
-        }
-        Err(e) => panic!("shader parity needs a reference adapter: {e}"),
+    gpu.compute = false;
+    let wallpaper = Wallpaper::parse(
+        "asciimural 1\nkind = \"shader\"\nname = \"t\"\nabi = 1\n---\n@wgsl\nfn cell(c: Cell) -> Out { return draw(35u, vec3f(1.0), vec3f(0.0)); }\n",
+    )
+    .unwrap()
+    .wallpaper;
+    let program = Program::compile(&wallpaper).unwrap();
+    let metrics = asciimural_render_cpu::Renderer::new(Font::bundled()).cell_metrics();
+    let (w, h) = (64, 48);
+    let p = Placement::covering(12.0, w, h, metrics);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let frame = ShaderFrame {
+        program: &program,
+        size: GridSize {
+            cols: p.cols as u32,
+            rows: p.rows as u32,
+            aspect: p.cell_aspect(),
+        },
+        input: Input {
+            scene: 0,
+            time: 0.0,
+            seed: 0,
+            mouse: Mouse::default(),
+            params: &[],
+        },
+        finish: &Finish::none(),
     };
+    let grid = Grid::new(1, 1, Cell::blank(Rgb::WHITE, Rgb::BLACK));
+    let pixels = read_with(&mut gpu, (w, h), format, |gpu, view| {
+        let refused = gpu.draw_shader(
+            &mut ShaderLayer::new(),
+            &frame,
+            &p,
+            Rgb::BLACK,
+            view,
+            format,
+            (w, h),
+        );
+        assert!(matches!(refused, Err(ShaderError::Compute(_))));
+        gpu.check()?;
+        let bg = Rgb::new(9, 8, 7);
+        gpu.draw(&mut Layer::new(), &grid, &p, bg, view, format, (w, h))
+    });
+    assert_eq!(pixels[pixels.len() - 4..], [9, 8, 7, 255]);
+}
+
+fn shader_frames_match_the_cpu_path(
+    adapter: &wgpu::Adapter,
+    reference: asciimural_shader::AdapterChoice,
+) {
+    use asciimural_core::effects::{InputState, Pointer, Ripple};
+    use asciimural_core::{Effects, Wallpaper};
+    use asciimural_shader::{Finish, GridSize, Input, Mouse, Program, Runner};
+
+    let mut gpu = Renderer::new(adapter, || {}).unwrap();
+    let cpu = asciimural_render_cpu::Renderer::new(Font::bundled());
+    // The reference runs on a device of its own.
+    let mut shaders = asciimural_shader::Gpu::open(reference).unwrap();
+    eprintln!("shader parity reference: {}", shaders.describe());
     let wallpaper = Wallpaper::parse(
         "asciimural 1\nkind = \"shader\"\nname = \"t\"\nabi = 1\nramps = { b = \" ░▒▓█\" }\n---\n@wgsl\nfn cell(c: Cell) -> Out {\n    // Sixteenths are exact on every adapter, so both devices pack the\n    // same cells even if one fuses multiply-adds.\n    let v = f32((c.col * 7u + c.row * 3u) % 16u) / 16.0;\n    var ch = ramp(v);\n    if c.row % 5u == 0u { ch = ramp_b(v); }\n    if c.col % 7u == 0u { ch = 32u; }\n    let bg = select(rgb(0x05060a), rgb(0x203040), c.col % 11u == 0u);\n    return draw(ch, vec3f(v, 0.6, 1.0 - v), bg);\n}\n",
     )

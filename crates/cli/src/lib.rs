@@ -404,6 +404,9 @@ fn render(
     canvas
         .write_png(std::io::BufWriter::new(f))
         .map_err(|e| format!("{}: {e}", out.display()))?;
+    if let Some(adapter) = shaders.adapter() {
+        println!("shader ran on {adapter}");
+    }
     Ok(())
 }
 
