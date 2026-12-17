@@ -285,7 +285,7 @@ fn run(conn: Connection, host: Box<dyn Host>) -> Result<(), Error> {
 enum Paint {
     Pending,
     Cpu,
-    Gpu(Box<gpu::Surface>),
+    Gpu(Box<crate::gpu::Surface>),
 }
 
 /// One output and its wallpaper surface.
@@ -595,7 +595,7 @@ impl State {
             );
             return Ok(());
         }
-        let Some(texture) = surface.acquire(gpu, size)? else {
+        let Some(texture) = surface.acquire(gpu.renderer(), size)? else {
             v.retry_at = Some(Instant::now() + RETRY_AFTER);
             return Ok(());
         };

@@ -51,11 +51,19 @@ jobs:
       - name: Require Vulkan pixel parity on Linux
         if: runner.os == 'Linux'
         env:
-          ASCIIMURAL_REQUIRE_GPU_TEST: '1'
+          ASCIIMURAL_REQUIRE_GPU_TEST: software
           WGPU_BACKEND: vulkan
         run: |
           cargo test -p asciimural-render-gpu -p asciimural-shader
           cargo test -p asciimural --test script_goldens
+
+      # Hosted runners have no GPU: this is WARP, not hardware evidence.
+      - name: Require DirectX 12 software pixel parity on Windows
+        if: runner.os == 'Windows'
+        env:
+          ASCIIMURAL_REQUIRE_GPU_TEST: software
+          WGPU_BACKEND: dx12
+        run: cargo test -p asciimural-render-gpu software_matches_cpu_pixels -- --nocapture
 
       - name: Check shader gallery on lavapipe
         if: runner.os == 'Linux'

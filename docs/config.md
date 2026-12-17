@@ -71,8 +71,17 @@ It can be changed while the daemon is running.
 | Value | Meaning |
 |---|---|
 | `"auto"` (default) | Start shaders on hardware, other wallpapers on the CPU. A screen moves to the GPU once drawing it on the CPU takes more than 2% of one core (dense, fast wallpapers), and back to the CPU after 30 seconds without drawing; the GPU device closes when no screen needs it. If the GPU fails, log why and stay on the CPU. |
-| `"gpu"` | Require hardware GPU rendering. If it fails, the daemon exits with an error instead of falling back. |
+| `"gpu"` | Require hardware GPU rendering. If it fails, the daemon exits with an error instead of falling back (Windows: see below). |
 | `"cpu"` | Use shared-memory buffers. Shaders run on a software adapter; other kinds need no GPU API. |
+
+On Windows, `gpu` presents static, frame and script wallpapers through
+DirectX 12, or Vulkan when DirectX 12 can't present on that display,
+preferring low-power hardware and never WARP. A screen whose GPU can't
+present shows an error wallpaper saying why and the daemon keeps running;
+choose `cpu` or `auto` to clear it. `auto` keeps these wallpapers on the
+CPU until automatic promotion arrives on Windows, and Windows shader
+playback is not available yet. `status` and `resources` show the renderer
+and adapter that actually run.
 
 Shaders in `auto` fall back to the same software adapter as `cpu`. Install
 Mesa lavapipe on Linux (`vulkan-swrast` on Arch/CachyOS,
