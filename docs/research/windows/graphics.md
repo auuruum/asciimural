@@ -53,8 +53,8 @@ Source review only. No builds, runtime tests or desktop observations. [Tier 1](.
   shell thread owns; each API gets a fresh window ([shell](../../../crates/platform/src/windows/native/shell.rs)), and a GPU window is destroyed only after the Host reports its swapchain closed.
 - [`Hardware`](../../../crates/platform/src/windows/native/graphics/hardware.rs) tries DX12, then Vulkan (probed only when DX12 can't serve), integrated before discrete,
   never `Cpu`. It shares one device per adapter, prefers mailbox presentation under the Host's per-screen pacing and catches the Vulkan surface panic.
-- The [Host loop](../../../crates/platform/src/windows/native.rs) separates surface loss (fresh window, at most three in a row) from device
-  failure (error wallpaper on GDI until the setting changes). `auto` follows ADR 0021 for non-shaders (#38; shaders: #37); device recovery and adapter preferences are later tickets.
+- The [Host loop](../../../crates/platform/src/windows/native.rs) separates surface loss (fresh window) from device
+  failure, each with bounded attempts ([ADR 0031](../../adr/0031-graphics-recovery.md), #39). `auto` follows ADR 0021 for non-shaders (#38; shaders: #37); adapter preferences are a later ticket.
 - [Shared presentation](../../../crates/platform/src/gpu.rs) is the former Wayland swapchain code, parameterized by present mode.
 
 ## Unresolved gates — not tested

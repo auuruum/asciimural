@@ -7,20 +7,20 @@ use super::gpu::{Fake, Log, Presented, Run, start};
 use super::*;
 
 /// Time between frames: 20 fps, so 1 ms per frame is 2% of a core.
-const FRAME: Duration = Duration::from_millis(50);
-const LIGHT: Duration = Duration::from_micros(1_000);
-const HEAVY: Duration = Duration::from_micros(1_100);
+pub(super) const FRAME: Duration = Duration::from_millis(50);
+pub(super) const LIGHT: Duration = Duration::from_micros(1_000);
+pub(super) const HEAVY: Duration = Duration::from_micros(1_100);
 /// Frames that complete the first measurement: one opens the window.
 const WINDOW: usize = 61;
-const WAIT: Duration = Duration::from_secs(10);
+pub(super) const WAIT: Duration = Duration::from_secs(10);
 /// Long enough for a loop that has something to do to do it.
 const QUIET: Duration = Duration::from_millis(60);
 
 #[derive(Clone)]
-struct Clock(Arc<Mutex<Instant>>);
+pub(super) struct Clock(Arc<Mutex<Instant>>);
 
 impl Clock {
-    fn advance(&self, by: Duration) {
+    pub fn advance(&self, by: Duration) {
         *self.0.lock().unwrap() += by;
     }
     fn now(&self) -> Instant {
@@ -29,16 +29,16 @@ impl Clock {
 }
 
 /// The shell's side of a test, on its own thread.
-struct Desk {
-    run: Run,
-    clock: Clock,
-    log: Arc<Mutex<Log>>,
-    presented: mpsc::Receiver<Presented>,
-    resting: Arc<Mutex<BTreeMap<ScreenId, Rest>>>,
+pub(super) struct Desk {
+    pub run: Run,
+    pub clock: Clock,
+    pub log: Arc<Mutex<Log>>,
+    pub presented: mpsc::Receiver<Presented>,
+    pub resting: Arc<Mutex<BTreeMap<ScreenId, Rest>>>,
 }
 
 impl Desk {
-    fn screens(&mut self, n: i32) {
+    pub fn screens(&mut self, n: i32) {
         let displays = (0..n).map(|i| {
             let mut d = display(&format!("{i}"), i * 8, 8, 96);
             d.pixels.height = 8;
@@ -47,18 +47,18 @@ impl Desk {
         self.run.shell.sync(displays.collect());
     }
 
-    fn frame(&self) -> Submission {
+    pub fn frame(&self) -> Submission {
         self.run.frames.recv_timeout(WAIT).unwrap().unwrap()
     }
 
     /// The next frame once its refresh interval passed.
-    fn next(&self) -> Submission {
+    pub fn next(&self) -> Submission {
         self.pass(FRAME);
         self.frame()
     }
 
     /// Copies a frame, taking `cost`, and returns the color it showed.
-    fn copy(&self, mut frame: Submission, cost: Duration) -> Rgb {
+    pub fn copy(&self, mut frame: Submission, cost: Duration) -> Rgb {
         let color = frame.canvas.get(4, 4);
         frame.copied = cost;
         self.run
@@ -70,7 +70,7 @@ impl Desk {
     }
 
     /// One frame on each of `screens` CPU screens, with a cost per screen.
-    fn round(&self, screens: usize, cost: impl Fn(ScreenId) -> Duration) {
+    pub fn round(&self, screens: usize, cost: impl Fn(ScreenId) -> Duration) {
         let frames: Vec<_> = (0..screens).map(|_| self.frame()).collect();
         let ids: BTreeSet<_> = frames.iter().map(|f| f.id).collect();
         assert_eq!(ids.len(), screens, "one frame in flight per screen");
@@ -82,7 +82,7 @@ impl Desk {
     }
 
     /// Moves every one of `screens` to the GPU.
-    fn promote(&mut self, screens: usize) {
+    pub fn promote(&mut self, screens: usize) {
         for _ in 0..WINDOW {
             self.round(screens, |_| HEAVY);
         }
@@ -99,16 +99,16 @@ impl Desk {
     }
 
     /// Lets time pass and the loop notice.
-    fn pass(&self, time: Duration) {
+    pub fn pass(&self, time: Duration) {
         self.clock.advance(time);
         self.run.shell.send.send(Event::Invalidate(99)).unwrap();
     }
 
-    fn rest(&self, id: ScreenId, rest: Rest) {
+    pub fn rest(&self, id: ScreenId, rest: Rest) {
         self.resting.lock().unwrap().insert(id, rest);
     }
 
-    fn quiet(&self) {
+    pub fn quiet(&self) {
         std::thread::sleep(QUIET);
         assert!(self.run.frames.try_recv().is_err(), "a GDI frame");
         let request = self.run.shell.requests.try_recv();
@@ -116,32 +116,43 @@ impl Desk {
     }
 
     /// Waits for a swapchain frame on `id` drawn after this call.
-    fn presents(&self, id: ScreenId) {
+    pub fn presents(&self, id: ScreenId) {
         while self.presented.try_recv().is_ok() {}
         self.clock.advance(FRAME);
         while self.presented.recv_timeout(WAIT).unwrap().0 != id {}
     }
 
     /// The next requests give back a GPU window for a GDI one.
-    fn back_to_gdi(&mut self, id: ScreenId) {
+    pub fn back_to_gdi(&mut self, id: ScreenId) {
         assert!(matches!(self.run.shell.handle(), Request::Release(_)));
         assert_eq!(self.run.shell.handle(), Request::Window(id, Kind::Gdi));
     }
 }
 
-fn auto() -> Still {
+pub(super) fn auto() -> Still {
     let mut host = still();
     host.mode = RendererMode::Auto;
     host.ticks_per_color = Some(1);
     host
 }
 
-fn play(
+pub(super) fn play(
+    host: &mut Still,
+    fake: (Fake, Arc<Mutex<Log>>, mpsc::Receiver<Presented>),
+    shell: impl FnOnce(&mut Desk) + Send + 'static,
+) -> Arc<Mutex<Log>> {
+    play_on(host, fake, |_| {}, shell)
+}
+
+/// Like [`play`], after `setup` changed the devices.
+pub(super) fn play_on(
     host: &mut Still,
     (fake, log, presented): (Fake, Arc<Mutex<Log>>, mpsc::Receiver<Presented>),
+    setup: impl FnOnce(&mut Devices),
     shell: impl FnOnce(&mut Desk) + Send + 'static,
 ) -> Arc<Mutex<Log>> {
     let (events, run, mut devices) = start(fake);
+    setup(&mut devices);
     let clock = Clock(Arc::new(Mutex::new(Instant::now())));
     let time = clock.clone();
     devices.now = Box::new(move || time.now());
@@ -161,7 +172,7 @@ fn play(
     log
 }
 
-fn dx12() -> (Fake, Arc<Mutex<Log>>, mpsc::Receiver<Presented>) {
+pub(super) fn dx12() -> (Fake, Arc<Mutex<Log>>, mpsc::Receiver<Presented>) {
     Fake::new(&[Api::Dx12], &[])
 }
 

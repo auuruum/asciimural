@@ -70,8 +70,8 @@ It can be changed while the daemon is running.
 
 | Value | Meaning |
 |---|---|
-| `"auto"` (default) | Start shaders on hardware, other wallpapers on the CPU. A screen moves to the GPU once drawing it on the CPU takes more than 2% of one core (dense, fast wallpapers), and back to the CPU after 30 seconds without drawing; the GPU device closes when no screen needs it. If the GPU fails, log why and stay on the CPU. |
-| `"gpu"` | Require hardware GPU rendering. If it fails, the daemon exits with an error instead of falling back (Windows: see below). |
+| `"auto"` (default) | Start shaders on hardware, other wallpapers on the CPU. A screen moves to the GPU once drawing it on the CPU takes more than 2% of one core (dense, fast wallpapers), and back to the CPU after 30 seconds without drawing; the GPU device closes when no screen needs it. If the GPU fails, log why and stay on the CPU; shaders first try it again (see below). |
+| `"gpu"` | Require hardware GPU rendering. If it keeps failing, the daemon exits with an error instead of falling back (Windows: see below). |
 | `"cpu"` | Use shared-memory buffers. Shaders run on a software adapter; other kinds need no GPU API. |
 
 On Windows, `gpu` presents wallpapers through DirectX 12, or Vulkan when
@@ -87,6 +87,14 @@ never opens a hardware GPU. If no
 allowed adapter can run a shader, only that screen shows an error wallpaper
 with the reason. `status` and `resources` show the renderer and adapter that
 actually run.
+
+When a driver resets or is updated, shaders and screens set to `gpu` keep
+their last picture where the desktop allows it and open the GPU again after
+half a second, then after three more. If it fails a third time within a
+minute, `auto` runs the shader on the software adapter and `gpu` gives the
+reason. The software adapter is reopened the same way. Other screens keep
+playing. Set `renderer` again to start over. See
+[ADR 0031](adr/0031-graphics-recovery.md).
 
 `WGPU_BACKEND` (for example `dx12` or `vulkan`) limits which graphics APIs
 are tried, for diagnosis. WARP needs `dx12`.

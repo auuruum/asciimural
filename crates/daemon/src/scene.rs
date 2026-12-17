@@ -729,14 +729,15 @@ impl View {
 /// Runs shader frames on a device of its own and reads them back, for
 /// whoever draws with the CPU renderer outside the backend: app previews,
 /// tests and benchmarks.
-pub struct Offscreen {
-    gpu: Option<Result<shader::Gpu, String>>,
-    choice: shader::AdapterChoice,
-}
+pub struct Offscreen(shader::SharedDevice);
 
 impl Offscreen {
     pub fn new(choice: shader::AdapterChoice) -> Offscreen {
-        Offscreen { gpu: None, choice }
+        Offscreen::with(shader::SharedDevice::new(choice))
+    }
+
+    pub fn with(device: shader::SharedDevice) -> Offscreen {
+        Offscreen(device)
     }
 
     /// The cells `frame` shows, after any shader ran.
@@ -744,18 +745,11 @@ impl Offscreen {
         &mut self,
         frame: &'a Frame<'_>,
         runner: &mut shader::Runner,
-    ) -> Result<Cow<'a, Grid>, String> {
+        now: Instant,
+    ) -> Result<Cow<'a, Grid>, shader::DrawError> {
         match &frame.picture {
             Picture::Grid(g) => Ok(Cow::Borrowed(*g)),
-            Picture::Shader(s) => {
-                let choice = self.choice;
-                let gpu = self
-                    .gpu
-                    .get_or_insert_with(|| shader::Gpu::open(choice).map_err(|e| e.to_string()))
-                    .as_mut()
-                    .map_err(|e| e.clone())?;
-                gpu.draw(runner, s).map(Cow::Owned)
-            }
+            Picture::Shader(s) => self.0.draw(runner, s, now).map(Cow::Owned),
         }
     }
 }

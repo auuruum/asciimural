@@ -13,6 +13,11 @@
 //!
 //! Shader wallpapers run on the hardware GPU that presents them, or on the
 //! software adapter (WARP), whose cells the CPU path draws with GDI.
+//!
+//! Failures are handled by what they affect (ADR 0031): an unavailable
+//! image is asked for again, a lost window is replaced, a lost device is
+//! reopened after everything that depended on it was closed, and a shader
+//! that can't run only fails its own wallpaper. All attempts are bounded.
 
 mod graphics;
 mod pointer;
@@ -33,10 +38,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use asciimural_render_cpu::{Canvas, Damage, Font, PixelFormat, Renderer, Shown};
-use asciimural_shader::Runner;
+use asciimural_shader::{AdapterChoice, DrawError, Retry, Runner, SharedDevice};
 
 use crate::auto::{Cost, GPU_IDLE};
-use crate::software::Software;
 use crate::{
     ActiveRenderer, Adapters, Drawn, Error, Host, Picture, RendererMode, Screen, ScreenId, Waker,
     process, spent,
@@ -45,13 +49,14 @@ use graphics::{Api, Failure, Graphics, Kept, Kind, Lost, NativeWindow};
 use topology::{DisplayPath, Outputs};
 
 /// Wait this long before asking again for a swapchain image that timed out
-/// or is occluded.
+/// or is occluded; twice as long each further time, up to
+/// [`GPU_RETRY_MAX`].
 const GPU_RETRY: Duration = Duration::from_millis(16);
+const GPU_RETRY_MAX: Duration = Duration::from_millis(250);
 
-/// Consecutive lost swapchains on one screen before giving up on the GPU
-/// there. A window Explorer destroys is replaced; a window that never
-/// presents must not loop.
-const SURFACE_LOSSES: u8 = 3;
+/// How often devices are checked while screens present with them. A still
+/// submits nothing, so it would never notice that its picture is gone.
+const DEVICE_CHECK: Duration = Duration::from_secs(5);
 
 enum Event {
     Wake,
@@ -88,8 +93,12 @@ enum Due {
     Frame(ScreenId),
     /// The picture from before the renderer changed.
     Kept(ScreenId),
+    /// Try a lost device again.
+    Recover(ScreenId),
     /// `auto` releases the GPU.
     Idle(ScreenId),
+    /// See [`DEVICE_CHECK`].
+    Devices,
     /// The shell thread still hasn't answered.
     Probe,
 }
@@ -148,6 +157,8 @@ enum Path {
     Waiting(Api),
     /// A swapchain on the current attachment's window.
     Gpu(Api),
+    /// The device was lost; try hardware again at this time.
+    Recovering(Instant),
 }
 
 /// The CPU cost so far of a frame whose canvas is with the shell thread.
@@ -199,8 +210,12 @@ struct Output {
     software: bool,
     /// No swapchain image was available; ask again at this time.
     retry_at: Option<Instant>,
-    /// Swapchains lost since the last presented frame.
-    surface_losses: u8,
+    /// How often in a row no image was available.
+    unavailable: u32,
+    /// A window Explorer destroys is replaced; one that is lost over and
+    /// over must not loop.
+    surface_retry: Retry,
+    device_retry: Retry,
 }
 
 impl Output {
@@ -230,17 +245,21 @@ impl Output {
             runner: Runner::new(),
             software: false,
             retry_at: None,
-            surface_losses: 0,
+            unavailable: 0,
+            surface_retry: Retry::surface(),
+            device_retry: Retry::device(),
         }
     }
 
     fn ready(&self) -> bool {
         self.attachment.is_some()
+            && self.size.0 > 0
+            && self.size.1 > 0
             && match self.path {
                 Path::Cpu => {
                     self.canvas.is_some() && self.window.is_some_and(|w| w.kind == Kind::Gdi)
                 }
-                Path::Waiting(_) => false,
+                Path::Waiting(_) | Path::Recovering(_) => false,
                 Path::Gpu(_) => true,
             }
     }
@@ -263,6 +282,15 @@ impl Output {
         (auto && matches!(self.path, Path::Gpu(_))).then_some(self.gpu_active? + GPU_IDLE)
     }
 
+    /// When to try a lost device again. Without a window, the next
+    /// attachment comes first.
+    fn recover_at(&self) -> Option<Instant> {
+        match self.path {
+            Path::Recovering(at) if self.attachment.is_some() => Some(at),
+            _ => None,
+        }
+    }
+
     /// Lets go of the current window. The shell may destroy a GPU window
     /// once the Host released it.
     fn release_window(&mut self, pump: Option<&Pump>) {
@@ -278,7 +306,7 @@ impl Output {
 /// What draws frames besides the CPU renderer. Tests supply their own.
 struct Devices {
     graphics: Box<dyn Graphics>,
-    software: Software,
+    software: SharedDevice,
     /// Process CPU time, all threads: the software adapter draws on worker
     /// threads of its own.
     cpu_time: Box<dyn Fn() -> Option<Duration>>,
@@ -289,7 +317,7 @@ impl Devices {
     fn new(graphics: Box<dyn Graphics>) -> Self {
         Devices {
             graphics,
-            software: Software::new(),
+            software: SharedDevice::new(AdapterChoice::Software),
             cpu_time: Box::new(process::cpu_time),
             now: Box::new(Instant::now),
         }
@@ -300,7 +328,7 @@ impl Devices {
 struct Painter {
     cpu: Renderer,
     graphics: Box<dyn Graphics>,
-    software: Software,
+    software: SharedDevice,
     cpu_time: Box<dyn Fn() -> Option<Duration>>,
     now: Box<dyn Fn() -> Instant>,
     /// CPU time spent drawing on this thread so far, for every output.
@@ -309,6 +337,11 @@ struct Painter {
     generation: u64,
     /// What [`Host::adapters`] was last told.
     reported: Adapters,
+    /// A frame found its device lost, and why. Every screen on that device
+    /// has to close its swapchain before any of them recovers.
+    device_lost: Option<(ScreenId, String)>,
+    /// The software adapter was lost: no runner may keep its buffers.
+    software_lost: bool,
 }
 
 impl Painter {
@@ -327,13 +360,16 @@ impl Painter {
         self.pump.as_ref().ok_or(WORKER_STOPPED)?.request(request)
     }
 
-    /// Asks for a fresh window for another presentation path.
+    /// Asks for a fresh window, usually for another presentation path.
     fn request_window(
         &self,
         id: ScreenId,
         out: &mut Output,
         kind: Kind,
     ) -> Result<(), &'static str> {
+        if out.requested == kind {
+            return self.request(Request::Replace(id));
+        }
         out.requested = kind;
         self.request(Request::Window(id, kind))
     }
@@ -372,7 +408,8 @@ impl Painter {
         let retry = before.is_none_or(|(old, was_shader)| old != mode || (shader && !was_shader));
         if retry {
             out.tried.clear();
-            out.surface_losses = 0;
+            out.surface_retry.reset();
+            out.device_retry.reset();
             out.no_hardware = None;
         }
         match (hardware, out.path) {
@@ -396,7 +433,12 @@ impl Painter {
         let Some(api) = self.graphics.next_api(&out.tried) else {
             let error = error
                 .unwrap_or_else(|| "no DirectX 12 or Vulkan hardware GPU is available".to_owned());
-            return self.fail_gpu(id, out, host, &error);
+            // After a driver reset the adapter can take a moment to return.
+            return if out.device_retry.recovering() {
+                self.recover_device(id, out, host, &error)
+            } else {
+                self.fail_gpu(id, out, host, &error)
+            };
         };
         if out.path == Path::Cpu
             && let Some(shown) = &out.rasterized
@@ -408,6 +450,7 @@ impl Painter {
                 background,
             });
         }
+        out.release_window(self.pump.as_ref());
         out.path = Path::Waiting(api);
         out.retry_at = None;
         out.software = false;
@@ -440,7 +483,8 @@ impl Painter {
                 self.report_adapters(host);
                 Ok(())
             }
-            Err(error) => {
+            Err(Failure::Surface(error)) => self.surface_lost(id, out, host, api, &error),
+            Err(Failure::Device(error) | Failure::Shader(error) | Failure::Unsupported(error)) => {
                 log::warn!("screen {id}: {} can't present: {error}", api.name());
                 out.tried.push(api);
                 out.release_window(self.pump.as_ref());
@@ -497,6 +541,7 @@ impl Painter {
         }
         out.path = Path::Cpu;
         out.retry_at = None;
+        out.device_retry.recovered();
         out.repaint = true;
         out.cost.reset();
         if out.canvas.is_none() && !out.in_flight {
@@ -655,6 +700,7 @@ impl Painter {
         out.last_frame = Some(now);
         if let Path::Gpu(api) = out.path {
             let force = std::mem::take(&mut out.repaint);
+            let grid = matches!(frame.picture, Picture::Grid(_));
             let result = self.graphics.draw(id, &frame, out.size, force);
             match &result {
                 Ok(graphics::Shown::Unchanged) => out.kept = None,
@@ -669,17 +715,22 @@ impl Painter {
                 }
                 Err(_) => out.kept = kept.or(out.kept.take()),
             }
+            if !matches!(result, Ok(graphics::Shown::Later)) {
+                out.unavailable = 0;
+            }
             return match result {
                 Ok(graphics::Shown::Later) => {
                     out.repaint |= force;
-                    out.retry_at = Some(now + GPU_RETRY);
+                    let wait = GPU_RETRY * (1 << out.unavailable.min(8));
+                    out.retry_at = Some(now + wait.min(GPU_RETRY_MAX));
+                    out.unavailable += 1;
                     host.redraw(id);
                     Ok(())
                 }
                 Ok(shown) => {
                     let presented = shown == graphics::Shown::Presented;
                     if presented {
-                        out.surface_losses = 0;
+                        out.device_retry.recovered();
                     }
                     let drawn = Drawn {
                         presented,
@@ -692,14 +743,20 @@ impl Painter {
                     Ok(())
                 }
                 Err(Failure::Surface(error)) => self.surface_lost(id, out, host, api, &error),
-                Err(Failure::Device(error)) => self.fail_gpu(id, out, host, &error),
-                // With `auto` the software adapter can still run it.
-                Err(Failure::Compute(error))
-                    if matches!(out.applied, Some((RendererMode::Auto, _))) =>
+                Err(Failure::Device(error)) => {
+                    out.repaint = true;
+                    self.device_lost = Some((id, error));
+                    Ok(())
+                }
+                // With `auto` the CPU or the software adapter can still
+                // draw it. A grid that fails, like the error wallpaper of
+                // a shader, can only be shown there.
+                Err(Failure::Unsupported(error))
+                    if matches!(out.applied, Some((RendererMode::Auto, _))) || grid =>
                 {
                     self.fail_gpu(id, out, host, &error)
                 }
-                Err(Failure::Shader(error) | Failure::Compute(error)) => {
+                Err(Failure::Shader(error) | Failure::Unsupported(error)) => {
                     out.repaint = true;
                     Self::wallpaper_failed(id, host, &error);
                     Ok(())
@@ -715,12 +772,21 @@ impl Painter {
             }
             Picture::Shader(shader) => {
                 out.software = true;
-                match self.software.draw(&mut out.runner, shader) {
+                match self.software.draw(&mut out.runner, shader, now) {
                     Ok(finished) => {
                         cells = finished;
                         &cells
                     }
-                    Err(error) => {
+                    // The window keeps its picture until the adapter is back.
+                    Err(DrawError::Lost { retry, .. }) => {
+                        self.software_lost = true;
+                        out.retry_at = Some(retry);
+                        host.redraw(id);
+                        return Ok(());
+                    }
+                    Err(DrawError::Failed(error)) => {
+                        // Given up: let go of it as well.
+                        self.software_lost = self.software.name().is_none();
                         let error = match &out.no_hardware {
                             Some(hardware) => format!("{hardware}; {error}"),
                             None => error,
@@ -794,7 +860,8 @@ impl Painter {
         }
     }
 
-    /// Replaces a lost swapchain's window, a bounded number of times.
+    /// Replaces a lost swapchain's window, a bounded number of times. The
+    /// device and the screens it also presents on are fine.
     fn surface_lost(
         &mut self,
         id: ScreenId,
@@ -806,9 +873,7 @@ impl Painter {
         out.kept = self.graphics.close(id).or(out.kept.take());
         self.report_adapters(host);
         out.path = Path::Waiting(api);
-        out.surface_losses += 1;
-        if out.surface_losses >= SURFACE_LOSSES {
-            out.surface_losses = 0;
+        if out.surface_retry.failed((self.now)()).is_none() {
             return self.fail_gpu(id, out, host, error);
         }
         log::warn!("screen {id}: GPU surface failed ({error}); trying a fresh window");
@@ -819,23 +884,71 @@ impl Painter {
         self.request(Request::Replace(id))
     }
 
-    /// Fails the screens whose GPU device stopped working.
+    /// The device that presented this screen is gone and so is the
+    /// swapchain. Hardware is tried again on a fresh window, a bounded
+    /// number of times; other grids in `auto` play on with the CPU at once.
+    fn recover_device(
+        &mut self,
+        id: ScreenId,
+        out: &mut Output,
+        host: &mut dyn Host,
+        error: &str,
+    ) -> Result<(), &'static str> {
+        out.tried.clear();
+        if out.applied != Some((RendererMode::Auto, false))
+            && let Some(at) = out.device_retry.failed((self.now)())
+        {
+            log::warn!("screen {id}: {error}; opening the GPU again");
+            out.path = Path::Recovering(at);
+            out.retry_at = None;
+            out.repaint = true;
+            host.renderer_changed(id, None);
+            host.redraw(id);
+            return Ok(());
+        }
+        out.path = Path::Cpu;
+        self.fail_gpu(id, out, host, error)
+    }
+
+    /// Closes everything that depended on a lost device, then recovers or
+    /// moves each of its screens.
     fn check_devices(
         &mut self,
         outputs: &mut BTreeMap<ScreenId, Output>,
         host: &mut dyn Host,
     ) -> Result<(), &'static str> {
-        for Lost { id, error, kept } in self.graphics.failures() {
+        let mut lost = self.graphics.failures();
+        if let Some((id, error)) = self.device_lost.take()
+            && lost.iter().all(|l| l.id != id)
+        {
+            let kept = self.graphics.close(id);
+            lost.push(Lost { id, error, kept });
+        }
+        self.report_adapters(host);
+        for Lost { id, error, kept } in lost {
             if let Some(out) = outputs.get_mut(&id)
                 && matches!(out.path, Path::Gpu(_))
             {
-                // The device already closed this swapchain.
-                out.path = Path::Cpu;
                 out.kept = kept.or(out.kept.take());
-                self.fail_gpu(id, out, host, &error)?;
+                self.recover_device(id, out, host, &error)?;
             }
         }
-        self.report_adapters(host);
+        Ok(())
+    }
+
+    /// After a frame: handles what it found lost beyond its own screen.
+    fn check_lost(
+        &mut self,
+        outputs: &mut BTreeMap<ScreenId, Output>,
+        host: &mut dyn Host,
+    ) -> Result<(), &'static str> {
+        if std::mem::take(&mut self.software_lost) {
+            outputs.values_mut().for_each(|out| out.runner.reset());
+            self.report_adapters(host);
+        }
+        if self.device_lost.is_some() {
+            self.check_devices(outputs, host)?;
+        }
         Ok(())
     }
 }
@@ -905,7 +1018,10 @@ fn serve_with(
         pump: None,
         generation: 0,
         reported: Adapters::default(),
+        device_lost: None,
+        software_lost: false,
     };
+    let mut devices_at = None;
     let mut suspended = false;
     let mut probe_deadline = Some((painter.now)() + Duration::from_secs(3));
     while !host.should_quit() {
@@ -922,8 +1038,17 @@ fn serve_with(
         let idle = outputs
             .iter()
             .filter_map(|(&id, out)| Some((out.idle_at()?, Due::Idle(id))));
+        // Nothing can present while suspended; recover afterwards.
+        let recover = outputs
+            .iter()
+            .filter(|_| !suspended)
+            .filter_map(|(&id, out)| Some((out.recover_at()?, Due::Recover(id))));
+        let present = !suspended && outputs.values().any(|o| matches!(o.path, Path::Gpu(_)));
+        devices_at = present.then(|| devices_at.unwrap_or(now + DEVICE_CHECK));
         let next = frames
+            .chain(recover)
             .chain(idle)
+            .chain(devices_at.map(|at| (at, Due::Devices)))
             .min()
             .or(probe_deadline.map(|at| (at, Due::Probe)));
         let event = match next {
@@ -939,11 +1064,21 @@ fn serve_with(
                         let result = match due {
                             Due::Frame(id) | Due::Kept(id) => {
                                 let out = outputs.get_mut(&id).unwrap();
-                                painter.draw(id, out, host, due == Due::Kept(id))
+                                painter
+                                    .draw(id, out, host, due == Due::Kept(id))
+                                    .and_then(|()| painter.check_lost(&mut outputs, host))
+                            }
+                            Due::Recover(id) => {
+                                let out = outputs.get_mut(&id).unwrap();
+                                painter.start_gpu(id, out, host, None)
                             }
                             Due::Idle(id) => {
                                 let out = outputs.get_mut(&id).unwrap();
                                 painter.release_idle(id, out, host)
+                            }
+                            Due::Devices => {
+                                devices_at = None;
+                                painter.check_devices(&mut outputs, host)
                             }
                             Due::Probe => {
                                 host.desktop_error(Some(
@@ -967,10 +1102,13 @@ fn serve_with(
                 if let Some(input) = input {
                     input.set_mode(host.mouse_mode());
                 }
-                outputs
-                    .iter_mut()
-                    .try_for_each(|(&id, out)| painter.apply_mode(id, out, host))
-                    .and_then(|()| painter.check_devices(&mut outputs, host))
+                // First let go of lost devices: a screen that switches to
+                // the GPU now must not find one.
+                painter.check_devices(&mut outputs, host).and_then(|()| {
+                    outputs
+                        .iter_mut()
+                        .try_for_each(|(&id, out)| painter.apply_mode(id, out, host))
+                })
             }
             Some(Event::Mouse) => {
                 if let Some(input) = input {
@@ -1048,7 +1186,11 @@ fn serve_with(
                 Ok(())
             }
             Some(Event::Restored(id, attachment, window)) => match outputs.get_mut(&id) {
-                Some(out) => painter.attached(id, out, host, attachment, window),
+                // The device it would share may be lost by now.
+                Some(_) => painter.check_devices(&mut outputs, host).and_then(|()| {
+                    let out = outputs.get_mut(&id).unwrap();
+                    painter.attached(id, out, host, attachment, window)
+                }),
                 None => {
                     // The screen is gone; the shell still waits for this.
                     if window.kind != Kind::Gdi {

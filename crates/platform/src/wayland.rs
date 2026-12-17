@@ -25,8 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asciimural_render_cpu::{Font, Renderer};
-use asciimural_render_gpu::ShaderError;
-use asciimural_shader::Runner;
+use asciimural_shader::{AdapterChoice, DrawError, Retry, Runner, SharedDevice};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_dispatch2, delegate_registry,
@@ -65,8 +64,8 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 };
 
 use crate::auto::{Cost, GPU_IDLE};
+use crate::failure::Failure;
 use crate::hyprland::{self, Hyprland};
-use crate::software::Software;
 use crate::{
     ActiveRenderer, Area, Button, Drawn, Error, Host, MouseMode, NotSupported, Picture,
     PointerEvent, RendererMode, Screen, ScreenId, Waker, process, spent,
@@ -197,7 +196,7 @@ fn run(conn: Connection, host: Box<dyn Host>) -> Result<(), Error> {
         views: Vec::new(),
         gpu: None,
         cpu: None,
-        software: Software::new(),
+        software: SharedDevice::new(AdapterChoice::Software),
         next_id: 1,
         pointer: None,
         keyboard: keyboard::Keyboard::default(),
@@ -208,7 +207,6 @@ fn run(conn: Connection, host: Box<dyn Host>) -> Result<(), Error> {
         last_motion: None,
         toplevels: HashMap::new(),
         warned_everywhere: false,
-        gpu_broken: false,
         reported: crate::Adapters::default(),
     };
     state.host.started(waker)?;
@@ -307,6 +305,10 @@ struct View {
     runner: Runner,
     /// The last frame was a shader run on the software adapter.
     software: bool,
+    /// The GPU failed here with `renderer = "auto"`: stay on the CPU.
+    no_gpu: bool,
+    surface_retry: Retry,
+    device_retry: Retry,
 }
 
 impl View {
@@ -363,7 +365,7 @@ struct State {
     gpu: Option<gpu::Gpu>,
     cpu: Option<Renderer>,
     /// The software adapter for shaders drawn on the CPU.
-    software: Software,
+    software: SharedDevice,
     next_id: ScreenId,
     pointer: Option<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
     keyboard: keyboard::Keyboard,
@@ -376,8 +378,6 @@ struct State {
     last_motion: Option<Instant>,
     toplevels: HashMap<ObjectId, Toplevel>,
     warned_everywhere: bool,
-    /// The GPU failed with `renderer = "auto"`: stay on the CPU.
-    gpu_broken: bool,
     /// What [`Host::adapters`] was last told.
     reported: crate::Adapters,
 }
@@ -396,28 +396,86 @@ impl State {
             let promote = mode == RendererMode::Auto
                 && matches!(v.paint, Paint::Cpu)
                 && self.host.shows_shader(v.id)
-                && !self.gpu_broken;
+                && !v.no_gpu;
             if mode != v.mode || promote {
+                if mode != v.mode {
+                    v.no_gpu = false;
+                    v.surface_retry.reset();
+                    v.device_retry.reset();
+                }
                 log::info!("{}: renderer setting is now {mode}", v.name);
                 v.mode = mode;
                 v.paint = Paint::Pending;
                 v.retry_at = None;
                 v.frame_pending = None;
                 v.runner.reset();
-                self.gpu_broken = false;
                 self.host.renderer_changed(v.id, None);
                 self.host.redraw(v.id);
             }
         }
         if let Some(Err(e)) = self.gpu.as_ref().map(gpu::Gpu::check) {
-            for i in 0..self.views.len() {
-                if matches!(self.views[i].paint, Paint::Gpu(_)) {
-                    self.gpu_failed(i, &e)?;
-                }
-            }
-            self.gpu = None;
+            self.device_lost(&e)?;
         }
         Ok(())
+    }
+
+    /// Closes everything that depended on the lost GPU device, then
+    /// recovers or moves each screen that used it.
+    fn device_lost(&mut self, error: &str) -> Result<(), Error> {
+        let mut lost = Vec::new();
+        for (i, v) in self.views.iter_mut().enumerate() {
+            if matches!(v.paint, Paint::Gpu(_)) {
+                v.paint = Paint::Pending;
+                lost.push(i);
+            }
+        }
+        self.gpu = None;
+        for i in lost {
+            self.recover_device(i, error)?;
+        }
+        Ok(())
+    }
+
+    /// Opens a lost GPU again for screen `i`, a bounded number of times.
+    /// Other grids in `auto` play on with the CPU at once.
+    fn recover_device(&mut self, i: usize, error: &str) -> Result<(), Error> {
+        let v = &mut self.views[i];
+        if (v.mode != RendererMode::Auto || self.host.shows_shader(v.id))
+            && let Some(at) = v.device_retry.failed(Instant::now())
+        {
+            log::warn!("{}: {error}; opening the GPU again", v.name);
+            self.gpu_later(i, at);
+            return Ok(());
+        }
+        self.gpu_failed(i, error)
+    }
+
+    /// Screen `i` starts over on the GPU at `at` and shows its last picture
+    /// until then.
+    fn gpu_later(&mut self, i: usize, at: Instant) {
+        let v = &mut self.views[i];
+        v.paint = Paint::Pending;
+        v.retry_at = Some(at);
+        v.frame_pending = None;
+        self.host.renderer_changed(v.id, None);
+        self.host.redraw(v.id);
+    }
+
+    /// Handles a failed GPU frame on screen `i` (ADR 0031).
+    fn frame_failed(&mut self, i: usize, failure: Failure) -> Result<(), Error> {
+        match failure {
+            Failure::Device(e) => self.device_lost(&e),
+            Failure::Surface(e) => {
+                let v = &mut self.views[i];
+                let Some(at) = v.surface_retry.failed(Instant::now()) else {
+                    return self.gpu_failed(i, &e);
+                };
+                log::warn!("{}: GPU surface failed ({e}); making a new one", v.name);
+                self.gpu_later(i, at);
+                Ok(())
+            }
+            Failure::Shader(e) | Failure::Unsupported(e) => self.gpu_failed(i, &e),
+        }
     }
 
     /// Tells the host which devices are open, when that changed.
@@ -445,7 +503,8 @@ impl State {
             "{}: GPU renderer failed ({error}); using CPU renderer",
             v.name
         );
-        self.gpu_broken = true;
+        v.no_gpu = true;
+        v.device_retry.recovered();
         v.paint = Paint::Cpu;
         v.retry_at = None;
         v.frame_pending = None;
@@ -513,9 +572,7 @@ impl State {
             // move there when drawing them on the CPU gets expensive.
             let gpu = match v.mode {
                 RendererMode::Gpu => true,
-                RendererMode::Auto => {
-                    (v.want_gpu || self.host.shows_shader(v.id)) && !self.gpu_broken
-                }
+                RendererMode::Auto => (v.want_gpu || self.host.shows_shader(v.id)) && !v.no_gpu,
                 RendererMode::Cpu => false,
             };
             if !gpu {
@@ -524,19 +581,29 @@ impl State {
                 v.cost.reset();
                 self.host.renderer_changed(v.id, Some(ActiveRenderer::Cpu));
             } else if let Err(e) = self.start_gpu(i) {
-                self.gpu_failed(i, &e)?;
+                if let Some(Err(lost)) = self.gpu.as_ref().map(gpu::Gpu::check) {
+                    self.device_lost(&lost)?;
+                    self.recover_device(i, &lost)?;
+                } else if self.views[i].device_retry.recovering() {
+                    // A driver that restarts can take a moment to return.
+                    self.recover_device(i, &e)?;
+                } else {
+                    self.gpu_failed(i, &e)?;
+                }
             }
         }
-        if matches!(self.views[i].paint, Paint::Gpu(_)) {
-            match self.draw_gpu(i, now) {
-                Ok(()) => return Ok(()),
-                Err(e) => self.gpu_failed(i, &e)?,
-            }
+        if matches!(self.views[i].paint, Paint::Gpu(_))
+            && let Err(e) = self.draw_gpu(i, now)
+        {
+            self.frame_failed(i, e)?;
         }
-        self.draw_cpu(i, now)
+        if matches!(self.views[i].paint, Paint::Cpu) {
+            self.draw_cpu(i, now)?;
+        }
+        Ok(())
     }
 
-    fn draw_gpu(&mut self, i: usize, now: Instant) -> Result<(), String> {
+    fn draw_gpu(&mut self, i: usize, now: Instant) -> Result<(), Failure> {
         let cpu_before = process::cpu_time();
         let v = &mut self.views[i];
         let size = v.pixels();
@@ -567,26 +634,31 @@ impl State {
             return Ok(());
         };
         let shader = matches!(frame.picture, Picture::Shader(_));
+        let mut failed_shader = None;
         match gpu.draw(surface, &frame, &texture, size) {
             Ok(()) => {}
-            Err(ShaderError::Gpu(e)) => return Err(e),
+            Err(Failure::Shader(e)) => failed_shader = Some(e),
             // With `auto` the software adapter can still run it.
-            Err(ShaderError::Compute(e)) if v.mode == RendererMode::Auto => return Err(e),
-            Err(ShaderError::Shader(e) | ShaderError::Compute(e)) => {
-                drop(texture);
-                log::error!("{}: {e}", v.name);
-                self.host.wallpaper_failed(id, &e);
-                self.host.redraw(id);
-                // No frame callback will arrive for the discarded texture.
-                v.retry_at = Some(now);
-                return Ok(());
+            Err(Failure::Unsupported(e)) if shader && v.mode != RendererMode::Auto => {
+                failed_shader = Some(e);
             }
+            Err(e) => return Err(e),
+        }
+        if let Some(e) = failed_shader {
+            drop(texture);
+            log::error!("{}: {e}", v.name);
+            self.host.wallpaper_failed(id, &e);
+            self.host.redraw(id);
+            // No frame callback will arrive for the discarded texture.
+            v.retry_at = Some(now);
+            return Ok(());
         }
         v.gpu_drawn = Some(now);
 
         let wl = v.layer.wl_surface();
         v.frame_pending = Some(wl.frame(&self.qh, FrameDone(id)));
         gpu.present(texture)?;
+        v.device_retry.recovered();
         let drawn = Drawn {
             presented: true,
             cpu: spent(cpu_before, process::cpu_time()),
@@ -635,17 +707,28 @@ impl State {
             }
             Picture::Shader(shader) => {
                 v.software = true;
-                match self.software.draw(&mut v.runner, shader) {
+                match self.software.draw(&mut v.runner, shader, now) {
                     Ok(g) => {
                         grid = g;
                         &grid
                     }
-                    Err(e) => {
+                    // The screen keeps its picture until the adapter is
+                    // back; no runner may keep a buffer of the lost one.
+                    Err(DrawError::Lost { retry, .. }) => {
+                        v.retry_at = Some(retry);
+                        self.host.redraw(id);
+                        self.views.iter_mut().for_each(|v| v.runner.reset());
+                        return Ok(());
+                    }
+                    Err(DrawError::Failed(e)) => {
                         let name = v.name.clone();
                         log::error!("{name}: {e}");
                         self.host.wallpaper_failed(id, &e);
                         self.host.redraw(id);
                         v.retry_at = Some(now);
+                        if self.software.name().is_none() {
+                            self.views.iter_mut().for_each(|v| v.runner.reset());
+                        }
                         return Ok(());
                     }
                 }
@@ -654,7 +737,7 @@ impl State {
         let shown = buffers
             .show(cpu, picture, &frame.placement, frame.background, &surface)
             .map_err(error)?;
-        if v.mode == RendererMode::Auto && !self.gpu_broken && !v.software {
+        if v.mode == RendererMode::Auto && !v.no_gpu && !v.software {
             v.measure(started, now);
         }
         if shown {
@@ -966,6 +1049,9 @@ impl OutputHandler for State {
             mode: self.host.renderer_mode(id),
             runner: Runner::new(),
             software: false,
+            no_gpu: false,
+            surface_retry: Retry::surface(),
+            device_retry: Retry::device(),
         };
         set_input_region(&self.compositor, &view, self.mouse);
         view.layer.commit();

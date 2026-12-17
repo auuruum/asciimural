@@ -9,6 +9,7 @@ use asciimural_core::{Grid, Placement, Rgb};
 use asciimural_render_gpu::{Layer, Renderer, ShaderError, ShaderLayer};
 use wgpu::{CurrentSurfaceTexture, PresentMode, TextureFormat};
 
+use crate::failure::Failure;
 use crate::{Frame, Picture};
 
 /// "Name (Backend, DeviceType)", for logs and resource reports.
@@ -136,18 +137,22 @@ impl Surface {
     }
 
     /// The next swapchain image at `(w, h)`, or `None` to try again later
-    /// (the surface timed out or is occluded).
+    /// (the surface timed out, is occluded or has no pixels). After an
+    /// error, drop this surface.
     pub fn acquire(
         &mut self,
         renderer: &Renderer,
         (w, h): (u32, u32),
-    ) -> Result<Option<wgpu::SurfaceTexture>, String> {
-        renderer.check()?;
+    ) -> Result<Option<wgpu::SurfaceTexture>, Failure> {
+        renderer.check().map_err(Failure::Device)?;
+        if w == 0 || h == 0 {
+            return Ok(None);
+        }
         let limit = renderer.device().limits().max_texture_dimension_2d;
         if w > limit || h > limit {
-            return Err(format!(
+            return Err(Failure::Unsupported(format!(
                 "{w} × {h} exceeds the GPU's {limit}-pixel texture limit"
-            ));
+            )));
         }
         if self.reconfigure || (w, h) != (self.config.width, self.config.height) {
             self.configure(renderer, (w, h))?;
@@ -171,26 +176,66 @@ impl Surface {
                 self.timeouts += 1;
                 Ok(None)
             }
-            CurrentSurfaceTexture::Timeout => Err("GPU surface repeatedly timed out".into()),
+            CurrentSurfaceTexture::Timeout => {
+                Err(Failure::Surface("GPU surface repeatedly timed out".into()))
+            }
             CurrentSurfaceTexture::Occluded => Ok(None),
             other => {
-                renderer.check()?;
-                Err(format!("can't acquire GPU surface texture: {other:?}"))
+                renderer.check().map_err(Failure::Device)?;
+                Err(Failure::Surface(format!(
+                    "can't acquire GPU surface texture: {other:?}"
+                )))
             }
         }
     }
 
-    fn configure(&mut self, renderer: &Renderer, (w, h): (u32, u32)) -> Result<(), String> {
+    fn configure(&mut self, renderer: &Renderer, (w, h): (u32, u32)) -> Result<(), Failure> {
         self.layer.forget();
         self.config.width = w;
         self.config.height = h;
-        self.surface.configure(renderer.device(), &self.config);
+        let device = renderer.device();
+        // wgpu reports a window that is gone as an error of the device.
+        // Catch it, or it would count against every other screen there.
+        let scopes = [
+            wgpu::ErrorFilter::Validation,
+            wgpu::ErrorFilter::OutOfMemory,
+            wgpu::ErrorFilter::Internal,
+        ]
+        .map(|filter| device.push_error_scope(filter));
+        self.surface.configure(device, &self.config);
+        let mut error = None;
+        for scope in scopes.into_iter().rev() {
+            error = pollster::block_on(scope.pop()).or(error);
+        }
+        renderer.check().map_err(Failure::Device)?;
+        if let Some(error) = error {
+            self.reconfigure = true;
+            return Err(Failure::Surface(format!(
+                "can't configure the GPU surface: {error}"
+            )));
+        }
         self.reconfigure = false;
-        renderer.check()
+        Ok(())
     }
 
     /// Draws `frame` into `texture`, acquired from this surface.
     pub fn draw(
+        &mut self,
+        renderer: &mut Renderer,
+        frame: &Frame<'_>,
+        texture: &wgpu::SurfaceTexture,
+        size: (u32, u32),
+    ) -> Result<(), Failure> {
+        let result = self.draw_picture(renderer, frame, texture, size);
+        result.map_err(|error| match (renderer.check(), error) {
+            // Whatever the frame reported, the cause is the device.
+            (Err(lost), _) => Failure::Device(lost),
+            (Ok(()), ShaderError::Shader(e)) => Failure::Shader(e),
+            (Ok(()), ShaderError::Compute(e) | ShaderError::Gpu(e)) => Failure::Unsupported(e),
+        })
+    }
+
+    fn draw_picture(
         &mut self,
         renderer: &mut Renderer,
         frame: &Frame<'_>,

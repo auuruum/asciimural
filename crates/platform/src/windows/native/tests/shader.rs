@@ -8,10 +8,11 @@ use super::super::graphics::{Api, Failure, Kind};
 use super::gpu::{Fake, Run, start};
 use super::*;
 use crate::ShaderFrame;
-use crate::software::Compute;
 use asciimural_core::Wallpaper;
 use asciimural_core::asc::ParamValue;
-use asciimural_shader::{Finish, GridSize, Input, Mouse, Program};
+use asciimural_shader::{
+    AdapterChoice, Compute, Finish, GridSize, Input, Mouse, Program, SharedDevice,
+};
 
 /// A shader that fills the screen with `params.tint`.
 pub(super) struct Scene {
@@ -47,9 +48,9 @@ impl Scene {
     }
 }
 
-const TINT: Rgb = Rgb::new(10, 200, 30);
+pub(super) const TINT: Rgb = Rgb::new(10, 200, 30);
 
-fn scene() -> Scene {
+pub(super) fn scene() -> Scene {
     let text = "asciimural 1\nkind = \"shader\"\nname = \"t\"\nabi = 1\n\n[params]\n\
                 tint = { type = \"color\", default = \"#ff0000\", label = \"Tint\" }\n---\n@wgsl\n\
                 fn cell(c: Cell) -> Out { return draw(32u, params.tint, params.tint); }\n";
@@ -62,7 +63,7 @@ fn scene() -> Scene {
     }
 }
 
-fn shader_host(mode: RendererMode) -> Still {
+pub(super) fn shader_host(mode: RendererMode) -> Still {
     let mut host = still();
     host.mode = mode;
     host.shaders.insert(1, scene());
@@ -74,10 +75,15 @@ fn shader_host(mode: RendererMode) -> Still {
 struct FakeWarp {
     clock: Rc<Shared<Duration>>,
     cost: Duration,
+    /// Set to lose this device; it stays lost.
+    lost: Arc<Mutex<bool>>,
+    dead: bool,
 }
 
 impl Compute for FakeWarp {
     fn draw(&mut self, _: &mut Runner, frame: &ShaderFrame<'_>) -> Result<Grid, String> {
+        self.dead |= std::mem::take(&mut *self.lost.lock().unwrap());
+        self.check()?;
         self.clock.set(self.clock.get() + self.cost);
         let ParamValue::Color(tint) = frame.input.params[0] else {
             panic!("the color param")
@@ -88,6 +94,15 @@ impl Compute for FakeWarp {
             Cell::blank(tint, tint),
         ))
     }
+    fn check(&self) -> Result<(), String> {
+        if self.dead {
+            return Err(format!("{} failed: device lost", self.name()));
+        }
+        Ok(())
+    }
+    fn is_software(&self) -> bool {
+        true
+    }
     fn name(&self) -> String {
         "Fake WARP (Dx12, software)".into()
     }
@@ -96,15 +111,27 @@ impl Compute for FakeWarp {
 /// Replaces the software adapter and the CPU clock. Returns how often the
 /// adapter was opened.
 fn warp(devices: &mut Devices, cost: Duration) -> Rc<Shared<usize>> {
+    warp_losing(devices, cost, Arc::default())
+}
+
+/// Like [`warp`]; setting `lost` loses the open adapter once.
+pub(super) fn warp_losing(
+    devices: &mut Devices,
+    cost: Duration,
+    lost: Arc<Mutex<bool>>,
+) -> Rc<Shared<usize>> {
     let clock = Rc::new(Shared::new(Duration::ZERO));
     let opened = Rc::new(Shared::new(0));
     let (time, count) = (Rc::clone(&clock), Rc::clone(&opened));
     devices.cpu_time = Box::new(move || Some(time.get()));
-    devices.software = Software::with(move || {
+    devices.software = SharedDevice::with(AdapterChoice::Software, move |choice| {
+        assert_eq!(choice, AdapterChoice::Software);
         count.set(count.get() + 1);
         Ok(Box::new(FakeWarp {
             clock: Rc::clone(&clock),
             cost,
+            lost: Arc::clone(&lost),
+            dead: false,
         }))
     });
     opened
@@ -114,7 +141,8 @@ fn warp(devices: &mut Devices, cost: Duration) -> Rc<Shared<usize>> {
 fn no_warp(devices: &mut Devices) -> Rc<Shared<usize>> {
     let opened = Rc::new(Shared::new(0));
     let count = Rc::clone(&opened);
-    devices.software = Software::with(move || {
+    devices.software = SharedDevice::with(AdapterChoice::Software, move |choice| {
+        assert_eq!(choice, AdapterChoice::Software);
         count.set(count.get() + 1);
         Err("no software GPU adapter for shaders on the CPU: WARP did not start".into())
     });
@@ -134,12 +162,12 @@ fn present(run: &Run) -> (ScreenId, Rgb) {
     (id, Rgb::new(r, g, b))
 }
 
-fn software_names(host: &Still) -> Vec<Option<&str>> {
+pub(super) fn software_names(host: &Still) -> Vec<Option<&str>> {
     let names = host.adapters.iter().map(|a| a.software.as_deref());
     names.collect()
 }
 
-const WARP: Option<&str> = Some("Fake WARP (Dx12, software)");
+pub(super) const WARP: Option<&str> = Some("Fake WARP (Dx12, software)");
 
 #[test]
 fn auto_runs_shaders_on_hardware_and_reports_their_gpu_time() {
@@ -248,7 +276,7 @@ fn missing_compute_names_both_reasons_and_is_not_probed_every_frame() {
     let mut host = shader_host(RendererMode::Auto);
     host.ticks_per_color = Some(1);
     let (mut fake, log, _) = Fake::new(&[Api::Dx12], &[]);
-    fake.shader_errors = vec![Failure::Compute(
+    fake.shader_errors = vec![Failure::Unsupported(
         "this GPU can't run compute shaders".into(),
     )];
     let (events, mut run, mut devices) = start(fake);
@@ -279,7 +307,7 @@ fn missing_compute_names_both_reasons_and_is_not_probed_every_frame() {
 fn explicit_gpu_without_compute_fails_the_shader_but_keeps_the_gpu() {
     let mut host = shader_host(RendererMode::Gpu);
     let (mut fake, log, presented) = Fake::new(&[Api::Dx12], &[]);
-    fake.shader_errors = vec![Failure::Compute(
+    fake.shader_errors = vec![Failure::Unsupported(
         "this GPU can't run compute shaders".into(),
     )];
     let (events, mut run, mut devices) = start(fake);
@@ -385,6 +413,12 @@ fn cpu_time_of_software_worker_threads_counts() {
                 Cell::blank(TINT, TINT),
             ))
         }
+        fn check(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn is_software(&self) -> bool {
+            true
+        }
         fn name(&self) -> String {
             "Workers".into()
         }
@@ -395,7 +429,7 @@ fn cpu_time_of_software_worker_threads_counts() {
     let mut host = shader_host(RendererMode::Cpu);
     let (fake, _, _) = Fake::new(&[], &[]);
     let (events, mut run, mut devices) = start(fake);
-    devices.software = Software::with(|| Ok(Box::new(Workers)));
+    devices.software = SharedDevice::with(AdapterChoice::Software, |_| Ok(Box::new(Workers)));
     let shell = std::thread::spawn(move || {
         run.shell.sync(vec![display("a", 0, 1920, 96)]);
         present(&run);

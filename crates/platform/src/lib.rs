@@ -18,6 +18,8 @@ pub use asciimural_shader::ShaderFrame;
 
 #[cfg(any(windows, test, all(unix, not(target_os = "macos"))))]
 mod auto;
+#[cfg(any(windows, test, all(unix, not(target_os = "macos"))))]
+mod failure;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod gnome;
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
@@ -31,8 +33,6 @@ pub mod manager;
 pub mod notify;
 pub mod power;
 pub mod process;
-#[cfg(any(windows, test, all(unix, not(target_os = "macos"))))]
-mod software;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod wayland;
 #[cfg(any(windows, test))]

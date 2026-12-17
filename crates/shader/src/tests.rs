@@ -1,7 +1,10 @@
 use asciimural_core::asc::ParamValue;
 use asciimural_core::{Rgb, Wallpaper};
 
+use std::cell::{Cell as Shared, RefCell};
+use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
 
 use super::*;
 
@@ -422,4 +425,241 @@ fn time_dt_and_frame() {
         .run(&mut runner, &program, SIZE, &input(9.0, &[]))
         .unwrap();
     assert_eq!(g.get(0, 0).unwrap().fg.r, 255);
+}
+
+/// A device that draws one blank grid of its own size, or fails when told.
+struct Fake {
+    software: bool,
+    broken: Rc<Shared<bool>>,
+}
+
+impl Compute for Fake {
+    fn draw(&mut self, _: &mut Runner, frame: &ShaderFrame<'_>) -> Result<Grid, String> {
+        self.check()?;
+        if frame.input.seed == BAD_SHADER {
+            return Err("bad shader".into());
+        }
+        Ok(Grid::new(1, 1, Cell::blank(Rgb::BLACK, Rgb::BLACK)))
+    }
+    fn check(&self) -> Result<(), String> {
+        if self.broken.get() {
+            return Err(format!("{} failed: device lost", self.name()));
+        }
+        Ok(())
+    }
+    fn is_software(&self) -> bool {
+        self.software
+    }
+    fn name(&self) -> String {
+        if self.software { "Soft" } else { "Hard" }.into()
+    }
+}
+
+const BAD_SHADER: u32 = 99;
+const MS: Duration = Duration::from_millis(1);
+
+/// A shared device whose real ones are fakes: the choices it opened, and a
+/// switch that breaks the open one.
+struct Bench {
+    device: SharedDevice,
+    opened: Rc<RefCell<Vec<AdapterChoice>>>,
+    /// Breaks the open device.
+    broken: Rc<Shared<bool>>,
+    /// No adapter can be opened.
+    absent: Rc<Shared<bool>>,
+    program: Program,
+    start: Instant,
+}
+
+impl Bench {
+    fn new(choice: AdapterChoice) -> Bench {
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let broken = Rc::new(Shared::new(false));
+        let absent = Rc::new(Shared::new(false));
+        let (log, switch, none) = (opened.clone(), broken.clone(), absent.clone());
+        let device = SharedDevice::with(choice, move |choice| {
+            log.borrow_mut().push(choice);
+            if none.get() {
+                return Err("no adapter".into());
+            }
+            switch.set(false);
+            Ok(Box::new(Fake {
+                software: choice == AdapterChoice::Software,
+                broken: switch.clone(),
+            }))
+        });
+        let source = "fn cell(c: Cell) -> Out { return draw(32u, vec3f(0.0), vec3f(0.0)); }\n";
+        Bench {
+            device,
+            opened,
+            broken,
+            absent,
+            program: compile("", source).unwrap(),
+            start: Instant::now(),
+        }
+    }
+
+    /// Draws a frame `ms` after the start.
+    fn draw(&mut self, ms: u32, seed: u32) -> Result<Grid, DrawError> {
+        let frame = ShaderFrame {
+            program: &self.program,
+            size: SIZE,
+            input: Input {
+                seed,
+                ..input(0.0, &[])
+            },
+            finish: &Finish::none(),
+        };
+        self.device
+            .draw(&mut Runner::new(), &frame, self.start + MS * ms)
+    }
+
+    /// Loses the device at `ms`; returns the delay before the next attempt.
+    fn lose(&mut self, ms: u32) -> Option<Duration> {
+        self.broken.set(true);
+        match self.draw(ms, 0).unwrap_err() {
+            DrawError::Lost { error, retry } => {
+                assert!(error.contains("device lost"), "{error}");
+                Some(retry - (self.start + MS * ms))
+            }
+            DrawError::Failed(error) => {
+                assert!(error.contains("device lost"), "{error}");
+                None
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lost_device_is_closed_and_reopened_after_a_delay() {
+    let mut b = Bench::new(AdapterChoice::Software);
+    b.draw(0, 0).unwrap();
+    assert_eq!(b.device.name().as_deref(), Some("Soft"));
+    assert_eq!(b.lose(10), Some(MS * 500));
+    assert_eq!(b.device.name(), None, "not reported while it is gone");
+    // Other targets that still ask don't use or reopen it early.
+    assert!(matches!(b.draw(500, 0), Err(DrawError::Lost { .. })));
+    assert_eq!(b.opened.borrow().len(), 1);
+    b.draw(510, 0).unwrap();
+    assert_eq!(b.opened.borrow().len(), 2);
+    assert_eq!(b.device.name().as_deref(), Some("Soft"));
+}
+
+#[test]
+fn a_device_that_keeps_failing_is_given_up_with_its_reason() {
+    let mut b = Bench::new(AdapterChoice::Software);
+    b.draw(0, 0).unwrap();
+    assert_eq!(b.lose(0), Some(MS * 500));
+    // One good frame in between doesn't refill the attempts.
+    b.draw(500, 0).unwrap();
+    assert_eq!(b.lose(600), Some(MS * 3_000));
+    b.draw(3_600, 0).unwrap();
+    assert_eq!(b.lose(3_700), None);
+    for ms in [3_701, 30_000, 63_000] {
+        assert!(matches!(b.draw(ms, 0), Err(DrawError::Failed(_))));
+    }
+    assert_eq!(b.opened.borrow().len(), 3, "not probed on every frame");
+    assert!(
+        b.opened
+            .borrow()
+            .iter()
+            .all(|c| *c == AdapterChoice::Software)
+    );
+    // After a calm minute it may try again.
+    b.draw(63_701, 0).unwrap();
+    assert_eq!(b.lose(130_000), Some(MS * 500));
+}
+
+#[test]
+fn an_adapter_missing_after_a_reset_is_waited_for() {
+    let mut b = Bench::new(AdapterChoice::Hardware);
+    b.draw(0, 0).unwrap();
+    b.lose(0);
+    // The driver is still restarting.
+    b.absent.set(true);
+    let Err(DrawError::Lost { error, retry }) = b.draw(500, 0) else {
+        panic!("expected another attempt")
+    };
+    assert_eq!(
+        (error.as_str(), retry),
+        ("no adapter", b.start + MS * 3_500)
+    );
+    b.absent.set(false);
+    b.draw(3_500, 0).unwrap();
+}
+
+#[test]
+fn any_moves_to_software_once_hardware_keeps_failing() {
+    let mut b = Bench::new(AdapterChoice::Any);
+    b.draw(0, 0).unwrap();
+    assert_eq!(b.device.name().as_deref(), Some("Hard"));
+    b.lose(0);
+    b.draw(500, 0).unwrap();
+    b.lose(500);
+    b.draw(3_500, 0).unwrap();
+    assert_eq!(b.lose(3_500), Some(Duration::ZERO), "at once");
+    b.draw(3_500, 0).unwrap();
+    assert_eq!(b.device.name().as_deref(), Some("Soft"));
+    assert_eq!(b.opened.borrow().last(), Some(&AdapterChoice::Software));
+}
+
+#[test]
+fn a_bad_shader_is_not_a_lost_device() {
+    let mut b = Bench::new(AdapterChoice::Software);
+    let error = b.draw(0, BAD_SHADER).unwrap_err();
+    assert_eq!(error, DrawError::Failed("bad shader".into()));
+    b.draw(1, 0).unwrap();
+    assert_eq!(b.opened.borrow().len(), 1, "the same device");
+}
+
+#[test]
+fn a_missing_adapter_is_probed_once_until_nobody_asks() {
+    let mut b = Bench::new(AdapterChoice::Software);
+    b.absent.set(true);
+    for ms in [0, 1, 100_000] {
+        assert_eq!(b.draw(ms, 0), Err(DrawError::Failed("no adapter".into())));
+    }
+    assert_eq!(b.opened.borrow().len(), 1);
+    b.device.release_unless(true);
+    assert!(b.draw(100_001, 0).is_err());
+    assert_eq!(b.opened.borrow().len(), 1);
+    b.device.release_unless(false);
+    assert!(b.draw(100_002, 0).is_err());
+    assert_eq!(b.opened.borrow().len(), 2);
+}
+
+/// Buffers of a lost device must never reach its replacement, even when the
+/// same scene goes on with the same runner.
+#[test]
+fn a_runner_starts_over_on_another_device() {
+    let Some(mut first) = device() else { return };
+    let program = compile(
+        "memory = true\n",
+        "fn cell(c: Cell) -> Out {
+    let me = prev(i32(c.col), i32(c.row));
+    return draw_state(48u + u32(me.x), vec3f(1.0), vec3f(0.0), vec4f(me.x + 1.0, 0.0, 0.0, 0.0));
+}
+",
+    )
+    .unwrap();
+    let choice = if first.is_software() {
+        AdapterChoice::Software
+    } else {
+        AdapterChoice::Hardware
+    };
+    let mut second = Gpu::open(choice).unwrap();
+    let mut runner = Runner::new();
+    let mut draw = |gpu: &mut Gpu, time| {
+        let grid = gpu.run(&mut runner, &program, SIZE, &input(time, &[]));
+        grid.unwrap().get(0, 0).unwrap().ch
+    };
+    assert_eq!(draw(&mut first, 0.0), '0');
+    assert_eq!(draw(&mut first, 0.1), '1');
+    assert_eq!(
+        draw(&mut second, 0.2),
+        '0',
+        "memory is gone with its device"
+    );
+    assert_eq!(draw(&mut second, 0.3), '1');
+    assert_eq!(second.check(), Ok(()));
 }

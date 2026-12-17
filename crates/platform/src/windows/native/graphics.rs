@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use asciimural_core::{Grid, Placement, Rgb};
 
+pub(super) use crate::failure::Failure;
 use crate::{Adapters, Frame, Picture, ScreenId};
 
 /// What a native presentation window was created for.
@@ -98,20 +99,6 @@ pub(super) struct Lost {
     pub kept: Option<Kept>,
 }
 
-/// Why a GPU frame wasn't presented.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Failure {
-    /// The window's swapchain failed (for example, Explorer destroyed the
-    /// window); its device still works.
-    Surface(String),
-    /// The device failed; every screen it serves is affected.
-    Device(String),
-    /// This GPU can't run this shader; the swapchain and device still work.
-    Shader(String),
-    /// The device has no compute shaders: it can't run any shader.
-    Compute(String),
-}
-
 /// Hardware devices and swapchains for the outputs on the GPU path. One
 /// device is shared by every output its adapter can present to.
 pub(super) trait Graphics {
@@ -125,7 +112,9 @@ pub(super) trait Graphics {
     fn next_api(&mut self, tried: &[Api]) -> Option<Api>;
     /// Starts presenting screen `id` with `api` on `window`. The window
     /// stays valid until [`Graphics::close`].
-    fn open(&mut self, id: ScreenId, api: Api, window: NativeWindow) -> Result<(), String>;
+    /// [`Failure::Surface`] means this window is gone, anything else that
+    /// `api` can't present on this screen.
+    fn open(&mut self, id: ScreenId, api: Api, window: NativeWindow) -> Result<(), Failure>;
     /// Draws and presents a frame of `size` pixels. `force` presents even
     /// if the screen already shows it.
     fn draw(
@@ -159,8 +148,8 @@ impl Graphics for NoGraphics {
     fn next_api(&mut self, _: &[Api]) -> Option<Api> {
         None
     }
-    fn open(&mut self, _: ScreenId, _: Api, _: NativeWindow) -> Result<(), String> {
-        Err("no GPU".into())
+    fn open(&mut self, _: ScreenId, _: Api, _: NativeWindow) -> Result<(), Failure> {
+        Err(Failure::Device("no GPU".into()))
     }
     fn draw(
         &mut self,

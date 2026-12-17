@@ -13,6 +13,7 @@ use asciimural_core::layout::CellMetrics;
 use asciimural_daemon::scene::{Compiled, Offscreen, Prepared, View};
 use asciimural_platform::{Button, PointerEvent, Screen};
 use asciimural_render_cpu::{Canvas, Damage, Font, PixelFormat, Renderer, Shown};
+use asciimural_shader::DrawError;
 use egui::{ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Ui};
 
 use crate::remote::Entry;
@@ -193,11 +194,22 @@ impl Previews {
         if let Some(due) = p.view.next_frame(p.start, now, t, MAX_FPS, false) {
             if due <= now {
                 let frame = p.view.frame(now, t);
-                let grid = match self.shaders.grid(&frame, &mut p.runner) {
+                let grid = match self.shaders.grid(&frame, &mut p.runner, now) {
                     Ok(grid) => grid,
-                    Err(e) => {
+                    // Every shader preview keeps its picture and starts
+                    // over once the device is back.
+                    Err(DrawError::Lost { retry, .. }) => {
+                        p.view.redraw();
+                        paint(ui, p.texture.as_ref(), rect, radius);
+                        self.next = Some(self.next.map_or(retry, |n| n.min(retry)));
+                        self.map.values_mut().for_each(|p| p.runner.reset());
+                        return;
+                    }
+                    Err(DrawError::Failed(e)) => {
                         // The error scene is drawn on the next pass.
                         p.view.fail(&e);
+                        // The device may be lost for good.
+                        p.runner.reset();
                         ui.ctx().request_repaint();
                         return;
                     }
@@ -243,13 +255,7 @@ impl Previews {
             }
         }
 
-        if let Some(texture) = &p.texture {
-            egui::Image::new(texture)
-                .corner_radius(radius)
-                .paint_at(ui, rect);
-        } else {
-            ui.painter().rect_filled(rect, radius, egui::Color32::BLACK);
-        }
+        paint(ui, p.texture.as_ref(), rect, radius);
     }
 
     /// Call once per frame after all previews: schedules the next repaint
@@ -261,6 +267,16 @@ impl Previews {
         if let (Some(next), Clock::Real) = (self.next.take(), self.clock) {
             ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
         }
+    }
+}
+
+fn paint(ui: &Ui, texture: Option<&TextureHandle>, rect: Rect, radius: CornerRadius) {
+    if let Some(texture) = texture {
+        egui::Image::new(texture)
+            .corner_radius(radius)
+            .paint_at(ui, rect);
+    } else {
+        ui.painter().rect_filled(rect, radius, egui::Color32::BLACK);
     }
 }
 
@@ -350,4 +366,183 @@ fn screen_for(scale: Scale, px: (u32, u32)) -> (Screen, f32) {
 pub fn fit_rect(outer: Rect, w: f32, h: f32) -> Rect {
     let s = (outer.width() / w).min(outer.height() / h);
     Rect::from_center_size(outer.center(), egui::vec2(w * s, h * s))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell as Shared, RefCell};
+    use std::rc::Rc;
+
+    use asciimural_core::{Cell, Grid, Rgb, Wallpaper, builtin};
+    use asciimural_shader::{AdapterChoice, Compute, Runner, ShaderFrame, SharedDevice};
+    use egui_kittest::Harness;
+
+    use super::*;
+
+    /// Draws one color per opened device until `broken`.
+    struct Fake {
+        color: Rgb,
+        broken: Rc<Shared<bool>>,
+        draws: Rc<Shared<usize>>,
+    }
+
+    impl Compute for Fake {
+        fn draw(&mut self, _: &mut Runner, frame: &ShaderFrame<'_>) -> Result<Grid, String> {
+            self.check()?;
+            self.draws.set(self.draws.get() + 1);
+            let (cols, rows) = (frame.size.cols as usize, frame.size.rows as usize);
+            Ok(Grid::new(cols, rows, Cell::blank(self.color, self.color)))
+        }
+        fn check(&self) -> Result<(), String> {
+            if self.broken.get() {
+                return Err("device lost".into());
+            }
+            Ok(())
+        }
+        fn is_software(&self) -> bool {
+            self.color == SOFT
+        }
+        fn name(&self) -> String {
+            "Fake".into()
+        }
+    }
+
+    const HARD: Rgb = Rgb::new(200, 30, 10);
+    const SOFT: Rgb = Rgb::new(10, 30, 200);
+
+    struct Bench {
+        previews: Previews,
+        entries: Vec<Entry>,
+        start: Instant,
+        broken: Rc<Shared<bool>>,
+        draws: Rc<Shared<usize>>,
+        opened: Rc<RefCell<Vec<AdapterChoice>>>,
+    }
+
+    impl Bench {
+        /// Two shader previews and a grid.
+        fn new() -> Bench {
+            let shader = |seed: u32| {
+                let source = format!(
+                    "asciimural 1\nkind = \"shader\"\nname = \"t{seed}\"\nabi = 1\n---\n@wgsl\n\
+                     fn cell(c: Cell) -> Out {{ return draw(35u, vec3f(1.0), vec3f(0.0)); }}\n"
+                );
+                let wallpaper = Wallpaper::parse(&source).unwrap().wallpaper;
+                Entry::new(format!("t{seed}"), false, wallpaper)
+            };
+            let moon = Entry::new("moon".into(), true, builtin::get("moon").unwrap());
+            let start = Instant::now();
+            let broken = Rc::new(Shared::new(false));
+            let draws = Rc::new(Shared::new(0));
+            let opened = Rc::new(RefCell::new(Vec::new()));
+            let mut previews = Previews::new(Clock::Frozen(start));
+            let (switch, count, log) = (broken.clone(), draws.clone(), opened.clone());
+            previews.shaders =
+                Offscreen::with(SharedDevice::with(AdapterChoice::Any, move |choice| {
+                    log.borrow_mut().push(choice);
+                    switch.set(false);
+                    Ok(Box::new(Fake {
+                        color: if choice == AdapterChoice::Software {
+                            SOFT
+                        } else {
+                            HARD
+                        },
+                        broken: switch.clone(),
+                        draws: count.clone(),
+                    }))
+                }));
+            Bench {
+                previews,
+                entries: vec![shader(1), shader(2), moon],
+                start,
+                broken,
+                draws,
+                opened,
+            }
+        }
+
+        fn show(&mut self, ui: &mut Ui) {
+            self.previews.next = None;
+            for (i, entry) in self.entries.iter().enumerate() {
+                let rect = Rect::from_min_size(
+                    egui::pos2(10.0, 10.0 + 90.0 * i as f32),
+                    egui::vec2(120.0, 80.0),
+                );
+                let subject = Subject {
+                    entry,
+                    look: &ScreenConfig::default(),
+                    scale: Scale::Own,
+                    params: &[],
+                };
+                self.previews.show(ui, &entry.spec, rect, subject, 0.0);
+            }
+        }
+
+        /// The color in the middle of preview `key`.
+        fn color(&self, key: &str) -> Rgb {
+            let canvas = &self.previews.map[key].canvas;
+            let at = (canvas.height() / 2 * canvas.width() + canvas.width() / 2) as usize * 4;
+            let p = &canvas.pixels()[at..at + 3];
+            Rgb::new(p[0], p[1], p[2])
+        }
+
+        fn failed(&self) -> Vec<&str> {
+            let mut failed: Vec<_> = self.previews.map.iter().collect();
+            failed.retain(|(_, p)| p.view.wallpaper.is_error());
+            failed.into_iter().map(|(key, _)| key.as_str()).collect()
+        }
+    }
+
+    /// Shows all previews `ms` after the start.
+    fn at(harness: &mut Harness<'_, Bench>, ms: u64) {
+        let bench = harness.state_mut();
+        bench.previews.clock = Clock::Frozen(bench.start + Duration::from_millis(ms));
+        harness.step();
+    }
+
+    fn harness() -> Harness<'static, Bench> {
+        Harness::builder()
+            .with_size(egui::vec2(200.0, 300.0))
+            .build_ui_state(|ui, bench: &mut Bench| bench.show(ui), Bench::new())
+    }
+
+    #[test]
+    fn previews_keep_their_picture_while_a_lost_device_recovers() {
+        let mut h = harness();
+        at(&mut h, 100);
+        assert_eq!((h.state().color("t1"), h.state().color("t2")), (HARD, HARD));
+        h.state().broken.set(true);
+        let draws = h.state().draws.get();
+        for ms in [200, 300, 500] {
+            at(&mut h, ms);
+            let b = h.state();
+            assert_eq!((b.color("t1"), b.color("t2")), (HARD, HARD));
+            let retry = b.start + Duration::from_millis(700);
+            assert!(b.previews.next.unwrap() <= retry, "asks to be repainted");
+            assert!(b.previews.map["t1"].texture.is_some());
+        }
+        assert_eq!(h.state().opened.borrow().len(), 1, "not before its delay");
+        at(&mut h, 700);
+        assert_eq!(h.state().opened.borrow().len(), 2);
+        assert_eq!(h.state().draws.get(), draws + 2, "both play on");
+        assert!(h.state().failed().is_empty(), "{:?}", h.state().failed());
+    }
+
+    #[test]
+    fn previews_move_to_software_when_the_gpu_keeps_failing() {
+        let mut h = harness();
+        for ms in [100, 1_000, 5_000] {
+            at(&mut h, ms);
+            at(&mut h, ms + 500);
+            assert_eq!(h.state().color("t1"), HARD);
+            h.state().broken.set(true);
+            at(&mut h, ms + 600);
+        }
+        at(&mut h, 5_700);
+        at(&mut h, 5_800);
+        let b = h.state();
+        assert_eq!((b.color("t1"), b.color("t2")), (SOFT, SOFT));
+        assert_eq!(b.opened.borrow().len(), 4);
+        assert!(b.failed().is_empty());
+    }
 }

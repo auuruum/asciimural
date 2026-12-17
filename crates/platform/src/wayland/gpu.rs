@@ -3,7 +3,7 @@
 
 use std::ptr::NonNull;
 
-use asciimural_render_gpu::{Renderer, ShaderError};
+use asciimural_render_gpu::Renderer;
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WaylandDisplayHandle,
     WaylandWindowHandle, WindowHandle,
@@ -12,6 +12,7 @@ use smithay_client_toolkit::shell::{WaylandSurface, wlr_layer::LayerSurface};
 use wayland_client::{Connection, Proxy};
 use wgpu::PresentMode;
 
+use crate::failure::Failure;
 use crate::gpu::{Surface, adapter_name, surface_config};
 use crate::{Frame, Waker};
 
@@ -128,6 +129,7 @@ impl Gpu {
         Ok(Surface::new(surface, config))
     }
 
+    /// Why the device is lost, if it is.
     pub fn check(&self) -> Result<(), String> {
         self.renderer.check()
     }
@@ -138,7 +140,7 @@ impl Gpu {
         frame: &Frame<'_>,
         texture: &wgpu::SurfaceTexture,
         size: (u32, u32),
-    ) -> Result<(), ShaderError> {
+    ) -> Result<(), Failure> {
         surface.draw(&mut self.renderer, frame, texture, size)
     }
 
@@ -155,9 +157,9 @@ impl Gpu {
         self.renderer.memory_bytes()
     }
 
-    pub fn present(&self, texture: wgpu::SurfaceTexture) -> Result<(), String> {
+    pub fn present(&self, texture: wgpu::SurfaceTexture) -> Result<(), Failure> {
         self.renderer.queue().present(texture);
-        self.check()
+        self.check().map_err(Failure::Device)
     }
 }
 
