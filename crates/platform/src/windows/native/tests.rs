@@ -2,6 +2,7 @@
 
 mod auto;
 mod gpu;
+mod recovery;
 mod shader;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +26,8 @@ pub(super) struct Still {
     skipped: usize,
     pub pointer_events: Vec<(ScreenId, PointerEvent)>,
     pub mode: RendererMode,
+    /// Screens with a renderer setting of their own.
+    pub modes: BTreeMap<ScreenId, RendererMode>,
     pub failed: Vec<(ScreenId, String)>,
     pub renderers: Vec<(ScreenId, Option<ActiveRenderer>)>,
     pub adapters: Vec<Adapters>,
@@ -75,19 +78,24 @@ impl Host for Still {
     fn mouse_mode(&self) -> MouseMode {
         MouseMode::Off
     }
-    fn renderer_mode(&self, _: ScreenId) -> RendererMode {
-        self.mode
+    fn renderer_mode(&self, id: ScreenId) -> RendererMode {
+        self.modes.get(&id).copied().unwrap_or(self.mode)
     }
     fn shows_shader(&self, id: ScreenId) -> bool {
         self.shaders.contains_key(&id)
     }
     fn wallpaper_failed(&mut self, id: ScreenId, message: &str) {
         let shader = self.shaders.remove(&id).is_some();
-        assert!(shader || self.mode == RendererMode::Gpu, "{message}");
+        assert!(
+            shader || self.renderer_mode(id) == RendererMode::Gpu,
+            "{message}"
+        );
         self.failed.push((id, message.to_owned()));
     }
     fn renderer_changed(&mut self, id: ScreenId, renderer: Option<ActiveRenderer>) {
-        assert!(self.mode != RendererMode::Cpu || renderer != Some(ActiveRenderer::Gpu));
+        assert!(
+            self.renderer_mode(id) != RendererMode::Cpu || renderer != Some(ActiveRenderer::Gpu)
+        );
         self.renderers.push((id, renderer));
     }
     fn redraw(&mut self, id: ScreenId) {
@@ -169,6 +177,7 @@ pub(super) fn still() -> Still {
         skipped: 0,
         pointer_events: Vec::new(),
         mode: RendererMode::Cpu,
+        modes: BTreeMap::new(),
         failed: Vec::new(),
         renderers: Vec::new(),
         adapters: Vec::new(),

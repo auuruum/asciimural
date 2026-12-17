@@ -29,7 +29,8 @@ With `renderer = "auto"`:
   paused behind a fullscreen app) moves back to the CPU. The GPU device
   closes when no screen uses it.
 - A GPU failure keeps the screen on the CPU, as before, and `auto` doesn't
-  try the GPU again until the `renderer` setting changes.
+  try the GPU again until the `renderer` setting changes. Shaders and
+  `gpu` first try a lost GPU again ([0031](0031-graphics-recovery.md)).
 
 `gpu` and `cpu` keep their meaning.
 

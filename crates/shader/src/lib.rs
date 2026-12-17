@@ -10,12 +10,16 @@
 //! - [`Gpu`]: a device of its own that runs a program and reads the cells
 //!   back into a [`Grid`], for the CPU renderer, `asciimural render`,
 //!   previews and tests.
+//! - [`SharedDevice`]: a [`Gpu`] opened on first use and reopened, a bounded
+//!   number of times, after the driver lost it.
 
 mod adapter;
 mod compile;
+mod recover;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -25,6 +29,7 @@ use bytemuck::{Pod, Zeroable};
 
 pub use adapter::{AdapterChoice, OpenError, install_hint};
 pub use compile::CompileError;
+pub use recover::{Compute, DrawError, Opened, Retry, SharedDevice};
 
 /// Seconds `dt` is capped to, so a paused screen doesn't jump.
 pub const MAX_DT: f32 = 0.1;
@@ -236,6 +241,9 @@ impl ShaderFrame<'_> {
 
 /// A program's compute pipeline on one device.
 pub struct Kernel {
+    /// The [`Kernels`] it was built for, which stands for its device: wgpu
+    /// compares devices by an id that two instances can both have.
+    device: u64,
     program: u64,
     memory: bool,
     pipeline: wgpu::ComputePipeline,
@@ -245,7 +253,7 @@ pub struct Kernel {
 impl Kernel {
     /// Builds the pipeline. Errors are caught here, so a bad shader never
     /// becomes an uncaptured device error.
-    pub fn new(device: &wgpu::Device, program: &Program) -> Result<Kernel, String> {
+    fn new(device: &wgpu::Device, owner: u64, program: &Program) -> Result<Kernel, String> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(&program.name),
@@ -299,6 +307,7 @@ impl Kernel {
             return Err(format!("the GPU rejected the shader: {e}"));
         }
         Ok(Kernel {
+            device: owner,
             program: program.id,
             memory: program.memory,
             pipeline,
@@ -311,23 +320,36 @@ impl Kernel {
     }
 }
 
-/// Kernels by program, most recently used first. Wallpapers come and go;
-/// a few stay compiled.
-#[derive(Default)]
-pub struct Kernels(Vec<Arc<Kernel>>);
+/// One device's kernels by program, most recently used first. Wallpapers
+/// come and go; a few stay compiled.
+pub struct Kernels {
+    /// Unique in this process.
+    device: u64,
+    recent: Vec<Arc<Kernel>>,
+}
+
+impl Default for Kernels {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Kernels {
+            device: NEXT.fetch_add(1, Ordering::Relaxed),
+            recent: Vec::new(),
+        }
+    }
+}
 
 impl Kernels {
     const KEEP: usize = 8;
 
     pub fn get(&mut self, device: &wgpu::Device, program: &Program) -> Result<Arc<Kernel>, String> {
-        if let Some(i) = self.0.iter().position(|k| k.program == program.id) {
-            let k = self.0.remove(i);
-            self.0.insert(0, k.clone());
+        if let Some(i) = self.recent.iter().position(|k| k.program == program.id) {
+            let k = self.recent.remove(i);
+            self.recent.insert(0, k.clone());
             return Ok(k);
         }
-        let k = Arc::new(Kernel::new(device, program)?);
-        self.0.insert(0, k.clone());
-        self.0.truncate(Self::KEEP);
+        let k = Arc::new(Kernel::new(device, self.device, program)?);
+        self.recent.insert(0, k.clone());
+        self.recent.truncate(Self::KEEP);
         Ok(k)
     }
 }
@@ -368,6 +390,8 @@ fn pack_params(values: &[ParamValue]) -> [[f32; 4]; asciimural_core::asc::MAX_PA
 }
 
 struct State {
+    /// Buffers work only on the device that made them.
+    device: u64,
     program: u64,
     size: GridSize,
     uniforms: wgpu::Buffer,
@@ -416,10 +440,9 @@ impl Runner {
     /// current run rather than starting over.
     pub fn continues(&self, kernel: &Kernel, size: GridSize, input: &Input<'_>) -> bool {
         self.scene == Some(input.scene)
-            && self
-                .state
-                .as_ref()
-                .is_some_and(|s| s.program == kernel.program && s.size == size)
+            && self.state.as_ref().is_some_and(|s| {
+                s.program == kernel.program && s.size == size && s.device == kernel.device
+            })
     }
 
     /// Frames run since the last reset.
@@ -587,6 +610,7 @@ impl State {
             vec![group(None, None)]
         };
         State {
+            device: kernel.device,
             program: kernel.program,
             size,
             uniforms,
@@ -704,7 +728,9 @@ impl Gpu {
         })
     }
 
-    fn check(&self) -> Result<(), String> {
+    /// Why the device is unusable from now on, if it is: the driver lost it
+    /// or reported an error that no frame caused.
+    pub fn check(&self) -> Result<(), String> {
         let failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
         match &*failure {
             Some(error) => Err(format!("{} failed: {error}", self.describe())),

@@ -433,6 +433,56 @@ Repeat on Windows 10 and 11 with the scratch config, `renderer = "auto"`,
 - [ ] Note how long the other screen freezes while the first GPU device
   opens, and whether the fullscreen app notices a release.
 
+#### Graphics recovery (#39; native verification pending)
+
+A lost window is replaced without touching the device or other screens. A
+lost device closes everything that used it and opens again after 0.5 s, then
+3 s. After a third loss within a minute, a shader in `auto` moves to WARP
+and `gpu` shows an error wallpaper with the reason. Other wallpapers in
+`auto` go on with GDI at once. See [ADR 0031](adr/0031-graphics-recovery.md).
+
+Evidence so far, kept apart:
+
+- **Automated, every OS:** Host-loop tests with a fake device that inject
+  losses during playback, a renderer switch, a paused still, a locked
+  session and software shaders, and check the windows requested, attempts,
+  reports and the frames of unaffected screens (`tests::recovery`). Tests of
+  the shared software and preview device do the same with a fake adapter.
+- **Native, unverified:** `hardware_survives_a_window_that_is_destroyed`
+  destroys a window under its swapchain, and
+  `a_removed_dx12_device_is_noticed_and_reopened` has the driver remove a
+  DirectX 12 device. Both need hardware and only compile so far:
+  `cargo test -p asciimural-platform -- hardware removed_dx12 --nocapture`
+- **Real desktop, Linux only:** on Hyprland with an NVIDIA GPU, a temporary
+  patch destroyed the Vulkan device and failed surfaces under three playing
+  screens. It recovered, gave up after the third loss and moved to lavapipe
+  (`auto`) or exited with the reason (`gpu`). This says nothing about
+  DirectX or Explorer.
+
+Repeat on Windows 10 and 11 with a scratch config and
+`RUST_LOG=asciimural_platform=info,asciimural_daemon=debug`. Use two
+screens if possible. No screenshots. Save your work first: these steps reset
+the graphics driver for every app.
+
+- [ ] Play a shader with `gpu`, then press Win+Ctrl+Shift+B, or run
+  `dxcap -forcetdr` as administrator (Graphics Tools feature). The log names
+  the loss once per screen, then the same adapter again. Both screens play;
+  `resources` shows the adapter and its memory again.
+- [ ] The same with Moon on `gpu`, which draws nothing by itself: it returns
+  within about 6 seconds. With Moon in `auto` nothing happens.
+- [ ] Reset again within a minute, twice. `auto` ends on WARP, `gpu` with an
+  error wallpaper that names the reason. Setting `renderer` again recovers.
+- [ ] One screen on `cpu` with a grid keeps its pace through a reset.
+- [ ] Disable and enable the display adapter in Device Manager, and update
+  the driver, while a shader plays. Note which device is used in between.
+- [ ] Restart Explorer during playback on both screens. Windows return, and
+  the log has no `device lost`. If it does, note how often.
+- [ ] Cover both screens with a fullscreen app, with `pause_behind_fullscreen
+  = false`, for a minute: no rising CPU use, no fresh windows.
+- [ ] Reset while the session is locked; it recovers after unlock.
+- [ ] Reset with shader previews visible in the app: they freeze for a
+  moment, then play on.
+
 #### Lock, sleep and display power (#28; native verification pending)
 
 The Windows listener checks the current session at startup and after wake

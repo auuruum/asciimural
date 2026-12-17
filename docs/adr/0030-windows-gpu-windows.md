@@ -46,7 +46,8 @@ loss. All of this needs native verification on both desktop layouts
 Shaders use the same swapchains and follow the renderer policy of
 [0024](0024-shader-wallpapers.md): on the software adapter (WARP) their
 cells are read back and drawn with GDI, never presented from WARP.
-Device-loss recovery and adapter preferences are separate decisions.
+Recovery from lost windows and devices is [0031](0031-graphics-recovery.md);
+adapter preferences are a separate decision.
 
 Other wallpapers in `auto` follow [0021](0021-auto-renderer-by-cost.md), per
 screen, with the same thresholds and code as Wayland:

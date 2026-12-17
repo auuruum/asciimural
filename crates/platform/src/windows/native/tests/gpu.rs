@@ -17,6 +17,30 @@ pub(super) struct Log {
     pub draws: Vec<(ScreenId, (u32, u32), bool)>,
     /// Device failure to report on the next check.
     pub fail: Option<String>,
+    /// The next draw loses its device.
+    pub hang: bool,
+    /// Every device is lost on the second frame of a swapchain.
+    pub keeps_hanging: bool,
+    /// Every window is lost on the second frame of its swapchain.
+    pub keeps_closing: bool,
+    /// Windows that Explorer closes before their swapchain opens.
+    pub vanish: usize,
+    /// Report this many unavailable swapchain images.
+    pub later: usize,
+    /// Every screen is larger than the GPU allows.
+    pub too_big: bool,
+    /// No adapter can be found for now.
+    pub absent: bool,
+    /// Which adapter presents on a screen; 0 unless set.
+    pub adapter: BTreeMap<ScreenId, u32>,
+    /// Adapters whose lost device still has swapchains.
+    pub dead: BTreeSet<u32>,
+}
+
+impl Log {
+    fn adapter(&self, id: ScreenId) -> u32 {
+        self.adapter.get(&id).copied().unwrap_or(0)
+    }
 }
 
 /// The last frame a fake swapchain shows, and its size.
@@ -31,11 +55,11 @@ pub(super) struct Fake {
     log: Arc<Mutex<Log>>,
     open: BTreeMap<ScreenId, (Api, Image)>,
     presented: mpsc::Sender<Presented>,
-    /// Report this many unavailable swapchain images first.
-    later: usize,
     /// For each window opened in turn, how many draws lose its surface.
     lost: Vec<usize>,
     lost_now: usize,
+    /// Swapchains that were drawn to.
+    used: BTreeMap<ScreenId, bool>,
     /// How each shader frame in turn fails.
     pub shader_errors: Vec<Failure>,
 }
@@ -51,9 +75,9 @@ impl Fake {
                 log: Arc::clone(&log),
                 open: BTreeMap::new(),
                 presented,
-                later: 0,
                 lost: Vec::new(),
                 lost_now: 0,
+                used: BTreeMap::new(),
                 shader_errors: Vec::new(),
             },
             log,
@@ -64,15 +88,31 @@ impl Fake {
 
 impl Graphics for Fake {
     fn next_api(&mut self, tried: &[Api]) -> Option<Api> {
-        self.log.lock().unwrap().probes += 1;
+        let mut log = self.log.lock().unwrap();
+        log.probes += 1;
+        if log.absent {
+            return None;
+        }
         self.apis.iter().copied().find(|api| !tried.contains(api))
     }
-    fn open(&mut self, id: ScreenId, api: Api, window: NativeWindow) -> Result<(), String> {
+    fn open(&mut self, id: ScreenId, api: Api, window: NativeWindow) -> Result<(), Failure> {
         assert_eq!(window.kind, api.window(), "{api:?} needs its own window");
         assert!(!self.open.contains_key(&id), "one swapchain per screen");
-        self.log.lock().unwrap().opened.push((id, api, window));
+        let mut log = self.log.lock().unwrap();
+        // DirectX returns the lost device until nothing uses it any more.
+        let adapter = log.adapter(id);
+        assert!(!log.dead.contains(&adapter), "reopened a lost device");
+        log.opened.push((id, api, window));
+        if log.vanish > 0 {
+            log.vanish -= 1;
+            return Err(Failure::Surface("the window is gone".into()));
+        }
+        drop(log);
         if self.refuse.contains(&api) {
-            return Err(format!("{} can't present here", api.name()));
+            return Err(Failure::Device(format!(
+                "{} can't present here",
+                api.name()
+            )));
         }
         self.open.insert(id, (api, None));
         self.lost_now = if self.lost.is_empty() {
@@ -89,8 +129,29 @@ impl Graphics for Fake {
         size: (u32, u32),
         force: bool,
     ) -> Result<Shown, Failure> {
+        assert!(size.0 > 0 && size.1 > 0, "a swapchain without pixels");
+        let mut log = self.log.lock().unwrap();
+        log.draws.push((id, size, force));
+        let adapter = log.adapter(id);
+        let used = std::mem::replace(self.used.entry(id).or_default(), true);
+        if std::mem::take(&mut log.hang) || (log.keeps_hanging && used) {
+            log.dead.insert(adapter);
+        }
+        if log.dead.contains(&adapter) {
+            return Err(Failure::Device("GPU device lost: hung".into()));
+        }
+        if log.keeps_closing && used {
+            return Err(Failure::Surface("surface lost".into()));
+        }
+        if log.too_big {
+            return Err(Failure::Unsupported("exceeds the texture limit".into()));
+        }
+        if log.later > 0 {
+            log.later -= 1;
+            return Ok(Shown::Later);
+        }
+        drop(log);
         let (_, shown) = self.open.get_mut(&id).expect("draw on an open swapchain");
-        self.log.lock().unwrap().draws.push((id, size, force));
         let grid = match &frame.picture {
             Picture::Grid(grid) => *grid,
             // Shader frames are always new.
@@ -100,10 +161,6 @@ impl Graphics for Fake {
             }
             Picture::Shader(_) => return Err(self.shader_errors.remove(0)),
         };
-        if self.later > 0 {
-            self.later -= 1;
-            return Ok(Shown::Later);
-        }
         if self.lost_now > 0 {
             self.lost_now -= 1;
             return Err(Failure::Surface("surface lost".into()));
@@ -126,19 +183,24 @@ impl Graphics for Fake {
         shader.then_some(Duration::from_micros(700))
     }
     fn close(&mut self, id: ScreenId) -> Option<Kept> {
+        self.used.remove(&id);
         let (_, image) = self.open.remove(&id)?;
         self.log.lock().unwrap().closed.push(id);
         Some(image?.0)
     }
     fn failures(&mut self) -> Vec<Lost> {
-        let Some(reason) = self.log.lock().unwrap().fail.take() else {
-            return Vec::new();
-        };
-        let ids: Vec<_> = self.open.keys().copied().collect();
+        let mut log = self.log.lock().unwrap();
+        let dead = std::mem::take(&mut log.dead);
+        let all = log.fail.take();
+        let ids = self.open.keys().copied();
+        let lost = |id: &ScreenId| all.is_some() || dead.contains(&log.adapter(*id));
+        let ids: Vec<_> = ids.filter(lost).collect();
+        drop(log);
+        let error = all.unwrap_or_else(|| "GPU device lost: hung".into());
         ids.into_iter()
             .map(|id| Lost {
                 id,
-                error: reason.clone(),
+                error: error.clone(),
                 kept: self.close(id),
             })
             .collect()
@@ -451,44 +513,6 @@ fn switching_back_to_cpu_closes_the_swapchain_before_releasing_its_window() {
 }
 
 #[test]
-fn a_failed_device_shows_the_reason_on_gdi_and_is_not_retried_every_frame() {
-    let mut host = gpu_host();
-    host.ticks_per_color = Some(1);
-    host.quit_after_wakes = 2;
-    let (fake, log, presented) = Fake::new(&[Api::Dx12], &[]);
-    let fail = Arc::clone(&log);
-    let (events, mut run, graphics) = start(fake);
-    let shell = std::thread::spawn(move || {
-        run.shell.sync(vec![display("a", 0, 1920, 96)]);
-        run.shell.handle();
-        presented.recv_timeout(Duration::from_secs(5)).unwrap();
-        // The device callback wakes the loop.
-        fail.lock().unwrap().fail = Some("GPU device lost: hung".into());
-        run.shell.send.send(Event::Wake).unwrap();
-        assert_eq!(run.shell.handle(), Request::Release(2));
-        assert_eq!(run.shell.handle(), Request::Window(1, Kind::Gdi));
-        for _ in 0..3 {
-            let frame = run
-                .frames
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap();
-            run.shell.send.send(Event::Returned(frame, true)).unwrap();
-        }
-        assert!(run.shell.requests.try_recv().is_err(), "no new GPU attempt");
-        run.shell.quit();
-    });
-    serve_with(&mut host, events, None, graphics);
-    shell.join().unwrap();
-    assert_eq!(log.lock().unwrap().opened.len(), 1);
-    let [(1, message)] = host.failed.as_slice() else {
-        panic!("{:?}", host.failed)
-    };
-    assert!(message.contains("GPU device lost: hung"));
-    assert!(host.adapters.last().unwrap().gpu.is_none());
-}
-
-#[test]
 fn explorer_loss_closes_the_swapchain_then_reopens_on_the_replacement_window() {
     let mut host = gpu_host();
     let (fake, log, presented) = Fake::new(&[Api::Dx12], &[]);
@@ -519,8 +543,8 @@ fn explorer_loss_closes_the_swapchain_then_reopens_on_the_replacement_window() {
 #[test]
 fn an_unavailable_swapchain_image_is_retried_without_losing_the_frame() {
     let mut host = gpu_host();
-    let (mut fake, log, presented) = Fake::new(&[Api::Dx12], &[]);
-    fake.later = 2;
+    let (fake, log, presented) = Fake::new(&[Api::Dx12], &[]);
+    log.lock().unwrap().later = 2;
     let (events, mut run, graphics) = start(fake);
     let shell = std::thread::spawn(move || {
         run.shell.sync(vec![display("a", 0, 1920, 96)]);
