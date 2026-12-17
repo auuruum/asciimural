@@ -26,6 +26,8 @@ pub(super) struct Still {
     pub ticks: BTreeMap<ScreenId, Vec<Instant>>,
     skipped: usize,
     pub pointer_events: Vec<(ScreenId, PointerEvent)>,
+    /// What [`Host::covered`] was told; a covered screen pauses.
+    pub coverage: Vec<(ScreenId, bool)>,
     pub mode: RendererMode,
     /// Screens with a renderer setting of their own.
     pub modes: BTreeMap<ScreenId, RendererMode>,
@@ -127,7 +129,12 @@ impl Host for Still {
         self.screens.remove(&id).unwrap();
         self.dirty.remove(&id);
     }
-    fn covered(&mut self, _: ScreenId, _: bool) {}
+    fn covered(&mut self, id: ScreenId, covered: bool) {
+        self.coverage.push((id, covered));
+        if !covered {
+            self.redraw(id);
+        }
+    }
     fn pointer(&mut self, id: ScreenId, event: PointerEvent, _: Instant) {
         self.pointer_events.push((id, event));
     }
@@ -138,6 +145,10 @@ impl Host for Still {
         unreachable!()
     }
     fn next_frame(&mut self, id: ScreenId, now: Instant) -> Option<Instant> {
+        let covered = self.coverage.iter().rev().find(|c| c.0 == id);
+        if covered.is_some_and(|&(_, covered)| covered) {
+            return None;
+        }
         let animated = match self.resting.lock().unwrap().get(&id) {
             Some(Rest::Paused) => return None,
             Some(Rest::Static) => false,
@@ -190,6 +201,7 @@ pub(super) fn still() -> Still {
         ticks: BTreeMap::new(),
         skipped: 0,
         pointer_events: Vec::new(),
+        coverage: Vec::new(),
         mode: RendererMode::Cpu,
         modes: BTreeMap::new(),
         preference: GpuPreference::Auto,
@@ -971,4 +983,55 @@ fn static_surface_repaints_on_damage_then_keeps_serving_after_stack_loss() {
     assert_eq!(host.shown, 2);
     assert!(host.screens.is_empty() && host.quit);
     assert_eq!(host.error.as_deref(), Some("stack lost"));
+}
+
+#[test]
+fn a_covered_screen_stops_drawing_while_the_others_go_on() {
+    let mut host = still();
+    host.ticks_per_color = Some(1);
+    let (send, events) = mpsc::channel();
+    let (frames, receive) = mpsc::channel();
+    send.send(Event::Ready(Pump {
+        frames,
+        requests: mpsc::channel().0,
+        wake: Box::new(|| true),
+    }))
+    .unwrap();
+    let mut outputs = Outputs::default();
+    outputs
+        .sync(
+            vec![display("a", 0, 1920, 96), display("b", 1920, 1920, 96)],
+            &send,
+            |_| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    let [a, b] = [0, 1920].map(|x| {
+        let view = outputs.views.values().find(|v| v.pixels.x == x).unwrap();
+        view.screen.id
+    });
+    // Queued before the loop starts, so `a` never draws while covered.
+    send.send(Event::Covered(a, true)).unwrap();
+    // A screen that is already gone.
+    send.send(Event::Covered(99, true)).unwrap();
+    let shell = std::thread::spawn(move || {
+        let next = || {
+            let frame = receive
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let id = frame.id;
+            send.send(Event::Returned(frame, true)).unwrap();
+            id
+        };
+        for _ in 0..3 {
+            assert_eq!(next(), b, "only the uncovered screen draws");
+        }
+        send.send(Event::Covered(a, false)).unwrap();
+        while next() != a {}
+        send.send(Event::Wake).unwrap();
+    });
+    serve(&mut host, events);
+    shell.join().unwrap();
+    assert_eq!(host.coverage, [(a, true), (a, false)]);
 }

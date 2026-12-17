@@ -1433,3 +1433,53 @@ async fn protocol_errors_and_partial_clients_do_not_stop_the_service() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn coverage_pauses_only_with_the_switch_on_and_forgets_unplugged_screens() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        "[playback]\npause_behind_fullscreen = false\n",
+    )
+    .unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| {
+        host.screen(&screen(1));
+        host.screen(&screen(2));
+    });
+    desktop.draw(1, 1).await;
+    desktop.draw(2, 1).await;
+    let later = || Instant::now() + Duration::from_secs(1);
+    desktop.call(move |host| {
+        host.covered(2, true);
+        assert!(host.next_frame(2, later()).is_some(), "the switch is off");
+    });
+    let mut client = desktop.connect().await;
+    let covered = |s: &Status, id| s.screens.iter().find(|v| v.id == id).unwrap().covered;
+    assert!(covered(&status(&mut client).await, 2));
+    let Response::Settings { toml, .. } = client.request(Request::GetSettings).await.unwrap()
+    else {
+        panic!("expected settings")
+    };
+    let edited = toml.replace(
+        "pause_behind_fullscreen = false",
+        "pause_behind_fullscreen = true",
+    );
+    assert_ne!(edited, toml);
+    let set = Request::SetSettings {
+        expected: toml,
+        toml: edited,
+    };
+    ok(&mut client, set).await;
+    desktop.call(move |host| {
+        assert_eq!(host.next_frame(2, later()), None);
+        assert!(host.next_frame(1, later()).is_some());
+        // Unplugged while covered, then back as a new screen.
+        host.screen_removed(2);
+        host.screen(&screen(3));
+    });
+    desktop.draw(3, 1).await;
+    let now = status(&mut client).await;
+    assert!(!covered(&now, 3) && now.screens.iter().all(|s| s.id != 2));
+    desktop.call(move |host| assert!(host.next_frame(3, later()).is_some()));
+}

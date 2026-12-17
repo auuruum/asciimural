@@ -88,7 +88,7 @@ See `docs/autostart.md`.
 | Mouse: motion, buttons and wheel over bare desktop; `everywhere` adds motion over apps only. Explorer keeps all input. | [Input verification and remaining native checks](testing/windows-input.md). |
 | No wallpaper keyboard acquisition, even with an enabled config from another OS. Preserve the settings for supported backends. | Opted-in script and Settings/Customize tests. Native keyboard support is [deferred](roadmap.md). |
 | GPU: `renderer = "gpu"` presents through DirectX 12, then Vulkan, on a fresh child window per API; never WARP. `auto` moves busy screens there and idle ones back. See [ADR 0030](adr/0030-windows-gpu-windows.md). | Offscreen Host tests with a fake device, hidden-window native test; neither desktop verified. See [checklist](#hardware-rendering-36-native-verification-pending). |
-| Fullscreen detection: the foreground window covers a monitor, or `SHQueryUserNotificationState`. | not yet |
+| Fullscreen detection: one opaque, visible, uncloaked, non-maximized top-level window spans the whole display. See [ADR 0034](adr/0034-windows-fullscreen-detection.md). | Rule and Host tests offscreen; native checks [pending](#fullscreen-pause-29-native-verification-pending). |
 | Opt-in login startup: owned per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry, daemon only. | Policy and offscreen Settings tests; native sign-in pending. See [checklist](testing/windows-login.md). |
 | Tray: `tray-icon`. | not yet |
 
@@ -269,6 +269,45 @@ and desktop observations, not screenshots.
 The automated Host tests simulate coverage; native fullscreen, session and
 power events are verified separately. The offscreen checks do not measure
 Windows timer jitter or GDI/Explorer performance.
+
+#### Fullscreen pause (#29; native verification pending)
+
+With `pause_behind_fullscreen` on, a display stops drawing while one opaque
+window spans all of it ([ADR 0034](adr/0034-windows-fullscreen-detection.md)).
+Other displays keep playing. Maximized, minimized, cloaked, layered,
+click-through, DirectComposition, tool and shaped windows never count, nor
+does a window that can't be read. Coverage is checked 100 ms after window
+events and once a second; it is independent of manual pause and session
+suspension. The log says `screen N: covered by a fullscreen app` and
+`screen N: no longer covered`; `status` shows `(covered)`.
+
+Offscreen tests cover the rule, hotplug, the event burst, the Host loop and
+the daemon switch. Check on Windows 10 and 11 with two displays, an animated
+wallpaper on each, `RUST_LOG=asciimural_platform=info` and
+`asciimural resources --watch`. Record OS build, GPU and display layout.
+
+- [ ] A borderless game and an exclusive-fullscreen game on one display:
+  that display drops to 0 FPS, the other keeps its rate. Alt-Tab, minimize
+  and quit each resume it within about 100 ms; leaving fullscreen in place
+  resumes within a second.
+- [ ] Fullscreen video in the Films & TV app, Edge and Chrome (F11 and the
+  player's button). Record which pause: DirectComposition windows are
+  expected not to, and the owner decides whether a narrower rule is safe.
+- [ ] Must not pause: a maximized window, a window one pixel short of the
+  display, the Xbox Game Bar and NVIDIA or Steam overlays over the desktop,
+  a fullscreen app on another virtual desktop, Task View and Start.
+- [ ] A window spanning both displays pauses both.
+- [ ] With the switch off in Settings, a game covers a display and it keeps
+  drawing; turning it on pauses it without a restart.
+- [ ] Pause manually behind a game, quit the game: still paused. Resume:
+  only the uncovered display draws again. Lock while covered, unlock after
+  closing the game: it draws again.
+- [ ] Unplug the covered display and plug it back while the game runs, and
+  change the arrangement so the game no longer spans it: no false pause,
+  no stuck display.
+- [ ] Idle overhead: with no fullscreen app, compare the daemon's CPU and
+  wake-ups (Process Explorer, `resources --watch`) against the previous
+  build for 60 s, desktop idle and while moving the mouse and opening menus.
 
 #### Hardware rendering (#36; native verification pending)
 

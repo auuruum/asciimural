@@ -2,6 +2,7 @@
 //! docs/research/windows/desktop.md. Never reposition a shell window.
 
 mod displays;
+mod fullscreen;
 mod session;
 
 use std::cell::{Cell, RefCell};
@@ -27,7 +28,9 @@ use windows_sys::core::w;
 use super::super::layout::{self, Kind, Slot, Window};
 use super::graphics::{self, NativeWindow};
 use super::{
-    DisplayPath, Event, Outputs, Pump, Request, pointer,
+    DisplayPath, Event, Outputs, Pump, Request,
+    coverage::Coverage,
+    pointer,
     recovery::Retry,
     topology::{Attach, Scan},
 };
@@ -821,6 +824,8 @@ pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<
     let mut was_inactive = false;
     pointer::win32::start(Arc::clone(&input));
     let mut watch = ShellWatch::default();
+    let windows = fullscreen::Watch::new();
+    let mut coverage = Coverage::default();
     // Dropped after `outputs`, whose GPU windows it then destroys.
     let _retired = Retired;
     let mut outputs = Outputs::<Surface>::default();
@@ -857,6 +862,12 @@ pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<
             }
         }
         let now = Instant::now();
+        if windows.changed() {
+            coverage.changed(now);
+        }
+        // Coverage is also checked regularly: a window that becomes
+        // fullscreen without focus or visibility changes only moves.
+        let regular = now >= checked;
         notifications.refresh_if_due(now);
         let inactive = session::suspended();
         let interrupted = session::interrupted();
@@ -944,6 +955,8 @@ pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<
                     );
                 }
             }
+            // Screens may have come, gone or moved.
+            coverage.changed(Instant::now());
             match scan {
                 Ok((_, slot, Scan::Complete)) => {
                     retry.succeeded(|id| outputs.views.contains_key(&id));
@@ -969,6 +982,26 @@ pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<
                         log::debug!("{reason} Retrying desktop attachment.");
                     }
                 }
+            }
+        }
+        if !inactive
+            && (regular
+                || coverage
+                    .deadline()
+                    .is_some_and(|deadline| Instant::now() >= deadline))
+        {
+            let screens: Vec<_> = outputs
+                .views
+                .iter()
+                .map(|(&id, view)| (id, view.pixels))
+                .collect();
+            for (id, covered) in coverage.check(&screens, &fullscreen::windows()) {
+                if covered {
+                    log::info!("screen {id}: covered by a fullscreen app");
+                } else {
+                    log::info!("screen {id}: no longer covered");
+                }
+                events.send(Event::Covered(id, covered)).map_err(|_| LOST)?;
             }
         }
         while let Ok(request) = requests.try_recv() {
@@ -1053,6 +1086,7 @@ pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<
             .deadline()
             .into_iter()
             .chain(verify)
+            .chain(coverage.deadline())
             .filter(|_| !inactive)
             .chain(notifications.deadline())
             .min()
