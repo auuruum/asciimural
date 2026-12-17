@@ -64,6 +64,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1 as handle, zwlr_foreign_toplevel_manager_v1 as manager,
 };
 
+use crate::auto::{Cost, GPU_IDLE};
 use crate::hyprland::{self, Hyprland};
 use crate::software::Software;
 use crate::{
@@ -86,15 +87,6 @@ const BUFFER_WAIT: Duration = Duration::from_millis(4);
 /// A screen with no frame due for this long gives its shared-memory
 /// buffers back (several MiB each); the next frame makes new ones.
 const TRIM_AFTER: Duration = Duration::from_secs(1);
-/// With `renderer = "auto"`, a screen moves to the GPU once drawing it on
-/// the CPU costs more than this share of one core, measured over
-/// `COST_WINDOW`. Below it, the GPU's memory (driver, swapchain) costs
-/// more than the CPU time it would save.
-const GPU_ABOVE: f64 = 0.02;
-const COST_WINDOW: Duration = Duration::from_secs(3);
-/// A screen that drew nothing on the GPU for this long goes back to the
-/// CPU; the GPU device closes when no screen uses it.
-const GPU_IDLE: Duration = Duration::from_secs(30);
 
 mod ownership;
 
@@ -305,9 +297,8 @@ struct View {
     name: String,
     /// `auto` renderer: draw on the GPU (when it works).
     want_gpu: bool,
-    /// CPU time spent drawing since `cost_since`, to decide `want_gpu`.
-    cost: Duration,
-    cost_since: Option<Instant>,
+    /// What drawing on the CPU costs, to decide `want_gpu`.
+    cost: Cost,
     /// The last frame drawn on the GPU.
     gpu_drawn: Option<Instant>,
     /// This screen's `renderer` setting, as last applied.
@@ -322,21 +313,7 @@ impl View {
     /// Adds the CPU drawing time since `started` and, once a window is
     /// complete, asks for the GPU if drawing here is expensive.
     fn measure(&mut self, started: Instant, now: Instant) {
-        let since = *self.cost_since.get_or_insert(now);
-        if now - since > COST_WINDOW * 2 {
-            // Idle in between: measure afresh.
-            self.cost = Duration::ZERO;
-            self.cost_since = Some(now);
-        }
-        self.cost += started.elapsed();
-        let span = now - since;
-        if span < COST_WINDOW {
-            return;
-        }
-        let share = self.cost.as_secs_f64() / span.as_secs_f64();
-        self.cost = Duration::ZERO;
-        self.cost_since = Some(now);
-        if share > GPU_ABOVE {
+        if let Some(share) = self.cost.add(started.elapsed(), now) {
             log::info!(
                 "{}: drawing takes {:.1}% of a core; moving to the GPU",
                 self.name,
@@ -544,8 +521,7 @@ impl State {
             if !gpu {
                 log::info!("{}: using CPU renderer", v.name);
                 v.paint = Paint::Cpu;
-                v.cost = Duration::ZERO;
-                v.cost_since = None;
+                v.cost.reset();
                 self.host.renderer_changed(v.id, Some(ActiveRenderer::Cpu));
             } else if let Err(e) = self.start_gpu(i) {
                 self.gpu_failed(i, &e)?;
@@ -985,8 +961,7 @@ impl OutputHandler for State {
             covered: false,
             name,
             want_gpu: false,
-            cost: Duration::ZERO,
-            cost_since: None,
+            cost: Cost::default(),
             gpu_drawn: None,
             mode: self.host.renderer_mode(id),
             runner: Runner::new(),

@@ -87,7 +87,7 @@ See `docs/autostart.md`.
 | Classic: a top-level WorkerW below the icon host contains our child. Raised: Progman contains DefView → our layered child → WorkerW, front to back. | [Source audit](research/windows/desktop.md) and offscreen layout tests. Neither desktop verified. |
 | Mouse: motion, buttons and wheel over bare desktop; `everywhere` adds motion over apps only. Explorer keeps all input. | [Input verification and remaining native checks](testing/windows-input.md). |
 | No wallpaper keyboard acquisition, even with an enabled config from another OS. Preserve the settings for supported backends. | Opted-in script and Settings/Customize tests. Native keyboard support is [deferred](roadmap.md). |
-| GPU: `renderer = "gpu"` presents through DirectX 12, then Vulkan, on a fresh child window per API; never WARP. See [ADR 0030](adr/0030-windows-gpu-windows.md). | Offscreen Host tests with a fake device, hidden-window native test; neither desktop verified. See [checklist](#hardware-rendering-36-native-verification-pending). |
+| GPU: `renderer = "gpu"` presents through DirectX 12, then Vulkan, on a fresh child window per API; never WARP. `auto` moves busy screens there and idle ones back. See [ADR 0030](adr/0030-windows-gpu-windows.md). | Offscreen Host tests with a fake device, hidden-window native test; neither desktop verified. See [checklist](#hardware-rendering-36-native-verification-pending). |
 | Fullscreen detection: the foreground window covers a monitor, or `SHQueryUserNotificationState`. | not yet |
 | Opt-in login startup: owned per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry, daemon only. | Policy and offscreen Settings tests; native sign-in pending. See [checklist](testing/windows-login.md). |
 | Tray: `tray-icon`. | not yet |
@@ -281,8 +281,8 @@ low-power hardware first. Frames keep the CPU path's per-screen timer
 pacing with a mailbox swapchain when available; a static wallpaper presents
 once and then submits nothing, even after Explorer damage. If no hardware
 API can present, the screen shows an error wallpaper with the reason and
-keeps running on GDI; other screens are unaffected. `auto` and `cpu` keep
-the GDI path.
+keeps running on GDI; other screens are unaffected. `cpu` keeps the GDI
+path; for `auto` see [below](#automatic-renderer-38-native-verification-pending).
 
 Evidence so far, kept apart:
 
@@ -384,6 +384,54 @@ driver, build and `asciimural resources --json`; no screenshots.
 - [ ] `asciimural set --force` an over-budget shader on one screen with
   `cpu`: within seconds its fps is halved, then it stops with an error
   wallpaper; the other screen and `status` keep working.
+
+#### Automatic renderer (#38; native verification pending)
+
+With `renderer = "auto"`, a wallpaper that isn't a shader starts with GDI on
+every screen. A screen moves to the GPU once rasterizing and copying its
+frames takes more than 2% of one core over 3 seconds, and back after 30
+seconds without a presented frame. Each move uses a fresh window. Screens on
+one adapter share a device, which closes with the last of them. If the GPU
+can't take a screen, it plays on with GDI; there is no error wallpaper and
+no second attempt until the setting changes or a shader is picked. A paused
+or covered screen keeps its picture through a move. See
+[ADR 0030](adr/0030-windows-gpu-windows.md).
+
+Evidence so far, kept apart:
+
+- **Automated, every OS:** Host-loop tests with a fake device and a clock
+  the test sets: exactly 2% stays, just above moves after 3 seconds, each
+  screen on its own; idle release and return; explicit changes; failed
+  promotion and device; kept pictures while paused; no adapter lookup for
+  light, static or `cpu` screens.
+- **Native, unverified:** `hardware_presentation_shares_a_device` opens two
+  hidden windows on one hardware device (run it as `hardware_presentation`
+  above). Linux runs the same thresholds on a real GPU, which says nothing
+  about GDI or DirectX.
+
+Repeat on Windows 10 and 11 with the scratch config, `renderer = "auto"`,
+`effects = []`, `fps_cap = 60` and
+`RUST_LOG=asciimural_platform=info,asciimural_daemon=debug`. No screenshots.
+
+- [ ] Moon on one screen, the packed `examples/scripts/planet.asc` with a
+  small character size on the other. Only the second logs `moving to the
+  GPU`, after about 3 seconds. Record the percentage it logs, CPU, memory
+  and video memory before and after (`resources --watch`).
+- [ ] Pause for 35 seconds: the log says `idle on the GPU`, then `closing
+  it`; the paused picture stays visible throughout. Resume: it moves back to
+  the GPU after about 3 seconds. Repeat behind a fullscreen app.
+- [ ] With both screens on the GPU, set one to Moon. After 30 seconds only
+  that screen moves back; the other doesn't stutter or change window.
+- [ ] Switch the busy screen to `cpu`, `gpu` and `auto`, also while paused.
+  No empty desktop remains and no hidden windows accumulate.
+- [ ] `WGPU_BACKEND=gl`: the busy screen logs one failure, keeps playing
+  with GDI and doesn't try again.
+- [ ] On a hybrid laptop on battery, watch the discrete GPU's power state
+  (for example `nvidia-smi` or Task Manager). Moon and light wallpapers must
+  never wake it. A move to the GPU may wake it for a moment while adapters
+  are listed; it must then sleep again while the integrated GPU presents.
+- [ ] Note how long the other screen freezes while the first GPU device
+  opens, and whether the fullscreen app notices a release.
 
 #### Lock, sleep and display power (#28; native verification pending)
 

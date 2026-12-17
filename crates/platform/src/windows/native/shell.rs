@@ -1001,7 +1001,7 @@ pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<
         }
         loop {
             match frames.try_recv() {
-                Ok(Some(frame)) => {
+                Ok(Some(mut frame)) => {
                     if suspended || session::suspended() || frame.generation != generation {
                         events
                             .send(Event::Returned(frame, false))
@@ -1012,6 +1012,7 @@ pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<
                             .surface
                             .as_ref()
                             .is_some_and(|s| s.kind == graphics::Kind::Gdi);
+                        let started = Instant::now();
                         let presented = match view.present(&frame, |surface, canvas| {
                             if gdi { surface.present(canvas) } else { Ok(()) }
                         }) {
@@ -1029,6 +1030,7 @@ pub(super) fn run(events: &Sender<Event>, input: Arc<pointer::Input>) -> Result<
                                 false
                             }
                         };
+                        frame.copied = started.elapsed();
                         if presented && retry.awaiting_presentation() && retry.presented(frame.id) {
                             problem = None;
                             events.send(Event::DesktopStatus(None)).map_err(|_| LOST)?;

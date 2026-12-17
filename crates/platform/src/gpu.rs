@@ -4,6 +4,8 @@
 
 use std::time::Duration;
 
+#[cfg(windows)]
+use asciimural_core::{Grid, Placement, Rgb};
 use asciimural_render_gpu::{Layer, Renderer, ShaderError, ShaderLayer};
 use wgpu::{CurrentSurfaceTexture, PresentMode, TextureFormat};
 
@@ -116,6 +118,12 @@ impl Surface {
     pub fn memory_bytes(&self) -> u64 {
         let image = u64::from(self.config.width) * u64::from(self.config.height) * 4;
         image * 3 + self.layer.memory_bytes() + self.shader.memory_bytes()
+    }
+
+    /// The grid this surface last showed, if any.
+    #[cfg(windows)]
+    pub fn picture(&self) -> Option<(Grid, Placement, Rgb)> {
+        self.layer.picture()
     }
 
     /// Treats the screen as showing nothing known.

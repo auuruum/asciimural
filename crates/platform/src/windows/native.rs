@@ -8,6 +8,9 @@
 //! graphics.md). The shell destroys a GPU window only after this thread
 //! released its swapchain.
 //!
+//! With `auto`, other wallpapers start on the CPU; the time both threads
+//! spend on a screen decides when it moves to the GPU (ADR 0021).
+//!
 //! Shader wallpapers run on the hardware GPU that presents them, or on the
 //! software adapter (WARP), whose cells the CPU path draws with GDI.
 
@@ -32,12 +35,13 @@ use std::time::{Duration, Instant};
 use asciimural_render_cpu::{Canvas, Damage, Font, PixelFormat, Renderer, Shown};
 use asciimural_shader::Runner;
 
+use crate::auto::{Cost, GPU_IDLE};
 use crate::software::Software;
 use crate::{
     ActiveRenderer, Adapters, Drawn, Error, Host, Picture, RendererMode, Screen, ScreenId, Waker,
     process, spent,
 };
-use graphics::{Api, Failure, Graphics, Kind, NativeWindow};
+use graphics::{Api, Failure, Graphics, Kept, Kind, Lost, NativeWindow};
 use topology::{DisplayPath, Outputs};
 
 /// Wait this long before asking again for a swapchain image that timed out
@@ -73,6 +77,21 @@ struct Submission {
     generation: u64,
     attachment: u64,
     canvas: Canvas,
+    /// How long the shell's GDI copy took.
+    copied: Duration,
+}
+
+/// What the loop waits for when no event arrives. At the same moment a frame
+/// comes first: it may end the idle time.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Due {
+    Frame(ScreenId),
+    /// The picture from before the renderer changed.
+    Kept(ScreenId),
+    /// `auto` releases the GPU.
+    Idle(ScreenId),
+    /// The shell thread still hasn't answered.
+    Probe,
 }
 
 /// What the Host thread asks of the shell thread, besides GDI frames.
@@ -135,6 +154,8 @@ enum Path {
 struct Flight {
     /// Preparing and rasterizing it, with the software adapter's threads.
     drawing: Duration,
+    /// How long rasterizing it took, without the scene's own work.
+    rasterizing: Duration,
     /// Process CPU time when it was submitted...
     submitted: Option<Duration>,
     /// ...and [`Painter::drawing`] then: what other screens draw until it
@@ -146,6 +167,8 @@ struct Output {
     attachment: Option<u64>,
     /// The current attachment's window, while the Host may present to it.
     window: Option<NativeWindow>,
+    /// The kind of window the shell was last asked for.
+    requested: Kind,
     size: (u32, u32),
     canvas: Option<Canvas>,
     /// The canvas is with the shell thread.
@@ -159,11 +182,17 @@ struct Output {
     /// The renderer setting last applied, and whether the screen showed a
     /// shader then.
     applied: Option<(RendererMode, bool)>,
-    /// Hardware APIs that failed on this screen since `applied` last asked
-    /// for hardware.
+    /// Hardware APIs that failed on this screen since the setting or the
+    /// kind of wallpaper last asked for hardware.
     tried: Vec<Api>,
-    /// Why `auto` runs the shader on the software adapter.
+    /// Why `auto` gave up on hardware here, until the next setting or shader.
     no_hardware: Option<String>,
+    /// What drawing here on the CPU costs, for `auto`.
+    cost: Cost,
+    /// When the GPU last had something to draw here.
+    gpu_active: Option<Instant>,
+    /// Shown before the renderer changed and not yet shown since.
+    kept: Option<Kept>,
     /// The shader's state on the software adapter.
     runner: Runner,
     /// The last frame was a shader run on the software adapter.
@@ -182,6 +211,7 @@ impl Output {
                 hwnd: 0,
                 kind: Kind::Gdi,
             }),
+            requested: Kind::Gdi,
             size: (width, height),
             canvas: Some(Canvas::new(width, height, PixelFormat::Bgra)),
             in_flight: false,
@@ -194,6 +224,9 @@ impl Output {
             applied: None,
             tried: Vec::new(),
             no_hardware: None,
+            cost: Cost::default(),
+            gpu_active: None,
+            kept: None,
             runner: Runner::new(),
             software: false,
             retry_at: None,
@@ -223,6 +256,13 @@ impl Output {
         self.retry_at.map_or(at, |retry| at.max(retry))
     }
 
+    /// When `auto` takes this screen off the GPU if it draws nothing until
+    /// then. Shaders and the `gpu` setting keep it.
+    fn idle_at(&self) -> Option<Instant> {
+        let auto = self.applied == Some((RendererMode::Auto, false));
+        (auto && matches!(self.path, Path::Gpu(_))).then_some(self.gpu_active? + GPU_IDLE)
+    }
+
     /// Lets go of the current window. The shell may destroy a GPU window
     /// once the Host released it.
     fn release_window(&mut self, pump: Option<&Pump>) {
@@ -242,6 +282,7 @@ struct Devices {
     /// Process CPU time, all threads: the software adapter draws on worker
     /// threads of its own.
     cpu_time: Box<dyn Fn() -> Option<Duration>>,
+    now: Box<dyn Fn() -> Instant>,
 }
 
 impl Devices {
@@ -250,6 +291,7 @@ impl Devices {
             graphics,
             software: Software::new(),
             cpu_time: Box::new(process::cpu_time),
+            now: Box::new(Instant::now),
         }
     }
 }
@@ -260,6 +302,7 @@ struct Painter {
     graphics: Box<dyn Graphics>,
     software: Software,
     cpu_time: Box<dyn Fn() -> Option<Duration>>,
+    now: Box<dyn Fn() -> Instant>,
     /// CPU time spent drawing on this thread so far, for every output.
     drawing: Duration,
     pump: Option<Pump>,
@@ -284,6 +327,17 @@ impl Painter {
         self.pump.as_ref().ok_or(WORKER_STOPPED)?.request(request)
     }
 
+    /// Asks for a fresh window for another presentation path.
+    fn request_window(
+        &self,
+        id: ScreenId,
+        out: &mut Output,
+        kind: Kind,
+    ) -> Result<(), &'static str> {
+        out.requested = kind;
+        self.request(Request::Window(id, kind))
+    }
+
     /// Closes the software adapter when no screen runs a shader on it.
     fn release_software(&mut self, outputs: &BTreeMap<ScreenId, Output>, host: &mut dyn Host) {
         self.software
@@ -295,8 +349,8 @@ impl Painter {
 
     /// Applies a changed renderer setting or wallpaper kind. `gpu` presents
     /// through a hardware swapchain, and so does `auto` for shaders, until
-    /// hardware fails; everything else draws with GDI (automatic promotion
-    /// of other wallpapers is not implemented on Windows yet).
+    /// hardware fails; everything else starts with GDI, and `auto` may move
+    /// it later (see [`Painter::measure`]).
     fn apply_mode(
         &mut self,
         id: ScreenId,
@@ -308,6 +362,7 @@ impl Painter {
         if before == Some((mode, shader)) {
             return Ok(());
         }
+        out.cost.reset();
         let hardware = match mode {
             RendererMode::Gpu => true,
             RendererMode::Auto => shader,
@@ -343,12 +398,22 @@ impl Painter {
                 .unwrap_or_else(|| "no DirectX 12 or Vulkan hardware GPU is available".to_owned());
             return self.fail_gpu(id, out, host, &error);
         };
+        if out.path == Path::Cpu
+            && let Some(shown) = &out.rasterized
+        {
+            let (grid, placement, background) = shown.picture();
+            out.kept = Some(Kept {
+                grid: grid.clone(),
+                placement: *placement,
+                background,
+            });
+        }
         out.path = Path::Waiting(api);
         out.retry_at = None;
         out.software = false;
         out.runner.reset();
         host.renderer_changed(id, None);
-        self.request(Request::Window(id, api.window()))
+        self.request_window(id, out, api.window())
     }
 
     /// Opens the swapchain once the window for `api` is attached.
@@ -364,6 +429,7 @@ impl Painter {
             Ok(()) => {
                 log::info!("screen {id}: presenting with {}", api.name());
                 out.path = Path::Gpu(api);
+                out.gpu_active = Some((self.now)());
                 out.repaint = true;
                 out.rasterized = None;
                 if !out.in_flight {
@@ -384,10 +450,10 @@ impl Painter {
     }
 
     /// Hardware can't draw this screen. With `auto` its shader moves to the
-    /// software adapter. The `gpu` setting can't be honoured then: show why
-    /// and keep the screen alive with GDI until the setting changes or
-    /// another shader is chosen. Never silently switch classes, and don't
-    /// retry every frame.
+    /// software adapter and other wallpapers go on with the CPU. The `gpu`
+    /// setting can't be honoured then: show why and keep the screen alive
+    /// with GDI until the setting changes or another shader is chosen.
+    /// Never silently switch classes, and don't retry every frame.
     fn fail_gpu(
         &mut self,
         id: ScreenId,
@@ -395,10 +461,14 @@ impl Painter {
         host: &mut dyn Host,
         error: &str,
     ) -> Result<(), &'static str> {
-        if let Some((RendererMode::Auto, _)) = out.applied {
-            log::warn!(
-                "screen {id}: no hardware GPU for the shader ({error}); trying the software adapter"
-            );
+        if let Some((RendererMode::Auto, shader)) = out.applied {
+            if shader {
+                log::warn!(
+                    "screen {id}: no hardware GPU for the shader ({error}); trying the software adapter"
+                );
+            } else {
+                log::warn!("screen {id}: GPU renderer failed ({error}); staying on the CPU");
+            }
             out.no_hardware = Some(error.to_owned());
             return self.use_cpu(id, out, host);
         }
@@ -421,24 +491,69 @@ impl Painter {
         out: &mut Output,
         host: &mut dyn Host,
     ) -> Result<(), &'static str> {
-        if matches!(out.path, Path::Gpu(_)) {
-            self.graphics.close(id);
+        if out.path != Path::Cpu {
+            out.kept = self.graphics.close(id).or(out.kept.take());
             self.report_adapters(host);
         }
         out.path = Path::Cpu;
         out.retry_at = None;
         out.repaint = true;
+        out.cost.reset();
         if out.canvas.is_none() && !out.in_flight {
             out.canvas = Some(Canvas::new(out.size.0, out.size.1, PixelFormat::Bgra));
+            // Nothing is on the new canvas yet.
+            out.rasterized = None;
         }
-        if out.window.is_some_and(|w| w.kind == Kind::Gdi) && out.attachment.is_some() {
+        // The shell may not have replaced the GDI window yet, but it will
+        // once another kind was requested.
+        if out.requested == Kind::Gdi
+            && out.window.is_some_and(|w| w.kind == Kind::Gdi)
+            && out.attachment.is_some()
+        {
             host.renderer_changed(id, Some(ActiveRenderer::Cpu));
             host.redraw(id);
             return Ok(());
         }
         out.release_window(self.pump.as_ref());
         host.renderer_changed(id, None);
-        self.request(Request::Window(id, Kind::Gdi))
+        self.request_window(id, out, Kind::Gdi)
+    }
+
+    /// Adds what a frame cost on the CPU, the shell's copy included. With
+    /// `auto` a grid that keeps taking too much moves to the GPU, unless
+    /// hardware already failed here.
+    fn measure(
+        &mut self,
+        id: ScreenId,
+        out: &mut Output,
+        host: &mut dyn Host,
+        cost: Duration,
+    ) -> Result<(), &'static str> {
+        if out.applied != Some((RendererMode::Auto, false))
+            || out.path != Path::Cpu
+            || out.no_hardware.is_some()
+        {
+            return Ok(());
+        }
+        let Some(share) = out.cost.add(cost, (self.now)()) else {
+            return Ok(());
+        };
+        log::info!(
+            "screen {id}: drawing takes {:.1}% of a core; moving to the GPU",
+            share * 100.0
+        );
+        self.start_gpu(id, out, host, None)
+    }
+
+    /// Moves a screen that stopped drawing back to the CPU.
+    fn release_idle(
+        &mut self,
+        id: ScreenId,
+        out: &mut Output,
+        host: &mut dyn Host,
+    ) -> Result<(), &'static str> {
+        log::info!("screen {id}: idle on the GPU; moving back to the CPU");
+        self.use_cpu(id, out, host)
     }
 
     fn attached(
@@ -487,11 +602,14 @@ impl Painter {
         host.renderer_changed(id, None);
     }
 
+    /// Draws the Host's next frame, or with `again` the picture kept from
+    /// before the renderer changed.
     fn draw(
         &mut self,
         id: ScreenId,
         out: &mut Output,
         host: &mut dyn Host,
+        again: bool,
     ) -> Result<(), &'static str> {
         // A shader that failed since the last frame left an error wallpaper,
         // which may belong on another path.
@@ -500,7 +618,7 @@ impl Painter {
             return Ok(());
         }
         let before = (self.cpu_time)();
-        let result = self.draw_frame(id, out, host, before);
+        let result = self.draw_frame(id, out, host, before, again);
         self.drawing += spent(before, (self.cpu_time)());
         if out.software && self.reported.software.is_none() && self.software.name().is_some() {
             self.report_adapters(host);
@@ -521,16 +639,36 @@ impl Painter {
         out: &mut Output,
         host: &mut dyn Host,
         before: Option<Duration>,
+        again: bool,
     ) -> Result<(), &'static str> {
         out.retry_at = None;
-        let now = Instant::now();
-        let Some(frame) = host.frame(id, now) else {
+        let now = (self.now)();
+        let kept = if again { out.kept.take() } else { None };
+        let frame = match &kept {
+            Some(kept) => Some(kept.frame()),
+            None => host.frame(id, now),
+        };
+        let Some(frame) = frame else {
             return Ok(());
         };
+        let started = (self.now)();
         out.last_frame = Some(now);
         if let Path::Gpu(api) = out.path {
             let force = std::mem::take(&mut out.repaint);
             let result = self.graphics.draw(id, &frame, out.size, force);
+            match &result {
+                Ok(graphics::Shown::Unchanged) => out.kept = None,
+                Ok(graphics::Shown::Presented) => {
+                    out.kept = None;
+                    out.gpu_active = Some(now);
+                }
+                // An occluded animation isn't idle.
+                Ok(graphics::Shown::Later) => {
+                    out.kept = kept.or(out.kept.take());
+                    out.gpu_active = Some(now);
+                }
+                Err(_) => out.kept = kept.or(out.kept.take()),
+            }
             return match result {
                 Ok(graphics::Shown::Later) => {
                     out.repaint |= force;
@@ -604,6 +742,11 @@ impl Painter {
             &mut canvas.target(),
             &mut out.rasterized,
         );
+        let rasterizing = (self.now)().saturating_duration_since(started);
+        if again {
+            // Until the shell has shown it.
+            out.kept = kept;
+        }
         let submitted = (self.cpu_time)();
         let drawing = spent(before, submitted);
         // The canvas survives a GDI copy. Explorer damage still needs a
@@ -615,11 +758,12 @@ impl Painter {
                 ..Drawn::default()
             };
             host.shown(id, now, drawn);
-            return Ok(());
+            return self.measure(id, out, host, rasterizing);
         }
         out.in_flight = true;
         out.flight = Some(Flight {
             drawing,
+            rasterizing,
             submitted,
             others: self.drawing + drawing,
         });
@@ -631,6 +775,7 @@ impl Painter {
                 generation: self.generation,
                 attachment: out.attachment.unwrap(),
                 canvas: out.canvas.take().unwrap(),
+                copied: Duration::ZERO,
             }))
     }
 
@@ -658,7 +803,7 @@ impl Painter {
         api: Api,
         error: &str,
     ) -> Result<(), &'static str> {
-        self.graphics.close(id);
+        out.kept = self.graphics.close(id).or(out.kept.take());
         self.report_adapters(host);
         out.path = Path::Waiting(api);
         out.surface_losses += 1;
@@ -680,12 +825,13 @@ impl Painter {
         outputs: &mut BTreeMap<ScreenId, Output>,
         host: &mut dyn Host,
     ) -> Result<(), &'static str> {
-        for (id, error) in self.graphics.failures() {
+        for Lost { id, error, kept } in self.graphics.failures() {
             if let Some(out) = outputs.get_mut(&id)
                 && matches!(out.path, Path::Gpu(_))
             {
                 // The device already closed this swapchain.
                 out.path = Path::Cpu;
+                out.kept = kept.or(out.kept.take());
                 self.fail_gpu(id, out, host, &error)?;
             }
         }
@@ -754,41 +900,60 @@ fn serve_with(
         graphics: devices.graphics,
         software: devices.software,
         cpu_time: devices.cpu_time,
+        now: devices.now,
         drawing: Duration::ZERO,
         pump: None,
         generation: 0,
         reported: Adapters::default(),
     };
     let mut suspended = false;
-    let mut probe_deadline = Some(Instant::now() + Duration::from_secs(3));
+    let mut probe_deadline = Some((painter.now)() + Duration::from_secs(3));
     while !host.should_quit() {
         painter.release_software(&outputs, host);
-        let now = Instant::now();
-        let next = outputs
+        let now = (painter.now)();
+        let frames = outputs
             .iter()
             .filter(|(_, out)| !suspended && out.ready())
-            .filter_map(|(&id, out)| {
-                host.next_frame(id, now)
-                    .map(|time| (out.deadline(time), id))
-            })
-            .min();
-        let due = next.map(|(time, _)| time).or(probe_deadline);
-        let event = match due {
+            .filter_map(|(&id, out)| match host.next_frame(id, now) {
+                Some(time) => Some((out.deadline(time), Due::Frame(id))),
+                // A paused Host draws nothing, but the window is new.
+                None => (out.kept.as_ref()).map(|_| (out.deadline(now), Due::Kept(id))),
+            });
+        let idle = outputs
+            .iter()
+            .filter_map(|(&id, out)| Some((out.idle_at()?, Due::Idle(id))));
+        let next = frames
+            .chain(idle)
+            .min()
+            .or(probe_deadline.map(|at| (at, Due::Probe)));
+        let event = match next {
             None => events.recv().ok(),
-            Some(deadline) => {
-                match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Some((deadline, due)) => {
+                match events.recv_timeout(deadline.saturating_duration_since((painter.now)())) {
                     Ok(event) => Some(event),
                     Err(RecvTimeoutError::Disconnected) => None,
                     Err(RecvTimeoutError::Timeout) => {
-                        let Some((_, id)) = next else {
-                            host.desktop_error(Some(
-                                "Explorer isn't responding. Restart Windows Explorer to restore wallpapers.",
-                            ));
-                            probe_deadline = None;
+                        if (painter.now)() < deadline {
                             continue;
+                        }
+                        let result = match due {
+                            Due::Frame(id) | Due::Kept(id) => {
+                                let out = outputs.get_mut(&id).unwrap();
+                                painter.draw(id, out, host, due == Due::Kept(id))
+                            }
+                            Due::Idle(id) => {
+                                let out = outputs.get_mut(&id).unwrap();
+                                painter.release_idle(id, out, host)
+                            }
+                            Due::Probe => {
+                                host.desktop_error(Some(
+                                    "Explorer isn't responding. Restart Windows Explorer to restore wallpapers.",
+                                ));
+                                probe_deadline = None;
+                                continue;
+                            }
                         };
-                        let out = outputs.get_mut(&id).unwrap();
-                        match painter.draw(id, out, host) {
+                        match result {
                             Ok(()) => continue,
                             Err(message) => Some(Event::Failed(message)),
                         }
@@ -867,7 +1032,7 @@ fn serve_with(
             }
             Some(Event::Removed(id)) => {
                 if let Some(mut out) = outputs.remove(&id) {
-                    if matches!(out.path, Path::Gpu(_)) {
+                    if out.path != Path::Cpu {
                         painter.graphics.close(id);
                         painter.report_adapters(host);
                     }
@@ -909,6 +1074,7 @@ fn serve_with(
                     attachment,
                     generation: submitted,
                     canvas,
+                    copied,
                 },
                 presented,
             )) => {
@@ -927,19 +1093,23 @@ fn serve_with(
                     continue;
                 }
                 d.canvas = Some(canvas);
+                let mut result = Ok(());
                 if !suspended
                     && submitted == painter.generation
                     && presented
                     && d.attachment == Some(attachment)
                 {
+                    let cost = d.flight.as_ref().map(|f| f.rasterizing + copied);
                     let drawn = painter.landed(d);
-                    host.shown(id, Instant::now(), drawn);
+                    d.kept = None;
+                    host.shown(id, (painter.now)(), drawn);
+                    result = painter.measure(id, d, host, cost.unwrap_or_default());
                 } else {
                     d.flight = None;
                     d.repaint = true;
                     host.redraw(id);
                 }
-                Ok(())
+                result
             }
             Some(Event::DesktopStatus(problem)) => {
                 probe_deadline = None;

@@ -16,6 +16,8 @@ use asciimural_core::{Grid, Placement, Rgb};
 pub use asciimural_sdk::{Button, Key};
 pub use asciimural_shader::ShaderFrame;
 
+#[cfg(any(windows, test, all(unix, not(target_os = "macos"))))]
+mod auto;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod gnome;
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]

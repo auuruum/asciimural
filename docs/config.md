@@ -80,8 +80,10 @@ never WARP. A screen whose GPU can't present shows an error wallpaper saying
 why and the daemon keeps running; choose `cpu` or `auto` to clear it. `auto`
 plays shaders the same way and moves a screen to WARP if its hardware fails;
 it tries hardware again when the setting changes or after another kind of
-wallpaper. `auto` keeps other wallpapers on the CPU until automatic
-promotion arrives on Windows. `cpu` never opens a hardware GPU. If no
+wallpaper. Other wallpapers in `auto` follow the table above on each screen
+separately. If the GPU can't take one over, it plays on with the CPU and the
+GPU isn't tried again until the setting changes or you pick a shader. `cpu`
+never opens a hardware GPU. If no
 allowed adapter can run a shader, only that screen shows an error wallpaper
 with the reason. `status` and `resources` show the renderer and adapter that
 actually run.

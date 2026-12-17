@@ -1,9 +1,7 @@
 //! The GPU presentation path through the same Host loop, with a fake
 //! device backend and a simulated shell thread.
 
-use std::sync::{Arc, Mutex};
-
-use super::super::graphics::{Api, Failure, Graphics, Kind, NativeWindow, Shown};
+use super::super::graphics::{Api, Failure, Graphics, Kept, Kind, Lost, NativeWindow, Shown};
 use super::super::topology::Attach;
 use super::*;
 
@@ -11,14 +9,18 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Log {
     pub opened: Vec<(ScreenId, Api, NativeWindow)>,
-    closed: Vec<ScreenId>,
+    pub closed: Vec<ScreenId>,
+    /// How often adapters were looked for.
+    pub probes: usize,
+    /// The last grid each swapchain showed.
+    pub grids: BTreeMap<ScreenId, Grid>,
     pub draws: Vec<(ScreenId, (u32, u32), bool)>,
     /// Device failure to report on the next check.
     pub fail: Option<String>,
 }
 
 /// The last frame a fake swapchain shows, and its size.
-type Image = Option<(Grid, (u32, u32))>;
+type Image = Option<(Kept, (u32, u32))>;
 /// A screen and the size of a frame it presented.
 pub(super) type Presented = (ScreenId, (u32, u32));
 
@@ -62,6 +64,7 @@ impl Fake {
 
 impl Graphics for Fake {
     fn next_api(&mut self, tried: &[Api]) -> Option<Api> {
+        self.log.lock().unwrap().probes += 1;
         self.apis.iter().copied().find(|api| !tried.contains(api))
     }
     fn open(&mut self, id: ScreenId, api: Api, window: NativeWindow) -> Result<(), String> {
@@ -105,10 +108,16 @@ impl Graphics for Fake {
             self.lost_now -= 1;
             return Err(Failure::Surface("surface lost".into()));
         }
-        if !force && shown.as_ref() == Some(&(grid.clone(), size)) {
+        let image = Kept {
+            grid: grid.clone(),
+            placement: frame.placement,
+            background: frame.background,
+        };
+        if !force && shown.as_ref() == Some(&(image.clone(), size)) {
             return Ok(Shown::Unchanged);
         }
-        *shown = Some((grid.clone(), size));
+        *shown = Some((image, size));
+        self.log.lock().unwrap().grids.insert(id, grid.clone());
         let _ = self.presented.send((id, size));
         Ok(Shown::Presented)
     }
@@ -116,20 +125,21 @@ impl Graphics for Fake {
         let shader = self.open.get(&id)?.1.is_none();
         shader.then_some(Duration::from_micros(700))
     }
-    fn close(&mut self, id: ScreenId) {
-        if self.open.remove(&id).is_some() {
-            self.log.lock().unwrap().closed.push(id);
-        }
+    fn close(&mut self, id: ScreenId) -> Option<Kept> {
+        let (_, image) = self.open.remove(&id)?;
+        self.log.lock().unwrap().closed.push(id);
+        Some(image?.0)
     }
-    fn failures(&mut self) -> Vec<(ScreenId, String)> {
+    fn failures(&mut self) -> Vec<Lost> {
         let Some(reason) = self.log.lock().unwrap().fail.take() else {
             return Vec::new();
         };
         let ids: Vec<_> = self.open.keys().copied().collect();
         ids.into_iter()
-            .map(|id| {
-                self.close(id);
-                (id, reason.clone())
+            .map(|id| Lost {
+                id,
+                error: reason.clone(),
+                kept: self.close(id),
             })
             .collect()
     }
@@ -143,7 +153,7 @@ impl Graphics for Fake {
         names.dedup();
         Adapters {
             gpu: (!names.is_empty()).then(|| names.join(", ")),
-            gpu_memory: 1,
+            gpu_memory: u64::from(!names.is_empty()),
             software: None,
         }
     }

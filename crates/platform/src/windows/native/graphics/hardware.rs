@@ -15,7 +15,7 @@ use raw_window_handle::{
 use wgpu::PresentMode;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
-use super::{Api, Failure, Graphics, NativeWindow, Shown};
+use super::{Api, Failure, Graphics, Kept, Lost, NativeWindow, Shown};
 use crate::gpu::{Surface, adapter_name, surface_config};
 use crate::{Adapters, Frame, ScreenId, Waker};
 
@@ -47,6 +47,10 @@ pub(in crate::windows) struct Hardware {
     next_device: u32,
     /// Each GPU screen's device and swapchain.
     screens: BTreeMap<ScreenId, (u32, Surface)>,
+    /// The adapter `next_api` found, for the `open` that follows: listing
+    /// adapters again would wake a sleeping discrete GPU a second time.
+    /// Never a discrete GPU, which holding on to could keep awake.
+    found: Option<(Api, wgpu::Adapter)>,
 }
 
 impl Hardware {
@@ -57,6 +61,7 @@ impl Hardware {
             devices: BTreeMap::new(),
             next_device: 0,
             screens: BTreeMap::new(),
+            found: None,
         }
     }
 
@@ -76,7 +81,9 @@ impl Hardware {
     }
 
     /// Hardware adapters for `api`, low-power first: a wallpaper is light
-    /// work. WARP and other software adapters never qualify.
+    /// work. WARP and other software adapters never qualify. wgpu opens
+    /// every adapter briefly to read its limits, even a discrete GPU that
+    /// isn't used in the end.
     fn hardware(&mut self, api: Api) -> Vec<wgpu::Adapter> {
         let Some(instance) = self.instance(api) else {
             return Vec::new();
@@ -103,10 +110,20 @@ impl Hardware {
             }
             used
         });
-        let devices = &self.devices;
-        self.instances
-            .retain(|api, _| devices.values().any(|d| d.api == *api));
+        let (devices, found) = (&self.devices, &self.found);
+        self.instances.retain(|api, _| {
+            devices.values().any(|d| d.api == *api) || found.as_ref().is_some_and(|f| f.0 == *api)
+        });
     }
+}
+
+fn kept(surface: &Surface) -> Option<Kept> {
+    let (grid, placement, background) = surface.picture()?;
+    Some(Kept {
+        grid,
+        placement,
+        background,
+    })
 }
 
 fn same_adapter(a: &wgpu::Adapter, b: &wgpu::Adapter) -> bool {
@@ -139,18 +156,32 @@ fn create_surface(
 
 impl Graphics for Hardware {
     fn next_api(&mut self, tried: &[Api]) -> Option<Api> {
-        let found = [Api::Dx12, Api::Vulkan].into_iter().find(|&api| {
-            !tried.contains(&api)
-                && (self.devices.values().any(|d| d.api == api) || !self.hardware(api).is_empty())
+        let api = [Api::Dx12, Api::Vulkan].into_iter().find(|&api| {
+            if tried.contains(&api) {
+                return false;
+            }
+            if self.devices.values().any(|d| d.api == api)
+                || self.found.as_ref().is_some_and(|f| f.0 == api)
+            {
+                return true;
+            }
+            let Some(adapter) = self.hardware(api).into_iter().next() else {
+                return false;
+            };
+            if adapter.get_info().device_type != wgpu::DeviceType::DiscreteGpu {
+                self.found = Some((api, adapter));
+            }
+            true
         });
         self.drop_idle();
-        found
+        api
     }
 
     fn open(&mut self, id: ScreenId, api: Api, window: NativeWindow) -> Result<(), String> {
         let instance = self
             .instance(api)
             .ok_or_else(|| format!("WGPU_BACKEND excludes {}", api.name()))?;
+        let found = self.found.take().filter(|f| f.0 == api).map(|f| f.1);
         let result = (|| {
             let surface = create_surface(&instance, window)?;
             // Share an open device when its adapter can present here.
@@ -165,11 +196,25 @@ impl Graphics for Hardware {
                 "no {} hardware adapter can present on this display",
                 api.name()
             );
-            for adapter in self.hardware(api) {
-                if self
-                    .devices
-                    .values()
-                    .any(|d| same_adapter(&d.adapter, &adapter))
+            let mut refused = Vec::new();
+            // List the other adapters only if the one found earlier fails.
+            let mut listed = found.is_none();
+            let mut adapters = match found {
+                Some(adapter) => vec![adapter],
+                None => self.hardware(api),
+            }
+            .into_iter();
+            loop {
+                let Some(adapter) = adapters.next() else {
+                    if std::mem::replace(&mut listed, true) {
+                        break;
+                    }
+                    adapters = self.hardware(api).into_iter();
+                    continue;
+                };
+                let mut opened = self.devices.values().map(|d| &d.adapter);
+                if opened.any(|a| same_adapter(a, &adapter))
+                    || refused.iter().any(|a| same_adapter(a, &adapter))
                     || !adapter.is_surface_supported(&surface)
                 {
                     continue;
@@ -194,7 +239,10 @@ impl Graphics for Hardware {
                         );
                         return Ok((key, Surface::new(surface, config)));
                     }
-                    Err(e) => error = format!("{}: {e}", adapter_name(&adapter)),
+                    Err(e) => {
+                        error = format!("{}: {e}", adapter_name(&adapter));
+                        refused.push(adapter);
+                    }
                 }
             }
             Err(error)
@@ -257,14 +305,18 @@ impl Graphics for Hardware {
         self.screens.get_mut(&id)?.1.take_gpu_time()
     }
 
-    fn close(&mut self, id: ScreenId) {
+    fn close(&mut self, id: ScreenId) -> Option<Kept> {
+        self.found = None;
         // Drop the swapchain before the shell may destroy its window.
-        if self.screens.remove(&id).is_some() {
-            self.drop_idle();
-        }
+        let shown = self
+            .screens
+            .remove(&id)
+            .and_then(|(_, surface)| kept(&surface));
+        self.drop_idle();
+        shown
     }
 
-    fn failures(&mut self) -> Vec<(ScreenId, String)> {
+    fn failures(&mut self) -> Vec<Lost> {
         let failed: Vec<(u32, String)> = self
             .devices
             .iter()
@@ -273,10 +325,14 @@ impl Graphics for Hardware {
         let mut screens = Vec::new();
         for (key, error) in failed {
             log::warn!("{} failed: {error}", self.devices[&key].name);
-            self.screens.retain(|&id, (k, _)| {
+            self.screens.retain(|&id, (k, surface)| {
                 let lost = *k == key;
                 if lost {
-                    screens.push((id, error.clone()));
+                    screens.push(Lost {
+                        id,
+                        error: error.clone(),
+                        kept: kept(surface),
+                    });
                 }
                 !lost
             });
@@ -305,6 +361,8 @@ impl Graphics for Hardware {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
     use asciimural_core::{Cell, Fit, Grid, Placement, Rgb};
     use asciimural_render_cpu::Font;
     use asciimural_shader::{Finish, GridSize, Input, Mouse, Program};
@@ -315,6 +373,57 @@ mod tests {
 
     use super::*;
     use crate::{Picture, windows::native::graphics::Kind};
+
+    /// One test at a time uses the hardware.
+    fn exclusive() -> MutexGuard<'static, ()> {
+        static GPU: Mutex<()> = Mutex::new(());
+        GPU.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Two screens share one device. It closes with the last of them, and
+    /// a closed screen hands back the picture it showed.
+    #[test]
+    fn hardware_presentation_shares_a_device_until_the_last_screen_closes() {
+        let _gpu = exclusive();
+        let mut hardware = Hardware::new(Waker::new(|| {}));
+        let grid = Grid::new(2, 1, Cell::blank(Rgb::WHITE, Rgb::new(9, 30, 60)));
+        let placement = Placement::for_art(2, 1, 64, 48, Font::bundled().cell_metrics(), Fit::Fit);
+        let frame = Frame {
+            picture: Picture::Grid(&grid),
+            placement,
+            background: Rgb::BLACK,
+        };
+        let Some(api) = hardware.next_api(&[]) else {
+            eprintln!("shared device: skipped, no DirectX 12 or Vulkan hardware");
+            return;
+        };
+        let windows = [1, 2].map(|id| (id, Hidden::new(api.window())));
+        for (id, window) in &windows {
+            assert_eq!(hardware.next_api(&[]), Some(api));
+            let native = NativeWindow {
+                hwnd: window.0 as usize,
+                kind: api.window(),
+            };
+            if let Err(e) = hardware.open(*id, api, native) {
+                eprintln!("shared device: skipped, {e}");
+                return;
+            }
+        }
+        assert_eq!(hardware.devices.len(), 1);
+        let name = hardware.adapters().gpu.unwrap();
+        eprintln!("shared device: {name}");
+        assert!(hardware.draw(1, &frame, (64, 48), true).is_ok());
+        let shown = hardware.draw(2, &frame, (64, 48), true).unwrap();
+        let kept = hardware.close(2);
+        if shown == Shown::Presented {
+            assert_eq!(kept.unwrap().grid, grid);
+        }
+        assert_eq!(hardware.adapters().gpu, Some(name), "still open");
+        assert!(hardware.draw(1, &frame, (64, 48), true).is_ok());
+        hardware.close(1);
+        assert_eq!(hardware.adapters(), Adapters::default());
+        assert!(hardware.instances.is_empty());
+    }
 
     /// A hidden, never-shown popup for one presentation API.
     struct Hidden(windows_sys::Win32::Foundation::HWND);
@@ -385,6 +494,7 @@ mod tests {
     /// hardware` fails instead of skipping.
     #[test]
     fn hardware_presentation_reports_the_adapter_or_why_it_skipped() {
+        let _gpu = exclusive();
         let mut hardware = Hardware::new(Waker::new(|| {}));
         let grid = Grid::new(2, 1, Cell::blank(Rgb::WHITE, Rgb::new(9, 30, 60)));
         let placement = Placement::for_art(2, 1, 64, 48, Font::bundled().cell_metrics(), Fit::Fit);
