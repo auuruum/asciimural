@@ -239,6 +239,13 @@ pub struct ScreenStatus {
     pub refresh_mhz: Option<u32>,
     pub wallpaper: Option<WallpaperStatus>,
     pub renderer: Option<Renderer>,
+    /// The hardware GPU that presents it now, by name and API. Absent on
+    /// the CPU, and from daemons that don't report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<String>,
+    /// Why this screen can't use the GPU it was set to use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_problem: Option<String>,
     pub covered: bool,
     pub fps: f64,
     /// Set when the screen is heavy; `null` otherwise.

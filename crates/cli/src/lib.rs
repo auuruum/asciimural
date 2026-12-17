@@ -103,9 +103,10 @@ pub enum Command {
         /// Check again every time the file is saved, until Ctrl+C.
         #[arg(long)]
         watch: bool,
-        /// Where the frames' shader runs: software, gpu or any.
-        #[arg(long, value_name = "ADAPTER", default_value = "any")]
-        adapter: Adapter,
+        /// Where a shader runs: software (no GPU is opened), gpu or any.
+        /// Without it, any, on the GPU chosen in the settings.
+        #[arg(long, value_name = "ADAPTER")]
+        adapter: Option<Adapter>,
         /// Font size in pixels of the frames (6–24).
         #[arg(long, default_value_t = DEFAULT_CHARACTER_SIZE, value_parser = clap::value_parser!(u8).range(6..=24))]
         character_size: u8,
@@ -161,7 +162,7 @@ pub enum Command {
         #[arg(long, value_name = "SECONDS")]
         ripple_age: Option<f32>,
         /// Where a shader runs: software (the CPU, reproducible), gpu, or
-        /// any.
+        /// any. The GPU setting doesn't apply.
         #[arg(long, value_name = "ADAPTER", default_value = "software")]
         adapter: Adapter,
     },
@@ -374,7 +375,8 @@ type BoxError = Box<dyn std::error::Error>;
 
 fn import(path: &Path) -> Result<(), BoxError> {
     let profile = asciimural_ipc::Profile::current()?;
-    let result = asciimural_daemon::import(path, profile.library())?;
+    let gpu = asciimural_daemon::saved_gpu(profile.config());
+    let result = asciimural_daemon::import(path, profile.library(), &gpu)?;
     println!("{}", result.path.display());
     Ok(())
 }

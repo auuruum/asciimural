@@ -2,6 +2,7 @@
 
 mod auto;
 mod gpu;
+mod preference;
 mod recovery;
 mod shader;
 
@@ -28,6 +29,10 @@ pub(super) struct Still {
     pub mode: RendererMode,
     /// Screens with a renderer setting of their own.
     pub modes: BTreeMap<ScreenId, RendererMode>,
+    pub preference: GpuPreference,
+    /// GPU settings that each wake applies in turn.
+    pub preferences_on_wake: Vec<GpuPreference>,
+    pub gpus: Vec<(ScreenId, ScreenGpu)>,
     pub failed: Vec<(ScreenId, String)>,
     pub renderers: Vec<(ScreenId, Option<ActiveRenderer>)>,
     pub adapters: Vec<Adapters>,
@@ -62,6 +67,9 @@ impl Host for Still {
         if !self.modes_on_wake.is_empty() {
             self.mode = self.modes_on_wake.remove(0);
         }
+        if !self.preferences_on_wake.is_empty() {
+            self.preference = self.preferences_on_wake.remove(0);
+        }
         if !self.shaders_on_wake.is_empty() {
             let (id, scene) = self.shaders_on_wake.remove(0);
             self.shaders.remove(&id);
@@ -80,6 +88,12 @@ impl Host for Still {
     }
     fn renderer_mode(&self, id: ScreenId) -> RendererMode {
         self.modes.get(&id).copied().unwrap_or(self.mode)
+    }
+    fn gpu_preference(&self) -> &GpuPreference {
+        &self.preference
+    }
+    fn gpu_changed(&mut self, id: ScreenId, gpu: ScreenGpu) {
+        self.gpus.push((id, gpu));
     }
     fn shows_shader(&self, id: ScreenId) -> bool {
         self.shaders.contains_key(&id)
@@ -178,6 +192,9 @@ pub(super) fn still() -> Still {
         pointer_events: Vec::new(),
         mode: RendererMode::Cpu,
         modes: BTreeMap::new(),
+        preference: GpuPreference::Auto,
+        preferences_on_wake: Vec::new(),
+        gpus: Vec::new(),
         failed: Vec::new(),
         renderers: Vec::new(),
         adapters: Vec::new(),

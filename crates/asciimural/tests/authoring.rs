@@ -221,6 +221,55 @@ fn an_over_budget_shader_is_reported_with_the_adapter_that_measured_it() {
     assert!(!software["on"].as_str().unwrap().is_empty());
 }
 
+/// `check` and `import` follow the GPU setting like the wallpaper does. An
+/// explicit `--adapter` decides alone.
+#[test]
+fn an_explicit_adapter_overrides_the_gpu_setting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = std::path::Path::new(env!("CARGO_BIN_EXE_asciimural"));
+    let exe = tmp.path().join(source.file_name().unwrap());
+    std::fs::hard_link(source, &exe)
+        .or_else(|_| std::fs::copy(source, &exe).map(|_| ()))
+        .unwrap();
+    std::fs::write(tmp.path().join("portable.flag"), "").unwrap();
+    std::fs::create_dir(tmp.path().join("data")).unwrap();
+    let config = tmp.path().join("data/config.toml");
+    std::fs::write(&config, "renderer = \"cpu\"\ngpu = \"No Such GPU\"\n").unwrap();
+    std::fs::write(
+        tmp.path().join("tint.asc"),
+        "asciimural 1\nkind = \"shader\"\nname = \"tint\"\nabi = 1\nfps = 1\n---\n@wgsl\n\
+         fn cell(c: Cell) -> Out { return draw(35u, vec3f(1.0), vec3f(0.0)); }\n",
+    )
+    .unwrap();
+    let check = |adapter: &[&str]| {
+        let output = Command::new(&exe)
+            .current_dir(tmp.path())
+            .env("ASCIIMURAL_RUNTIME_DIR", tmp.path().join("ipc"))
+            .args(["check", "tint.asc", "--json", "--out", "photos"])
+            .args(adapter)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let missing = "the GPU \"No Such GPU\" was not found";
+    // The setting names a GPU: nothing else may stand in for it.
+    let saved = check(&[]);
+    assert!(saved["cost"]["gpu_ms_per_frame"].is_null(), "{saved}");
+    let text = saved.to_string().replace("\\\"", "\"");
+    assert!(text.contains(missing), "{text}");
+    for explicit in ["any", "gpu", "software"] {
+        let report = check(&["--adapter", explicit]).to_string();
+        assert!(!report.contains("No Such GPU"), "{explicit}: {report}");
+    }
+    // Only the software adapter was asked for: no GPU is opened for it.
+    let software = check(&["--adapter", "software"]);
+    assert!(software["cost"]["gpu_ms_per_frame"].is_null(), "{software}");
+    if !software["cost"].is_null() {
+        let notes = software["cost"]["notes"].to_string();
+        assert!(notes.contains("only the software adapter"), "{notes}");
+    }
+}
+
 fn assert_png(path: &std::path::Path, size: (u32, u32)) {
     let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
     let mut reader = decoder.read_info().unwrap();

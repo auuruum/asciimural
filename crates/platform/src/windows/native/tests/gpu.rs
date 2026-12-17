@@ -1,7 +1,11 @@
 //! The GPU presentation path through the same Host loop, with a fake
 //! device backend and a simulated shell thread.
 
-use super::super::graphics::{Api, Failure, Graphics, Kept, Kind, Lost, NativeWindow, Shown};
+use asciimural_shader::{Kinds, Offer, explain};
+
+use super::super::graphics::{
+    Api, Failure, Graphics, Kept, Kind, Lost, NO_HARDWARE, NativeWindow, Shown,
+};
 use super::super::topology::Attach;
 use super::*;
 
@@ -33,6 +37,13 @@ pub(super) struct Log {
     pub absent: bool,
     /// Which adapter presents on a screen; 0 unless set.
     pub adapter: BTreeMap<ScreenId, u32>,
+    /// The computer's GPUs, when a test cares which one is used. They are
+    /// chosen by the real policy.
+    pub gpus: Vec<Offer>,
+    /// GPUs that can't present on a screen.
+    pub blind: BTreeSet<(ScreenId, String)>,
+    /// What each screen asked for, every time a GPU was looked for.
+    pub requests: Vec<GpuRequest>,
     /// Adapters whose lost device still has swapchains.
     pub dead: BTreeSet<u32>,
 }
@@ -40,6 +51,19 @@ pub(super) struct Log {
 impl Log {
     fn adapter(&self, id: ScreenId) -> u32 {
         self.adapter.get(&id).copied().unwrap_or(0)
+    }
+
+    /// The GPU of `self.gpus` for `request` on a screen, if one is known.
+    fn choose(&self, request: &GpuRequest, id: Option<ScreenId>) -> Result<String, String> {
+        let mut offers = self.gpus.clone();
+        for offer in &mut offers {
+            let blind = |id| self.blind.contains(&(id, offer.info.name.clone()));
+            offer.presents = !id.is_some_and(blind);
+        }
+        match Kinds::default().choose(&offers, request) {
+            Ok(order) => Ok(offers[order[0]].info.name.clone()),
+            Err(e) => Err(explain(&[("Fake", e)])),
+        }
     }
 }
 
@@ -54,6 +78,8 @@ pub(super) struct Fake {
     refuse: Vec<Api>,
     log: Arc<Mutex<Log>>,
     open: BTreeMap<ScreenId, (Api, Image)>,
+    /// The GPU each screen got, when the test names them.
+    on: BTreeMap<ScreenId, String>,
     presented: mpsc::Sender<Presented>,
     /// For each window opened in turn, how many draws lose its surface.
     lost: Vec<usize>,
@@ -74,6 +100,7 @@ impl Fake {
                 refuse: refuse.to_vec(),
                 log: Arc::clone(&log),
                 open: BTreeMap::new(),
+                on: BTreeMap::new(),
                 presented,
                 lost: Vec::new(),
                 lost_now: 0,
@@ -87,15 +114,27 @@ impl Fake {
 }
 
 impl Graphics for Fake {
-    fn next_api(&mut self, tried: &[Api]) -> Option<Api> {
+    fn next_api(&mut self, request: &GpuRequest, tried: &[Api]) -> Result<Api, String> {
         let mut log = self.log.lock().unwrap();
         log.probes += 1;
+        log.requests.push(request.clone());
         if log.absent {
-            return None;
+            return Err(NO_HARDWARE.into());
         }
-        self.apis.iter().copied().find(|api| !tried.contains(api))
+        if !log.gpus.is_empty() {
+            log.choose(request, None)?;
+        }
+        let mut apis = self.apis.iter().copied();
+        apis.find(|api| !tried.contains(api))
+            .ok_or_else(|| NO_HARDWARE.into())
     }
-    fn open(&mut self, id: ScreenId, api: Api, window: NativeWindow) -> Result<(), Failure> {
+    fn open(
+        &mut self,
+        id: ScreenId,
+        api: Api,
+        request: &GpuRequest,
+        window: NativeWindow,
+    ) -> Result<(), Failure> {
         assert_eq!(window.kind, api.window(), "{api:?} needs its own window");
         assert!(!self.open.contains_key(&id), "one swapchain per screen");
         let mut log = self.log.lock().unwrap();
@@ -106,6 +145,10 @@ impl Graphics for Fake {
         if log.vanish > 0 {
             log.vanish -= 1;
             return Err(Failure::Surface("the window is gone".into()));
+        }
+        if !log.gpus.is_empty() {
+            let gpu = log.choose(request, Some(id)).map_err(Failure::Device)?;
+            self.on.insert(id, gpu);
         }
         drop(log);
         if self.refuse.contains(&api) {
@@ -204,6 +247,11 @@ impl Graphics for Fake {
                 kept: self.close(id),
             })
             .collect()
+    }
+    fn adapter(&self, id: ScreenId) -> Option<String> {
+        let (api, _) = self.open.get(&id)?;
+        let named = self.on.get(&id).cloned();
+        Some(named.unwrap_or_else(|| format!("Fake {}", api.name())))
     }
     fn adapters(&self) -> Adapters {
         let mut names: Vec<_> = self

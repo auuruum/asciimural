@@ -159,6 +159,16 @@ fonts.
   - a track (`surface-2` or `surface-3`, radius 8, padding 4)
   - segments are radius 6; the active one gets the `selected` fill + `text`,
     inactive ones `text-3`
+- **Choice list** (a setting with too many or too long options for
+  segments, like GPU names):
+  - closed: a ghost button, 34 tall, with the current choice and `↓` (`↑`
+    while open), on the right of its row
+  - open: a `surface-3` track (radius 8, padding 4) under the row, inside the
+    card and as wide as its content. It pushes the rest of the page down and
+    never floats over it.
+  - options are 34 tall, radius 6, text on the left and an optional mono note
+    (`text-3`) on the right. The chosen one gets the `selected` fill +
+    `text`, the others `text-3`. Picking one closes the list.
 - **Switch**: 44×26 pill, accent when on, `switch-off` when off, knob 18px
   `on-accent`. The whole row is the label; the switch has an accessible name.
 - **Slider**:
@@ -286,9 +296,21 @@ fonts.
      - RENDERING: Auto/GPU/CPU, with a hint that changes per choice. Auto:
        "GPU first for shaders; moves other busy screens to the GPU";
        GPU: "Vulkan, Metal or DirectX. Errors if unavailable"; CPU: "Shaders need a software adapter (unavailable on macOS)"
+       GPU: a choice list, always separate from the renderer: Automatic,
+       Power saving, High performance, then each GPU by name. The hint says
+       what the choice means, or with the CPU renderer that it doesn't apply
+       now. The names are those the app's own window already found; opening
+       Settings never looks for GPUs, which would wake a sleeping one. A
+       chosen GPU that isn't there stays in the list as "not found" and is
+       never replaced by another choice. When a screen can't use the chosen
+       GPU, an `error` paragraph under the row names the screens and the
+       reason.
+       (Added with the GPU setting: names don't fit a segmented control, and
+       a refused GPU has to be explained where it is chosen.)
      - RESOURCES: read-only card refreshed once a second while Settings is
        open. Adapter, daemon and app CPU, RSS and video memory, then one
-       row per screen with renderer, fps, frame times and warnings. Show an
+       row per screen with renderer, fps, frame times and warnings. When
+       screens use different GPUs, each row also names its own. Show an
        em dash for missing process measurements, not a misleading zero. Mono
        numbers, same hairlines and spacing as other settings. No new tab.
      - MOUSE · KEYBOARD: Desktop/Everywhere/Off, with a hint per choice; allow

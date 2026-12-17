@@ -110,7 +110,7 @@ impl Compute for FakeWarp {
 
 /// Replaces the software adapter and the CPU clock. Returns how often the
 /// adapter was opened.
-fn warp(devices: &mut Devices, cost: Duration) -> Rc<Shared<usize>> {
+pub(super) fn warp(devices: &mut Devices, cost: Duration) -> Rc<Shared<usize>> {
     warp_losing(devices, cost, Arc::default())
 }
 
@@ -124,7 +124,7 @@ pub(super) fn warp_losing(
     let opened = Rc::new(Shared::new(0));
     let (time, count) = (Rc::clone(&clock), Rc::clone(&opened));
     devices.cpu_time = Box::new(move || Some(time.get()));
-    devices.software = SharedDevice::with(AdapterChoice::Software, move |choice| {
+    devices.software = SharedDevice::with(AdapterChoice::Software, move |choice, _| {
         assert_eq!(choice, AdapterChoice::Software);
         count.set(count.get() + 1);
         Ok(Box::new(FakeWarp {
@@ -141,7 +141,7 @@ pub(super) fn warp_losing(
 fn no_warp(devices: &mut Devices) -> Rc<Shared<usize>> {
     let opened = Rc::new(Shared::new(0));
     let count = Rc::clone(&opened);
-    devices.software = SharedDevice::with(AdapterChoice::Software, move |choice| {
+    devices.software = SharedDevice::with(AdapterChoice::Software, move |choice, _| {
         assert_eq!(choice, AdapterChoice::Software);
         count.set(count.get() + 1);
         Err("no software GPU adapter for shaders on the CPU: WARP did not start".into())
@@ -429,7 +429,7 @@ fn cpu_time_of_software_worker_threads_counts() {
     let mut host = shader_host(RendererMode::Cpu);
     let (fake, _, _) = Fake::new(&[], &[]);
     let (events, mut run, mut devices) = start(fake);
-    devices.software = SharedDevice::with(AdapterChoice::Software, |_| Ok(Box::new(Workers)));
+    devices.software = SharedDevice::with(AdapterChoice::Software, |_, _| Ok(Box::new(Workers)));
     let shell = std::thread::spawn(move || {
         run.shell.sync(vec![display("a", 0, 1920, 96)]);
         present(&run);

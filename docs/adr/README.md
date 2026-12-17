@@ -37,3 +37,4 @@ add a new ADR that supersedes the old one and mark the old one
 | [0029](0029-portable-profiles.md) | Profiles isolate data and IPC, not desktop ownership |
 | [0030](0030-windows-gpu-windows.md) | Windows GPU presentation: one window per API, swapchains on the Host thread |
 | [0031](0031-graphics-recovery.md) | Graphics failures: recover by what failed, a bounded number of times |
+| [0032](0032-gpu-preference.md) | Which GPU draws: one preference, apart from the renderer |

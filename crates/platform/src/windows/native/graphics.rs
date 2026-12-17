@@ -15,6 +15,7 @@ pub(super) use hardware::Hardware;
 use std::time::Duration;
 
 use asciimural_core::{Grid, Placement, Rgb};
+use asciimural_shader::GpuRequest;
 
 pub(super) use crate::failure::Failure;
 use crate::{Adapters, Frame, Picture, ScreenId};
@@ -99,22 +100,32 @@ pub(super) struct Lost {
     pub kept: Option<Kept>,
 }
 
+/// Why [`Graphics::next_api`] found nothing on a computer without a GPU.
+pub(super) const NO_HARDWARE: &str = "no DirectX 12 or Vulkan hardware GPU is available";
+
 /// Hardware devices and swapchains for the outputs on the GPU path. One
 /// device is shared by every output its adapter can present to.
 pub(super) trait Graphics {
-    /// The most preferred hardware API not in `tried` that has a usable
-    /// adapter. Never a software adapter: `gpu` must not silently become
+    /// The most preferred hardware API not in `tried` that has an adapter
+    /// for `request`, or why there is none. Never a software adapter: `gpu` must not silently become
     /// WARP, which only runs shaders for the CPU renderer. Later APIs are
     /// only probed when earlier ones are unavailable, so a working DirectX
     /// 12 never loads Vulkan drivers. Probing can wake a sleeping discrete
     /// GPU: call this only to draw on the GPU, and never probe for an API
-    /// whose device is already open.
-    fn next_api(&mut self, tried: &[Api]) -> Option<Api>;
-    /// Starts presenting screen `id` with `api` on `window`. The window
-    /// stays valid until [`Graphics::close`].
+    /// when an open device already serves the request.
+    fn next_api(&mut self, request: &GpuRequest, tried: &[Api]) -> Result<Api, String>;
+    /// Starts presenting screen `id` with `api` on `window`, on an adapter
+    /// that `request` allows. The window stays valid until
+    /// [`Graphics::close`].
     /// [`Failure::Surface`] means this window is gone, anything else that
     /// `api` can't present on this screen.
-    fn open(&mut self, id: ScreenId, api: Api, window: NativeWindow) -> Result<(), Failure>;
+    fn open(
+        &mut self,
+        id: ScreenId,
+        api: Api,
+        request: &GpuRequest,
+        window: NativeWindow,
+    ) -> Result<(), Failure>;
     /// Draws and presents a frame of `size` pixels. `force` presents even
     /// if the screen already shows it.
     fn draw(
@@ -134,6 +145,8 @@ pub(super) trait Graphics {
     /// Screens whose device failed since the last call. Their swapchains
     /// are already closed.
     fn failures(&mut self) -> Vec<Lost>;
+    /// The adapter that presents screen `id`, by name and API.
+    fn adapter(&self, id: ScreenId) -> Option<String>;
     /// The devices that are open now.
     fn adapters(&self) -> Adapters;
     /// Video memory held for this screen's swapchain and buffers.
@@ -145,10 +158,16 @@ pub(super) trait Graphics {
 pub(super) struct NoGraphics;
 
 impl Graphics for NoGraphics {
-    fn next_api(&mut self, _: &[Api]) -> Option<Api> {
-        None
+    fn next_api(&mut self, _: &GpuRequest, _: &[Api]) -> Result<Api, String> {
+        Err(NO_HARDWARE.into())
     }
-    fn open(&mut self, _: ScreenId, _: Api, _: NativeWindow) -> Result<(), Failure> {
+    fn open(
+        &mut self,
+        _: ScreenId,
+        _: Api,
+        _: &GpuRequest,
+        _: NativeWindow,
+    ) -> Result<(), Failure> {
         Err(Failure::Device("no GPU".into()))
     }
     fn draw(
@@ -168,6 +187,9 @@ impl Graphics for NoGraphics {
     }
     fn failures(&mut self) -> Vec<Lost> {
         Vec::new()
+    }
+    fn adapter(&self, _: ScreenId) -> Option<String> {
+        None
     }
     fn adapters(&self) -> Adapters {
         Adapters::default()

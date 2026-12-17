@@ -66,6 +66,11 @@ pub struct App {
     importing: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
     /// Files dropped while an import runs; they're imported next.
     dropped: Vec<std::path::PathBuf>,
+    /// The names of the GPUs the app's window found when it opened, for the
+    /// GPU setting. Looking again could wake a sleeping one.
+    pub gpus: Vec<String>,
+    /// The GPU setting shows its choices.
+    pub(crate) gpu_open: bool,
     /// The accent this frame.
     pub accent: Color32,
 }
@@ -103,6 +108,8 @@ impl App {
             import_note: None,
             importing: None,
             dropped: Vec::new(),
+            gpus: Vec::new(),
+            gpu_open: false,
             accent: theme::FALLBACK_ACCENT,
         };
         #[cfg(windows)]
@@ -347,12 +354,13 @@ impl App {
         let Some(profile) = self.remote.profile.clone() else {
             return;
         };
+        let gpu = self.remote.config.gpu.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ui.ctx().clone();
         let worker = std::thread::Builder::new()
             .name("import".into())
             .spawn(move || {
-                let result = crate::remote::import(&dropped, profile.library());
+                let result = crate::remote::import(&dropped, profile.library(), &gpu);
                 let _ = tx.send(result);
                 ctx.request_repaint();
             });
@@ -370,6 +378,7 @@ impl App {
     pub fn show(&mut self, ui: &mut Ui) {
         self.remote.poll();
         self.settle();
+        self.previews.prefer(&self.remote.config.gpu);
         self.accent = self.accent_now();
         theme::set_accent(ui.ctx(), self.accent);
         if !self.diagnostics.export_open() {

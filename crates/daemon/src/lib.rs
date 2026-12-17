@@ -19,7 +19,7 @@ mod watch;
 
 pub use import::{Import, import};
 pub use settings::{
-    Source, library, load_source, load_wallpaper, resolve, revision, set_wallpaper,
+    Source, library, load_source, load_wallpaper, resolve, revision, saved_gpu, set_wallpaper,
 };
 
 use std::collections::HashMap;
@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 use asciimural_core::{CellMetrics, Config};
 use asciimural_ipc::{Endpoint, Heavy, Profile, Renderer};
 use asciimural_platform::{
-    ActiveRenderer, Adapters, Drawn, Frame, Host, KeyboardEvent, MouseMode, PointerEvent,
-    RendererMode, Screen, ScreenId, Waker, power, process,
+    ActiveRenderer, Adapters, Drawn, Frame, GpuPreference, Host, KeyboardEvent, MouseMode,
+    PointerEvent, RendererMode, Screen, ScreenGpu, ScreenId, Waker, power, process,
 };
 use asciimural_render_cpu::Font;
 
@@ -157,6 +157,8 @@ struct Output {
     idle: bool,
     heavy: Option<Heavy>,
     renderer: Option<ActiveRenderer>,
+    /// Why this screen can't use the GPU it was set to use.
+    gpu_problem: Option<String>,
 }
 
 impl Output {
@@ -352,7 +354,7 @@ impl Daemon {
                         "asciimural: {} is heavy on {}",
                         view.wallpaper.name, output.screen.name
                     ),
-                    heavy_advice(h),
+                    heavy_advice(h, output.gpu_problem.as_deref()),
                 );
             }
             output.heavy = heavy.clone();
@@ -405,9 +407,13 @@ fn sample_process_cpu(live: std::sync::Weak<Live>) {
 }
 
 /// What to tell the user about a heavy screen.
-fn heavy_advice(h: &Heavy) -> String {
+fn heavy_advice(h: &Heavy, gpu_problem: Option<&str>) -> String {
     use asciimural_ipc::HeavyReason::*;
     match h.reason {
+        SoftwareNoGpu if let Some(why) = gpu_problem => format!(
+            "{}. The shader runs on the CPU because the GPU can't: {why}. Choose another GPU in Settings or pick a lighter wallpaper.",
+            h.detail
+        ),
         SoftwareNoGpu => format!(
             "{}. The shader runs on the CPU because no GPU works here; check the GPU driver or pick a lighter wallpaper.",
             h.detail
@@ -566,6 +572,22 @@ impl Host for Daemon {
         }
     }
 
+    fn gpu_preference(&self) -> &GpuPreference {
+        &self.config.gpu
+    }
+
+    fn gpu_changed(&mut self, id: ScreenId, gpu: ScreenGpu) {
+        let (gpu, problem) = match gpu {
+            ScreenGpu::Unused => (None, None),
+            ScreenGpu::Used(name) => (Some(name), None),
+            ScreenGpu::Unavailable(reason) => (None, Some(reason)),
+        };
+        if let Some(output) = self.outputs.get_mut(&id) {
+            output.gpu_problem.clone_from(&problem);
+        }
+        self.live.gpu(id, gpu, problem);
+    }
+
     fn shows_shader(&self, id: ScreenId) -> bool {
         self.outputs
             .get(&id)
@@ -639,6 +661,7 @@ impl Host for Daemon {
             idle: false,
             heavy: None,
             renderer: None,
+            gpu_problem: None,
         });
         output.screen.clone_from(screen);
         if let Some(v) = output.view.as_mut() {
