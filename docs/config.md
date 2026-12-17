@@ -103,7 +103,7 @@ Apply; Reset to defaults removes overrides for the declared parameters.
 | Setting | Default | Meaning |
 |---|---|---|
 | `pause_behind_fullscreen` | `true` | Stop drawing a screen while a fullscreen app covers it. |
-| `save_battery` | `true` | Drop to 10 fps while running on battery. |
+| `save_battery` | `true` | Cap playback at 10 fps on battery without raising a lower cap. Windows samples system power every 10 seconds, retaining the last known source on a failed reading. |
 | `fps_cap` | `60` | No screen draws faster than this (1–240). It also caps how fast mouse effects redraw. |
 
 ## `[mouse]`

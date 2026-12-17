@@ -901,6 +901,48 @@ async fn unavailable_desktop_reports_the_problem_without_stopping_control() {
 }
 
 #[tokio::test]
+async fn session_suspension_is_independent_of_manual_pause_and_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        "[screens.default]\nwallpaper = 'moon'\n",
+    )
+    .unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| {
+        host.screen(&screen(1));
+        host.renderer_changed(1, Some(ActiveRenderer::Cpu));
+    });
+    desktop.draw(1, 2).await;
+    let mut client = desktop.connect().await;
+    desktop.call(|host| {
+        host.suspended(true);
+        assert_eq!(host.mouse_mode(), MouseMode::Off);
+        host.redraw(1);
+        assert_eq!(host.next_frame(1, Instant::now()), None);
+        assert!(host.frame(1, Instant::now()).is_none());
+    });
+    let suspended = status(&mut client).await;
+    assert!(!suspended.paused && !suspended.screens[0].covered);
+    assert_eq!(suspended.screens[0].fps, 0.0);
+    ok(&mut client, Request::Pause).await;
+    desktop.call(|host| {
+        host.suspended(false);
+        assert_eq!(host.next_frame(1, Instant::now()), None);
+        host.covered(1, true);
+    });
+    assert!(status(&mut client).await.paused);
+    ok(&mut client, Request::Resume).await;
+    desktop.call(|host| {
+        // Advance beyond the previous frame's cap; uncover cannot bypass it.
+        let now = Instant::now() + Duration::from_secs(1);
+        assert_eq!(host.next_frame(1, now), None);
+        host.covered(1, false);
+        assert_eq!(host.next_frame(1, now), Some(now));
+    });
+}
+
+#[tokio::test]
 async fn desktop_recovery_keeps_pause_and_assignments_on_the_same_ipc_connection() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(

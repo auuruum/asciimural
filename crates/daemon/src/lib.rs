@@ -160,6 +160,15 @@ struct Output {
 }
 
 impl Output {
+    fn mark_idle(&mut self, live: &Live) {
+        // A later measurement window must not span the gap.
+        if !self.idle {
+            self.idle = true;
+            self.meter.interrupt();
+            live.idle(self.screen.id);
+        }
+    }
+
     fn usage(&self, limit: u32, software: bool, video_memory: u64) -> live::Usage {
         let target = self.view.as_ref().map_or(0.0, |v| {
             if v.shader_cells().is_some() {
@@ -185,6 +194,7 @@ struct Daemon {
     config: Config,
     on_battery: bool,
     paused: bool,
+    suspended: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     live: Arc<Live>,
@@ -219,6 +229,7 @@ impl Daemon {
             config: settings.config.clone(),
             on_battery: power::on_battery(),
             paused: false,
+            suspended: false,
             tx,
             rx,
             live,
@@ -523,8 +534,29 @@ impl Host for Daemon {
         self.live.quitting()
     }
 
+    fn suspended(&mut self, suspended: bool) {
+        if self.suspended == suspended {
+            return;
+        }
+        self.suspended = suspended;
+        if !suspended {
+            return;
+        }
+        for output in self.outputs.values_mut() {
+            output.rate.clear();
+            output.mark_idle(&self.live);
+            if let Some(view) = &mut output.view {
+                view.clear_input();
+            }
+        }
+    }
+
     fn mouse_mode(&self) -> MouseMode {
-        self.config.mouse
+        if self.suspended {
+            MouseMode::Off
+        } else {
+            self.config.mouse
+        }
     }
 
     fn renderer_mode(&self, id: ScreenId) -> RendererMode {
@@ -637,6 +669,9 @@ impl Host for Daemon {
     }
 
     fn pointer(&mut self, id: ScreenId, event: PointerEvent, now: Instant) {
+        if self.suspended {
+            return;
+        }
         let t = self.seconds(now);
         if let Some(v) = self.view_mut(id) {
             v.pointer(event, t);
@@ -645,7 +680,7 @@ impl Host for Daemon {
 
     fn wants_keyboard(&self, id: ScreenId) -> bool {
         !cfg!(windows)
-            && self.config.mouse != MouseMode::Off
+            && self.mouse_mode() != MouseMode::Off
             && self
                 .outputs
                 .get(&id)
@@ -667,23 +702,23 @@ impl Host for Daemon {
         let t = self.seconds(now);
         let limit = self.config.fps_limit(self.on_battery);
         let output = self.outputs.get_mut(&id)?;
-        let paused =
-            self.paused || (self.config.playback.pause_behind_fullscreen && output.covered);
+        let paused = self.suspended
+            || self.paused
+            || (self.config.playback.pause_behind_fullscreen && output.covered);
         let next = output
             .view
             .as_ref()?
             .next_frame(self.start, now, t, limit, paused);
-        if next.is_none() && !output.idle {
-            // Nothing draws until something changes: a later window must
-            // not span the gap, and the CPU it took is in the past.
-            output.idle = true;
-            output.meter.interrupt();
-            self.live.idle(id);
+        if next.is_none() {
+            output.mark_idle(&self.live);
         }
         next
     }
 
     fn frame(&mut self, id: ScreenId, now: Instant) -> Option<Frame<'_>> {
+        if self.suspended {
+            return None;
+        }
         let t = self.seconds(now);
         Some(self.view_mut(id)?.frame(now, t))
     }

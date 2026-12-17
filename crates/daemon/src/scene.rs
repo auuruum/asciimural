@@ -479,6 +479,17 @@ impl View {
         }
     }
 
+    /// Expire hover and click effects without replaying them after unlock.
+    pub fn clear_input(&mut self) {
+        self.tracker = Tracker::default();
+        if let Art::Shader(shader) = &mut self.wallpaper.art {
+            shader.clicks.clear();
+        }
+        if matches!(self.wallpaper.art, Art::Script { mouse: true, .. }) {
+            self.script_event(Event::MouseLeave);
+        }
+    }
+
     pub fn pointer(&mut self, event: PointerEvent, t: f64) {
         let e = match event {
             PointerEvent::Moved { x, y } => {

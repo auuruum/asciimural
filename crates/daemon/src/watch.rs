@@ -250,8 +250,9 @@ pub fn power(mut last: bool, tx: Sender<Msg>, waker: Waker) -> Sender<()> {
         .name("power-watch".into())
         .spawn(move || {
             while closed.recv_timeout(POWER_EVERY) == Err(mpsc::RecvTimeoutError::Timeout) {
-                let now = power::on_battery();
-                if now != last {
+                if let Some(now) = power::battery_state()
+                    && now != last
+                {
                     last = now;
                     if tx.send(Msg::Battery(now)).is_err() {
                         break;
