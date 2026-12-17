@@ -1,6 +1,7 @@
 # 14. Autostart and tray
 
-- Status: accepted; where the tray lives: [0022](0022-tray-in-daemon.md)
+- Status: accepted; tray amendments: [0022](0022-tray-in-daemon.md),
+  [0036](0036-windows-tray.md) (Windows)
 - Date: 2026-12-09
 
 ## Context

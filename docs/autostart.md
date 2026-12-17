@@ -109,8 +109,10 @@ System policy may also prevent execution; registration is not proof of a
 successful sign-in launch. See `docs/testing/windows-login.md`.
 
 The platform login API owns the command format and value name for Settings,
-the tray (#32) and installer (#47). Integrations must use the same ownership
-checks, never delete the whole Run key or claim another copy's command.
+the tray's **Start with Windows** item. Changing one changes the state
+shown by the other; quitting from the tray leaves startup alone. The installer
+(#47) must use the same ownership checks, never delete the whole Run key or
+claim another copy's command.
 
 ## macOS
 
