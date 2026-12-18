@@ -36,12 +36,24 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 vec2(width - 2.0 * PAD, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    widgets::paragraph(
-                        ui,
-                        &format!("{}: {message}", s.name),
-                        theme::inter(13.0, Weight::Regular),
-                        theme::ERROR,
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{}: {message}", s.name))
+                                .font(theme::inter(13.0, Weight::Regular))
+                                .color(theme::ERROR),
+                        )
+                        .wrap(),
                     );
+                    if let Some(remedy) = warning_remedy(s, &app.showing(s)) {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(remedy)
+                                    .font(theme::inter(13.0, Weight::Regular))
+                                    .color(theme::TEXT_2),
+                            )
+                            .wrap(),
+                        );
+                    }
                 },
             );
         });
@@ -81,10 +93,35 @@ fn matching_status<'a>(screen: &'a ScreenStatus, spec: &str) -> Option<&'a Wallp
 }
 
 fn warning<'a>(screen: &'a ScreenStatus, spec: &str) -> Option<&'a str> {
+    if let Some(reason) = &screen.assignment_warning {
+        return Some(reason);
+    }
     matching_status(screen, spec)?
         .warning
         .as_deref()
         .or_else(|| screen.heavy.as_ref().map(|h| h.detail.as_str()))
+}
+
+fn warning_remedy(screen: &ScreenStatus, spec: &str) -> Option<&'static str> {
+    use asciimural_ipc::HeavyReason::*;
+    if screen.assignment_warning.is_some() {
+        return None; // The display identification warning gives its own next step.
+    }
+    let status = matching_status(screen, spec)?;
+    if status.error {
+        return Some(
+            "Choose another wallpaper for this screen, or check its source and renderer settings.",
+        );
+    }
+    if status.warning.is_some() {
+        return None; // Reload and budget diagnostics include their own remedy.
+    }
+    Some(match screen.heavy.as_ref()?.reason {
+        SoftwareNoGpu => "Check the GPU in Settings or choose a lighter wallpaper for this screen.",
+        SoftwareChosen => "Choose Auto in Customize to let this wallpaper use the GPU.",
+        SlowShader => "Lower the frame rate in Customize or choose a lighter wallpaper.",
+        Busy => "In Customize, lower the frame rate or increase the character size.",
+    })
 }
 
 fn diagram(app: &mut App, ui: &mut Ui, width: f32) {
@@ -98,7 +135,11 @@ fn diagram(app: &mut App, ui: &mut Ui, width: f32) {
     ui.painter().rect_filled(panel, 10, theme::WELL);
     let caption = widgets::galley(
         ui,
-        "ARRANGED AS IN YOUR COMPOSITOR \u{b7} CLICK A SCREEN",
+        if screens.is_empty() {
+            ""
+        } else {
+            "ARRANGED AS IN YOUR COMPOSITOR \u{b7} CLICK A SCREEN"
+        },
         theme::mono(11.0),
         theme::TEXT_3,
         widgets::em(11.0, 0.08),
@@ -117,16 +158,20 @@ fn diagram(app: &mut App, ui: &mut Ui, width: f32) {
     );
     if screens.is_empty() {
         let message = if app.remote.is_up() {
-            "No screens connected"
+            app.remote
+                .status
+                .desktop_error
+                .as_deref()
+                .unwrap_or("No screens connected")
         } else {
             "Start the daemon to see your screens"
         };
-        let g = widgets::galley(
+        let g = widgets::wrapped(
             ui,
             message,
             theme::inter(14.0, Weight::Regular),
             theme::TEXT_3,
-            0.0,
+            area.width(),
         );
         widgets::paint(ui.painter(), area.center(), Align2::CENTER_CENTER, g);
         return;
@@ -157,9 +202,9 @@ fn diagram(app: &mut App, ui: &mut Ui, width: f32) {
             egui::StrokeKind::Outside,
         );
         if let Some(entry) = app.entry(&spec).cloned() {
-            let mut look = app.remote.config.screen(&s.name);
+            let mut look = app.remote.look(s);
             look.character_size = SCREEN_FONT;
-            let params = entry.params(&app.remote.config);
+            let params = entry.params_as(&app.remote.config, &spec);
             app.previews.show(
                 ui,
                 &format!("screen:{}", s.name),
@@ -312,7 +357,7 @@ fn sentence(app: &mut App, ui: &mut Ui, width: f32) {
                     ButtonKind::Primary(app.accent),
                     44.0,
                     0.0,
-                    entry.is_some(),
+                    entry.is_some() && screen.assignment_warning.is_none(),
                 );
                 ui.add_space(10.0);
                 let all =
@@ -352,7 +397,7 @@ fn strip(app: &mut App, ui: &mut Ui, width: f32) {
     let rows = entries.len().div_ceil(cols);
     let height = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * gap_y;
     let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let up = app.remote.is_up();
+    let up = app.remote.is_up() && screen.assignment_warning.is_none();
     for (i, entry) in entries.iter().enumerate() {
         let (c, r) = (i % cols, i / cols);
         let min = pos2(
@@ -409,8 +454,18 @@ fn strip(app: &mut App, ui: &mut Ui, width: f32) {
             name_color,
             0.0,
         );
-        let users = app.screens_showing(&entry.spec).join(" ");
-        let where_ = widgets::galley(ui, &users, theme::mono(10.0), theme::TEXT_3, 0.0);
+        let users = app.screens_showing(&entry.spec);
+        let names = users.join(" ");
+        let mut where_ = widgets::galley(ui, &names, theme::mono(10.0), theme::TEXT_3, 0.0);
+        if !users.is_empty() && name.size().x + where_.size().x + 14.0 > tile.width() {
+            response.on_hover_text(names);
+            let count = if users.len() == 1 {
+                "1 screen".into()
+            } else {
+                format!("{} screens", users.len())
+            };
+            where_ = widgets::galley(ui, &count, theme::mono(10.0), theme::TEXT_3, 0.0);
+        }
         let y = preview.bottom() + 8.0;
         let ww = where_.size().x;
         let p = ui.painter();

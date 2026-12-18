@@ -328,6 +328,70 @@ pub fn segmented(
     picked
 }
 
+/// One choice of a [`choice_list`].
+pub struct Choice<'a> {
+    pub label: &'a str,
+    /// A short remark on the right.
+    pub note: &'a str,
+    pub selected: bool,
+}
+
+/// An open choice list (`docs/design.md`): options under each other, for
+/// choices too many or too long for segments. Returns the picked index.
+pub fn choice_list(ui: &mut Ui, name: &str, choices: &[Choice<'_>]) -> Option<usize> {
+    const HEIGHT: f32 = 34.0;
+    const PAD: f32 = 4.0;
+    let width = ui.available_width();
+    let n = choices.len() as f32;
+    let height = HEIGHT * n + PAD * (n + 1.0);
+    let (track, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    ui.painter().rect_filled(track, 8, theme::SURFACE_3);
+    let mut picked = None;
+    for (i, choice) in choices.iter().enumerate() {
+        let top = track.top() + PAD + (HEIGHT + PAD) * i as f32;
+        let rect = Rect::from_min_size(
+            pos2(track.left() + PAD, top),
+            vec2(width - PAD * 2.0, HEIGHT),
+        );
+        let id = ui.scope_id().with((name, i));
+        let response = ui
+            .interact(rect, id, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if choice.selected {
+            ui.painter().rect_filled(rect, 6, theme::SELECTED_3);
+        }
+        let color = if choice.selected || response.hovered() {
+            theme::TEXT
+        } else {
+            theme::TEXT_3
+        };
+        let font = theme::inter(13.0, Weight::Medium);
+        let label = galley(ui, choice.label, font, color, 0.0);
+        let note = galley(ui, choice.note, theme::mono(12.0), theme::TEXT_3, 0.0);
+        paint(
+            ui.painter(),
+            pos2(rect.left() + 14.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+        );
+        paint(
+            ui.painter(),
+            pos2(rect.right() - 14.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            note,
+        );
+        focus_ring(ui, &response, rect, 6);
+        response.widget_info(|| {
+            let label = format!("{name}: {}", choice.label);
+            WidgetInfo::selected(Role::RadioButton, true, choice.selected, label)
+        });
+        if response.clicked() {
+            picked = Some(i);
+        }
+    }
+    picked
+}
+
 fn paint_switch(ui: &Ui, rect: Rect, on: bool, accent: Color32, enabled: bool) {
     let track = if on { accent } else { theme::SWITCH_OFF };
     let track = if enabled {
@@ -385,6 +449,7 @@ pub fn switch_row(
     let text_width = width - 44.0 - 16.0;
     let label_font = theme::inter(14.0, Weight::Medium);
     let title = wrapped(ui, label_text, label_font, theme::TEXT, text_width);
+    let description = hint;
     let hint = (!hint.is_empty()).then(|| {
         wrapped(
             ui,
@@ -412,6 +477,10 @@ pub fn switch_row(
     paint_switch(ui, knob, on, accent, enabled);
     focus_ring(ui, &response, knob, 13);
     response.widget_info(|| WidgetInfo::selected(Role::Switch, enabled, on, label_text));
+    if !description.is_empty() {
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_description(description));
+    }
     response
 }
 

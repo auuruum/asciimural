@@ -1,7 +1,7 @@
 //! One still frame of any wallpaper, for `render` and `check`.
 
 use asciimural_core::asc::{Content, Input, Param};
-use asciimural_core::config::CHARACTER_SIZES;
+use asciimural_core::config::{CHARACTER_SIZES, GpuPreference};
 use asciimural_core::{Grid, Placement, Wallpaper};
 use asciimural_render_cpu::{Canvas, Font, Renderer, Still, render_grid_still, render_still};
 use asciimural_script::{Button, Engine, Event, Instance, Limits};
@@ -12,19 +12,34 @@ use crate::BoxError;
 /// Opens a shader device on first use and keeps it for more frames.
 pub struct Shaders {
     choice: shader::AdapterChoice,
+    preference: GpuPreference,
     gpu: Option<shader::Gpu>,
 }
 
 impl Shaders {
     pub fn new(choice: shader::AdapterChoice) -> Shaders {
-        Shaders { choice, gpu: None }
+        Shaders::preferring(choice, GpuPreference::Auto)
+    }
+
+    /// Like [`Shaders::new`], on the GPU `preference` asks for.
+    pub fn preferring(choice: shader::AdapterChoice, preference: GpuPreference) -> Shaders {
+        Shaders {
+            choice,
+            preference,
+            gpu: None,
+        }
     }
 
     pub fn gpu(&mut self) -> Result<&mut shader::Gpu, BoxError> {
         if self.gpu.is_none() {
-            self.gpu = Some(shader::Gpu::open(self.choice)?);
+            self.gpu = Some(shader::Gpu::open_preferred(self.choice, &self.preference)?);
         }
         Ok(self.gpu.as_mut().expect("just opened"))
+    }
+
+    /// The adapter that ran shaders, if any ran.
+    pub fn adapter(&self) -> Option<String> {
+        self.gpu.as_ref().map(shader::Gpu::describe)
     }
 }
 

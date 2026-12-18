@@ -189,6 +189,13 @@ pub struct Shown {
     generation: u64,
 }
 
+impl Shown {
+    /// The picture: its cells, their placement and the background.
+    pub fn picture(&self) -> (&Grid, &Placement, Rgb) {
+        (&self.grid, &self.placement, self.background)
+    }
+}
+
 /// What changed in a target, in pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Damage {

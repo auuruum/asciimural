@@ -19,6 +19,93 @@ crates/bench/live.sh [seconds-per-case] [name-regex]
 CPU is the share of one core for the whole process, PSS is its
 proportional memory (shared pages split between the processes using them).
 
+For release workload settings, sampling, and remaining Windows 10/11
+observations, see [Wallpaper performance and power](testing/windows-performance.md).
+
+## Milestone #19 Linux regression check
+
+Compare the milestone checkpoint (`83fd4e1`) with its merge base on `main`
+(`f4300f914c9b2975cd2466812d2aa79312801577`). Use separate checkouts (or
+`git archive`) and **separate target directories**: the two builds have the
+same package versions and bench cases. Use the same toolchain, machine,
+and Vulkan ICD for both. On Linux, to force software Vulkan for this
+headless comparison, point `VK_DRIVER_FILES` at the system's lavapipe ICD
+manifest. Confirm the adapter printed in the output is software.
+
+```sh
+export WGPU_BACKEND=vulkan
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json # path varies by distro
+# In each checkout, build once with its own target dir; then alternate releases.
+cargo build --locked --release -p asciimural-bench
+target/release/asciimural-bench \
+  'frame  planet 1080p @12px' 'frame  planet 4K @6px' \
+  'cpu 1080p moon.asc fill' 'cpu 4K moon.asc fill' \
+  'cpu update 1080p fire.asc' 'cpu update 4K fire.asc' \
+  'cpu update 1080p script planet @12px' 'cpu update 4K script planet @6px' \
+  'gpu update 1080p fire.asc' 'gpu update 4K fire.asc' \
+  'gpu update 1080p script planet @12px' 'gpu update 4K script planet @6px'
+```
+
+Measured on Linux 6.8 x64, Intel Core i3-8100 (4 cores), Rust 1.99.1,
+Mesa 25.2.8 lavapipe (`llvmpipe`, Vulkan software, LLVM 20.1.2). Three
+paired release runs, alternating order (baseline first, candidate first,
+baseline first). Median of the per-run medians in milliseconds per frame;
+1080p @12 px is 267×69 cells and 4K @6 px is 1067×273 cells.
+
+| Stage | 1080p baseline → candidate | 4K baseline → candidate |
+| --- | ---: | ---: |
+| Planet Wasm, compute only | 1.44 → 1.45 | 22.43 → 22.56 |
+| Moon, full CPU redraw | 1.15 → 1.17 | 5.28 → 5.27 |
+| Fire frames, CPU incremental draw | 0.631 → 0.622 | 2.44 → 2.44 |
+| Planet grids, CPU incremental draw | 0.940 → 0.945 | 9.02 → 9.08 |
+| Fire frames, wgpu CPU submit | 0.076 → 0.075 | 0.087 → 0.086 |
+| Planet grids, wgpu CPU submit | 0.215 → 0.211 | 1.61 → 1.61 |
+
+No material change in these stage medians (about −2.4% to +1.7% before
+rounding). This is a smoke comparison, not a threshold: for example, the
+1080p Moon per-run medians ranged from 1.14–1.41 ms before and 1.14–1.44 ms
+after, and the 4K wgpu Planet case had only 10 samples per run. At the dense
+4K setting Wasm generation alone exceeded a 60 FPS frame's 16.7 ms budget
+on this CPU, on both builds.
+
+This measures CPU-side stage durations with offscreen buffers. The GPU
+rows time grid preparation/upload/submit, **not** shader execution time,
+GPU utilization or hardware presentation. The Moon case measures a redraw,
+not its overhead when idle. It does not cover the compositor swapchain,
+output scheduling or graphics memory in the live Wayland daemon. A real
+Wayland comparison on the same display topology and adapter is still due,
+using `crates/bench/live.sh` with `ASCIIMURAL_BIN` for each release. X11 and
+macOS have no live backend to compare at this milestone.
+
+### Automated parity and playback checks
+
+On the same Linux machine, both revisions passed CPU image goldens and
+CPU-vs-wgpu grid and shader parity with the Vulkan software adapter. Use
+`ASCIIMURAL_REQUIRE_GPU_TEST=software` alongside the ICD filter above so
+missing software coverage fails, not skips. Hardware parity cases at the
+milestone checkpoint skipped with no hardware adapter; they are not
+hardware evidence. No reference images were changed.
+
+```sh
+# Both revisions:
+ASCIIMURAL_REQUIRE_GPU_TEST=software cargo test --locked --release \
+  -p asciimural-render-cpu -p asciimural-render-gpu -- --nocapture
+# Also at the milestone checkpoint (with the #51 test):
+ASCIIMURAL_REQUIRE_GPU_TEST=software cargo test --locked --release \
+  -p asciimural-core -p asciimural-daemon -p asciimural-shader -- --nocapture
+```
+
+The shared release tests verified that a static CPU screen goes idle until
+invalidated, covered outputs leave other deadlines alone, recovery preserves
+pause and assignments, and resource reports identify and clear adapters.
+With a simulated AC→battery→AC notification, 60 FPS frame art on the
+1080p output (20 FPS global cap) was due after 50→100→50 ms, while 5 FPS
+art on the 4K output stayed at 200 ms. The existing config test also checks
+that a lower global cap is not raised. The GPU-time guard and per-screen
+software guard passed using injected timings (slowdown, then stop; other
+screens continue). This verifies policy, not hardware shader cost, power
+state detection, timer precision or resource usage on a Windows desktop.
+
 ## Live shaders vs scripts (2026-12-12)
 
 Hyprland, three 1080p outputs, RTX 4060 (Vulkan). Same release binary,
@@ -45,12 +132,62 @@ channel (GPU rounding). On this machine lavapipe matched exactly.
 Run `asciimural resources` for current measurements, `--watch` to refresh
 once per second, or `--json` for the [machine format](ipc.md#resources).
 Screen CPU is process time during drawing, including software workers;
-the daemon total also includes work outside frames. Per-screen video
-memory estimates include up to three presentation images, buffers and
-shader memory. Driver totals come from Linux DRM fdinfo or dynamically
-loaded NVML when available. They overlap the estimates; don't sum them.
+the daemon total also includes work outside frames. Windows process CPU is
+kernel plus user time across all threads; RAM is working set. It uses only
+`OpenProcess` (limited query access), `GetProcessTimes` and
+`GetProcessMemoryInfo`; no process enumeration, command lines or WMI. Missing or
+initial CPU samples are unavailable rather than zero. Offline cost checks
+use process CPU time rather than elapsed wall time and report failures.
+Per-screen video
+memory estimates (marked `~`) include up to three presentation images,
+buffers and shader memory. They are part of the measured totals; don't sum
+them. See [what the GPU memory numbers mean](#what-the-gpu-memory-numbers-mean).
 Heavy means more than 5% of a core for ten seconds, automatic software
 fallback, or a guard slowdown. See [shader limits](shader-api.md#cost-and-limits).
+
+## What the GPU memory numbers mean
+
+Each process measures itself ([ADR 0033](adr/0033-gpu-memory.md)). The
+numbers are for the whole process on one adapter, including the driver's own
+allocations, so they are higher than the estimates and can't be split by
+screen.
+
+| OS | counter | local / non-local | budget | another process |
+|---|---|---|---|---|
+| Windows | DXGI `QueryVideoMemoryInfo`, all APIs | both | both | never: the CLI shows the app's as unsupported |
+| Linux, Mesa drivers | DRM fdinfo, resident memory if the driver has it | both | no | by PID, same user |
+| Linux, NVIDIA | NVML, the larger of its graphics and compute entries | local only | no | by PID |
+| macOS | Metal `currentAllocatedSize` | together, as local | recommended working set | never |
+
+- **Zero** means measured: the process has no GPU file open (Linux) or the
+  OS counts nothing for it. **Not reported / null** means there is no
+  counter: an old kernel, a missing `libnvidia-ml.so.1`, a container whose
+  PIDs the driver doesn't know, a failed query. One missing part makes the
+  total unknown rather than too small.
+- An adapter without memory of its own (most integrated GPUs) reports the
+  system memory it uses as local; that is also part of the RAM you have, but
+  not always of the process's RSS.
+- Software adapters (WARP, lavapipe) use ordinary memory, already in RAM, and
+  are left out. Windows counts only node 0 of linked adapters.
+- Windows' budget changes with what other programs do. It is what the OS
+  currently grants, not the size of the card. Usage can exceed it.
+- Buffers shared between processes (on Linux, pictures handed to the
+  compositor) can be counted in both.
+- Drivers free memory late: after a screen leaves the GPU the number can
+  take a moment to drop, and some of the driver's stays while any device is
+  open.
+- Nothing is measured while drawing. One `resources` request reads the
+  counters once; Settings asks once a second while it is visible. On Linux a
+  daemon without a GPU file open never touches a driver for it. Otherwise
+  NVML may wake a sleeping NVIDIA GPU whose driver the process has loaded;
+  it is closed again if the process holds nothing there.
+
+Checked on 2026-12-17 (release build, three screens, RTX 4060, 620.85
+driver, about 10 s per case): `moon` on the CPU reads 0 MiB with no GPU file
+open and used no CPU time in 3 s unwatched. `planet` on the GPU reads 76 MiB,
+against an estimate of about 25 MiB per screen. On lavapipe it reads 2 MiB,
+which NVIDIA's loaded driver holds. A whole `asciimural resources --json` call
+takes about 2 ms, and 20 in a row cost the daemon at most one 10 ms tick.
 
 ## Live daemon, before and after (2026-12-10)
 

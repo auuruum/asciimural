@@ -7,15 +7,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asciimural_ipc::{
-    Event, Heavy, ProcessUsage, Renderer, Resources, ScreenStatus, ScreenUsage, Status,
+    Event, Heavy, Renderer, Resources, ScreenAdapter, ScreenStatus, ScreenUsage, Status,
     WallpaperStatus,
 };
-use asciimural_platform::{Adapters, Screen, ScreenId, process};
+use asciimural_platform::{AdapterId, Adapters, Screen, ScreenId, process, video_memory};
 use tokio::sync::broadcast;
 
-// Eight 250ms buckets. One word per bucket so a reader can never see a
-// count paired with a timestamp from a different interval.
-const BUCKETS: usize = 8;
+// Eight complete 250ms buckets and the one being filled. One word per bucket
+// so a reader can never see a count paired with a timestamp from a different
+// interval.
+const BUCKETS: usize = 9;
 const BUCKET_MS: u128 = 250;
 
 pub(crate) struct Rate {
@@ -47,6 +48,12 @@ impl Rate {
         slot.store((bucket << 16) | u64::from(count), Relaxed);
     }
 
+    pub fn clear(&self) {
+        for slot in &self.counts {
+            slot.store(0, Relaxed);
+        }
+    }
+
     fn fps(&self, now: Instant) -> f64 {
         let bucket = self.bucket(now);
         let count: u32 = self
@@ -59,7 +66,11 @@ impl Rate {
             })
             .map(|word| u32::from(word as u16))
             .sum();
-        f64::from(count) / 2.0
+        // The last bucket covers only the time that has passed in it. Half
+        // steps: a steady rate shouldn't send an event every second.
+        let since = now.saturating_duration_since(self.since).as_millis();
+        let window = (BUCKETS as u128 - 1) * BUCKET_MS + since % BUCKET_MS;
+        (f64::from(count) * 2000.0 / window as f64).round() / 2.0
     }
 }
 
@@ -76,10 +87,13 @@ pub(crate) struct Usage {
 
 #[derive(Default)]
 struct State {
+    desktop_error: Option<String>,
     paused: bool,
     pause_covered: bool,
     screens: BTreeMap<ScreenId, (ScreenStatus, Arc<Rate>)>,
     usage: BTreeMap<ScreenId, Usage>,
+    /// The hardware GPU that presents each screen.
+    gpus: BTreeMap<ScreenId, AdapterId>,
     adapters: Adapters,
     /// Process CPU time samples, one per second, for the last 10 seconds.
     cpu: crate::ProcessMeter,
@@ -88,7 +102,7 @@ struct State {
 impl State {
     fn snapshot(&self) -> Status {
         let now = Instant::now();
-        let screens = self
+        let mut screens: Vec<_> = self
             .screens
             .values()
             .map(|(screen, rate)| {
@@ -99,8 +113,10 @@ impl State {
                 screen
             })
             .collect();
+        screens.sort_by_key(|screen| !screen.primary);
         Status {
             paused: self.paused,
+            desktop_error: self.desktop_error.clone(),
             screens,
         }
     }
@@ -121,7 +137,6 @@ impl Live {
         }
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
     pub fn quit(&self) {
         self.quitting.store(true, Relaxed);
         self.emit(Event::Quit);
@@ -140,11 +155,19 @@ impl Live {
         (state.snapshot(), self.events.subscribe())
     }
 
+    pub fn desktop_error(&self, message: Option<&str>) {
+        self.state.lock().unwrap().desktop_error = message.map(str::to_owned);
+    }
+
     pub fn screen(&self, screen: &Screen) -> Arc<Rate> {
         let mut state = self.state.lock().unwrap();
         if let Some((status, rate)) = state.screens.get_mut(&screen.id) {
             status.name.clone_from(&screen.name);
+            status.primary = screen.primary;
             status.description.clone_from(&screen.description);
+            status
+                .assignment_warning
+                .clone_from(&screen.assignment_warning);
             status.width = screen.width;
             status.height = screen.height;
             status.area = screen.area.map(area);
@@ -158,12 +181,16 @@ impl Live {
             id: screen.id,
             name: screen.name.clone(),
             description: screen.description.clone(),
+            assignment_warning: screen.assignment_warning.clone(),
+            primary: screen.primary,
             width: screen.width,
             height: screen.height,
             area: screen.area.map(area),
             refresh_mhz: screen.refresh_mhz,
             wallpaper: None,
             renderer: None,
+            gpu: None,
+            gpu_problem: None,
             covered: false,
             fps: 0.0,
             heavy: None,
@@ -179,6 +206,7 @@ impl Live {
     pub fn remove(&self, id: ScreenId) {
         let mut state = self.state.lock().unwrap();
         state.usage.remove(&id);
+        state.gpus.remove(&id);
         if state.screens.remove(&id).is_some() {
             self.emit(Event::ScreenRemoved { id });
         }
@@ -198,11 +226,36 @@ impl Live {
 
     pub fn renderer(&self, id: ScreenId, renderer: Option<Renderer>) {
         let mut state = self.state.lock().unwrap();
-        if let Some((screen, _)) = state.screens.get_mut(&id)
+        if let Some((screen, rate)) = state.screens.get_mut(&id)
             && screen.renderer != renderer
         {
+            if renderer.is_none() {
+                rate.clear();
+            }
             screen.renderer = renderer;
             self.emit(Event::RendererChanged { id, renderer });
+        }
+    }
+
+    /// The GPU that really presents a screen, or why none can.
+    pub fn gpu(&self, id: ScreenId, gpu: Option<AdapterId>, problem: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        if !state.screens.contains_key(&id) {
+            return;
+        }
+        let name = gpu.as_ref().map(ToString::to_string);
+        match gpu {
+            Some(gpu) => state.gpus.insert(id, gpu),
+            None => state.gpus.remove(&id),
+        };
+        if let Some((screen, _)) = state.screens.get_mut(&id)
+            && (screen.gpu != name || screen.gpu_problem != problem)
+        {
+            screen.gpu = name;
+            screen.gpu_problem = problem;
+            self.emit(Event::ScreenChanged {
+                screen: screen.clone(),
+            });
         }
     }
 
@@ -238,7 +291,10 @@ impl Live {
     }
 
     pub fn usage(&self, id: ScreenId, usage: Usage) {
-        self.state.lock().unwrap().usage.insert(id, usage);
+        let mut state = self.state.lock().unwrap();
+        if state.screens.contains_key(&id) {
+            state.usage.insert(id, usage);
+        }
     }
 
     /// The screen stopped drawing: it uses no CPU until it draws again. Its
@@ -255,18 +311,23 @@ impl Live {
         self.state.lock().unwrap().adapters = adapters;
     }
 
-    pub fn process_cpu(&self, now: Instant, cpu: Duration) {
-        self.state.lock().unwrap().cpu.record(now, cpu);
+    pub fn process_cpu(&self, now: Instant, cpu: Option<Duration>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(cpu) = cpu {
+            state.cpu.record(now, cpu);
+        } else {
+            state.cpu.clear();
+        }
     }
 
     /// Keep driver and /proc queries outside the lock used by the compositor.
     pub fn resources(&self) -> Resources {
         let pid = process::own_pid();
         let me = process::process(pid);
-        let video_driver_bytes = process::video_memory(pid);
+        let video = video_memory::own();
         let state = self.state.lock().unwrap();
         let now = Instant::now();
-        let cpu_percent = process::cpu_time().map_or(0.0, |cpu| state.cpu.percent(now, cpu));
+        let cpu_percent = process::cpu_time().and_then(|cpu| state.cpu.percent(now, cpu));
         let screens: Vec<ScreenUsage> = state
             .screens
             .values()
@@ -274,11 +335,17 @@ impl Live {
                 let u = state.usage.get(&status.id).cloned().unwrap_or_default();
                 let ms = |d: Duration| d.as_secs_f64() * 1000.0;
                 let idle = state.paused || (status.covered && state.pause_covered);
+                let adapter = match status.renderer {
+                    Some(Renderer::Gpu) => state.gpus.get(&status.id),
+                    Some(Renderer::Cpu) if u.software => state.adapters.software.as_ref(),
+                    _ => None,
+                };
                 ScreenUsage {
                     id: status.id,
                     name: status.name.clone(),
                     wallpaper: status.wallpaper.clone(),
                     renderer: status.renderer,
+                    adapter: adapter.map(screen_adapter),
                     software: u.software,
                     fps_target: u.fps_target,
                     fps: if idle { 0.0 } else { rate.fps(now) },
@@ -293,14 +360,9 @@ impl Live {
         let video_bytes =
             state.adapters.gpu_memory + screens.iter().map(|s| s.video_bytes).sum::<u64>();
         Resources {
-            daemon: ProcessUsage {
-                pid,
-                cpu_percent,
-                memory_bytes: me.map_or(0, |p| p.memory),
-                video_driver_bytes,
-            },
+            daemon: crate::usage::usage(pid, cpu_percent, me.map(|p| p.memory), video),
             gpu: state.adapters.gpu.clone(),
-            software: state.adapters.software.clone(),
+            software: state.adapters.software.as_ref().map(ToString::to_string),
             video_bytes,
             screens,
         }
@@ -325,11 +387,63 @@ impl Live {
     }
 }
 
+fn screen_adapter(a: &AdapterId) -> ScreenAdapter {
+    ScreenAdapter {
+        name: a.name.clone(),
+        backend: a.backend.to_str().into(),
+        kind: a.kind().into(),
+    }
+}
+
 fn area(a: asciimural_platform::Area) -> asciimural_ipc::ScreenArea {
     asciimural_ipc::ScreenArea {
         x: a.x,
         y: a.y,
         width: a.width,
         height: a.height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_steady_rate_reads_the_same_at_any_moment() {
+        for fps in [12.0, 30.0, 60.0, 144.0] {
+            let rate = Rate::new();
+            let mut frame = 0;
+            // Read at moments that don't line up with frames or buckets.
+            for read in 0..40 {
+                let now = 3.0 + f64::from(read) * 0.037;
+                while f64::from(frame) / fps <= now {
+                    let at = Duration::from_secs_f64(f64::from(frame) / fps);
+                    rate.presented(rate.since + at);
+                    frame += 1;
+                }
+                let shown = rate.fps(rate.since + Duration::from_secs_f64(now));
+                assert!((shown - fps).abs() <= 0.5, "{fps} fps at {now}: {shown}");
+            }
+            let later = Duration::from_secs(7);
+            assert_eq!(rate.fps(rate.since + later), 0.0, "frames stopped");
+        }
+    }
+
+    /// A burst is spread over the whole window, which includes the part of
+    /// the current bucket that has passed: the same six frames read 3.0
+    /// early in a bucket and 2.5 late in it, until they age out.
+    #[test]
+    fn a_burst_reads_by_the_time_passed_in_the_current_bucket() {
+        let rate = Rate::new();
+        let at = |ms| rate.since + Duration::from_millis(ms);
+        for _ in 0..6 {
+            rate.presented(at(100));
+        }
+        assert_eq!(rate.fps(at(100)), 3.0);
+        assert_eq!(rate.fps(at(2100)), 3.0, "window 2.1 s");
+        assert_eq!(rate.fps(at(2181)), 3.0, "window 2.181 s");
+        assert_eq!(rate.fps(at(2182)), 2.5, "window 2.182 s");
+        assert_eq!(rate.fps(at(2249)), 2.5, "window 2.249 s");
+        assert_eq!(rate.fps(at(2250)), 0.0, "older than eight buckets");
     }
 }

@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use asciimural_core::asc::MAX_FILE_BYTES;
+use asciimural_core::config::GpuPreference;
 use asciimural_core::{Config, Wallpaper, builtin};
 use asciimural_ipc::{ErrorCode, Failure, LibraryEntry};
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
-const MAX_SETTINGS: usize = 128 * 1024;
+pub(crate) const MAX_SETTINGS: usize = 128 * 1024;
 pub(crate) const MAX_LIBRARY_ENTRIES: usize = 512;
 
 pub(crate) struct Settings {
@@ -149,12 +150,24 @@ pub(crate) fn read_disk(path: &Path, limit: usize) -> Result<String, String> {
 
 /// Patch only the wallpaper keys, preserving comments and newer settings
 /// elsewhere in the document (including inline or dotted screen tables).
-pub fn set_wallpaper(text: &str, spec: &str, screen: Option<&str>) -> Result<String, Failure> {
+pub fn set_wallpaper(
+    text: &str,
+    spec: &str,
+    screen: Option<&str>,
+    connected: impl Fn(&str) -> bool,
+) -> Result<String, Failure> {
     let mut doc: DocumentMut = text.parse().map_err(conflict)?;
     let screens = table(doc.as_table_mut(), "screens")?;
     if screen.is_none() {
         for (name, entry) in screens.iter_mut() {
+            // A Windows output can be absent while undocked or mirrored.
+            // Keep its assignment even in a config shared with another OS.
+            let output = name
+                .get()
+                .strip_prefix("W-")
+                .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()));
             if name.get() != "default"
+                && (!output || connected(name.get()))
                 && let Some(entry) = entry.as_table_like_mut()
             {
                 entry.remove("wallpaper");
@@ -176,6 +189,21 @@ fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> Result<&'a mut dyn Tab
         .or_insert(Item::Table(Table::new()))
         .as_table_like_mut()
         .ok_or_else(|| conflict(format!("{key} must be a table")))
+}
+
+/// The GPU setting in the file `config`, for commands that work without the
+/// daemon. Like there, a missing or broken file means the default.
+pub fn saved_gpu(config: &Path) -> GpuPreference {
+    match read_disk(config, MAX_SETTINGS) {
+        Ok(text) => match parse(config, &text) {
+            Ok(config) => config.gpu,
+            Err(e) => {
+                log::warn!("{e}; using any GPU");
+                GpuPreference::Auto
+            }
+        },
+        Err(_) => GpuPreference::Auto,
+    }
 }
 
 /// Loads a `wallpaper` setting: a built-in name or an `.asc` path.
@@ -245,6 +273,17 @@ pub fn wallpaper_path(spec: &str) -> Result<Option<PathBuf>, String> {
             .join(rest),
         None => PathBuf::from(spec),
     }))
+}
+
+/// Whether two `wallpaper` settings name the same built-in or file path.
+pub(crate) fn same_wallpaper(a: &str, b: &str) -> bool {
+    let path = |spec| wallpaper_path(spec).ok().flatten();
+    a == b || path(a).is_some_and(|a| path(b) == Some(a))
+}
+
+/// The text of the file `spec` names, as it is on disk now.
+pub(crate) fn wallpaper_text(spec: &str) -> Option<String> {
+    read_disk(&wallpaper_path(spec).ok()??, MAX_FILE_BYTES).ok()
 }
 
 pub(crate) fn looks_like_path(spec: &str) -> bool {

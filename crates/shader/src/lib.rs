@@ -10,21 +10,32 @@
 //! - [`Gpu`]: a device of its own that runs a program and reads the cells
 //!   back into a [`Grid`], for the CPU renderer, `asciimural render`,
 //!   previews and tests.
+//! - [`SharedDevice`]: a [`Gpu`] opened on first use and reopened, a bounded
+//!   number of times, after the driver lost it.
 
 mod adapter;
 mod compile;
+mod gpus;
+mod recover;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use asciimural_core::asc::{Param, ParamValue};
+use asciimural_core::config::GpuPreference;
 use asciimural_core::{Cell, Effects, Grid, InputState, Rgb, Wallpaper, effects};
 use bytemuck::{Pod, Zeroable};
 
-pub use adapter::{AdapterChoice, OpenError, install_hint};
+pub use adapter::{AdapterChoice, AdapterId, OpenError, has_compute, install_hint};
 pub use compile::CompileError;
+pub use gpus::{GpuRequest, Kinds, Offer, explain, find_gpu, gpu_names};
+/// The graphics API and class in [`AdapterId`], for crates without wgpu.
+pub use wgpu::{Backend as GpuBackend, DeviceType as GpuClass};
+
+pub use recover::{Compute, DrawError, Opened, Retry, SharedDevice};
 
 /// Seconds `dt` is capped to, so a paused screen doesn't jump.
 pub const MAX_DT: f32 = 0.1;
@@ -236,6 +247,9 @@ impl ShaderFrame<'_> {
 
 /// A program's compute pipeline on one device.
 pub struct Kernel {
+    /// The [`Kernels`] it was built for, which stands for its device: wgpu
+    /// compares devices by an id that two instances can both have.
+    device: u64,
     program: u64,
     memory: bool,
     pipeline: wgpu::ComputePipeline,
@@ -245,7 +259,7 @@ pub struct Kernel {
 impl Kernel {
     /// Builds the pipeline. Errors are caught here, so a bad shader never
     /// becomes an uncaptured device error.
-    pub fn new(device: &wgpu::Device, program: &Program) -> Result<Kernel, String> {
+    fn new(device: &wgpu::Device, owner: u64, program: &Program) -> Result<Kernel, String> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(&program.name),
@@ -299,6 +313,7 @@ impl Kernel {
             return Err(format!("the GPU rejected the shader: {e}"));
         }
         Ok(Kernel {
+            device: owner,
             program: program.id,
             memory: program.memory,
             pipeline,
@@ -311,23 +326,36 @@ impl Kernel {
     }
 }
 
-/// Kernels by program, most recently used first. Wallpapers come and go;
-/// a few stay compiled.
-#[derive(Default)]
-pub struct Kernels(Vec<Arc<Kernel>>);
+/// One device's kernels by program, most recently used first. Wallpapers
+/// come and go; a few stay compiled.
+pub struct Kernels {
+    /// Unique in this process.
+    device: u64,
+    recent: Vec<Arc<Kernel>>,
+}
+
+impl Default for Kernels {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Kernels {
+            device: NEXT.fetch_add(1, Ordering::Relaxed),
+            recent: Vec::new(),
+        }
+    }
+}
 
 impl Kernels {
     const KEEP: usize = 8;
 
     pub fn get(&mut self, device: &wgpu::Device, program: &Program) -> Result<Arc<Kernel>, String> {
-        if let Some(i) = self.0.iter().position(|k| k.program == program.id) {
-            let k = self.0.remove(i);
-            self.0.insert(0, k.clone());
+        if let Some(i) = self.recent.iter().position(|k| k.program == program.id) {
+            let k = self.recent.remove(i);
+            self.recent.insert(0, k.clone());
             return Ok(k);
         }
-        let k = Arc::new(Kernel::new(device, program)?);
-        self.0.insert(0, k.clone());
-        self.0.truncate(Self::KEEP);
+        let k = Arc::new(Kernel::new(device, self.device, program)?);
+        self.recent.insert(0, k.clone());
+        self.recent.truncate(Self::KEEP);
         Ok(k)
     }
 }
@@ -368,6 +396,8 @@ fn pack_params(values: &[ParamValue]) -> [[f32; 4]; asciimural_core::asc::MAX_PA
 }
 
 struct State {
+    /// Buffers work only on the device that made them.
+    device: u64,
     program: u64,
     size: GridSize,
     uniforms: wgpu::Buffer,
@@ -416,10 +446,9 @@ impl Runner {
     /// current run rather than starting over.
     pub fn continues(&self, kernel: &Kernel, size: GridSize, input: &Input<'_>) -> bool {
         self.scene == Some(input.scene)
-            && self
-                .state
-                .as_ref()
-                .is_some_and(|s| s.program == kernel.program && s.size == size)
+            && self.state.as_ref().is_some_and(|s| {
+                s.program == kernel.program && s.size == size && s.device == kernel.device
+            })
     }
 
     /// Frames run since the last reset.
@@ -587,6 +616,7 @@ impl State {
             vec![group(None, None)]
         };
         State {
+            device: kernel.device,
             program: kernel.program,
             size,
             uniforms,
@@ -621,6 +651,8 @@ pub struct Gpu {
     kernels: Kernels,
     timestamps: bool,
     readback: Option<wgpu::Buffer>,
+    /// The first device error no scope caught. The device is done for then.
+    failure: Arc<Mutex<Option<String>>>,
 }
 
 /// The GPU time of one frame, when the device can measure it.
@@ -633,20 +665,38 @@ pub struct Timing {
 }
 
 impl Gpu {
-    /// Opens a device on the adapter `choice` asks for.
+    /// Opens a device on the adapter `choice` asks for, on any GPU.
     pub fn open(choice: AdapterChoice) -> Result<Gpu, OpenError> {
+        Self::open_preferred(choice, &GpuPreference::Auto)
+    }
+
+    /// Opens a device on the adapter `choice` asks for. If that is hardware,
+    /// `gpu` says which; no other GPU replaces it.
+    pub fn open_preferred(choice: AdapterChoice, gpu: &GpuPreference) -> Result<Gpu, OpenError> {
+        let open = |choice| Self::open_preferred(choice, gpu);
         if choice == AdapterChoice::Any {
             // Merely enumerating a GPU doesn't mean it can open a device.
-            return Self::open(AdapterChoice::Hardware).or_else(|hardware| {
-                Self::open(AdapterChoice::Software).map_err(|software| match hardware {
+            return open(AdapterChoice::Hardware).or_else(|hardware| {
+                open(AdapterChoice::Software).map_err(|software| match hardware {
                     OpenError::NoHardware => software,
                     _ => OpenError::Device(format!("{hardware}; fallback failed: {software}")),
                 })
             });
         }
-        let adapter = adapter::pick(choice)?;
+        let mut errors = Vec::new();
+        for adapter in adapter::candidates(choice, gpu)? {
+            match Self::on(&adapter) {
+                Ok(gpu) => return Ok(gpu),
+                Err(e) => errors.push(e),
+            }
+        }
+        Err(OpenError::Device(errors.join("; ")))
+    }
+
+    fn on(adapter: &wgpu::Adapter) -> Result<Gpu, String> {
         let info = adapter.get_info();
-        let timestamps = choice != AdapterChoice::Software
+        // The software adapter is measured by CPU time instead.
+        let timestamps = info.device_type != wgpu::DeviceType::Cpu
             && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -660,7 +710,26 @@ impl Gpu {
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(limits),
             ..Default::default()
         }))
-        .map_err(|e| OpenError::Device(format!("{}: {e}", info.name)))?;
+        .map_err(|e| format!("{}: {e}", adapter::describe(&info)))?;
+        // wgpu panics on errors nobody handles; a wallpaper must not end
+        // the daemon.
+        let failure = Arc::new(Mutex::new(None));
+        let fail = {
+            let failure = Arc::clone(&failure);
+            Arc::new(move |error: String| {
+                failure
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert(error);
+            })
+        };
+        let report = fail.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| report(e.to_string())));
+        device.set_device_lost_callback(move |reason, message| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                fail(format!("device lost: {message}"));
+            }
+        });
         Ok(Gpu {
             device,
             queue,
@@ -668,7 +737,23 @@ impl Gpu {
             kernels: Kernels::default(),
             timestamps,
             readback: None,
+            failure,
         })
+    }
+
+    /// Why the device is unusable from now on, if it is: the driver lost it
+    /// or reported an error that no frame caused.
+    pub fn check(&self) -> Result<(), String> {
+        let failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*failure {
+            Some(error) => Err(format!("{} failed: {error}", self.describe())),
+            None => Ok(()),
+        }
+    }
+
+    /// The adapter that runs the shaders: "Name (Backend, class)".
+    pub fn describe(&self) -> String {
+        adapter::describe(&self.info)
     }
 
     pub fn info(&self) -> &wgpu::AdapterInfo {
@@ -703,6 +788,20 @@ impl Gpu {
 
     /// Like [`Gpu::run`], and says how long it took.
     pub fn run_timed(
+        &mut self,
+        runner: &mut Runner,
+        program: &Program,
+        size: GridSize,
+        input: &Input<'_>,
+    ) -> Result<(Grid, Timing), String> {
+        self.check()?;
+        let result = self.submit(runner, program, size, input);
+        // A failed device explains any error that followed from it.
+        self.check()?;
+        result
+    }
+
+    fn submit(
         &mut self,
         runner: &mut Runner,
         program: &Program,

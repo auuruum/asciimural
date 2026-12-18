@@ -92,6 +92,9 @@ impl Shaders {
 pub enum ShaderError {
     /// This GPU can't run this shader; other wallpapers still can.
     Shader(String),
+    /// This GPU has no compute shaders, so it can't run any shader
+    /// wallpaper; it still draws the others.
+    Compute(String),
     /// The device or surface failed.
     Gpu(String),
 }
@@ -99,7 +102,9 @@ pub enum ShaderError {
 impl std::fmt::Display for ShaderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ShaderError::Shader(e) | ShaderError::Gpu(e) => f.write_str(e),
+            ShaderError::Shader(e) | ShaderError::Compute(e) | ShaderError::Gpu(e) => {
+                f.write_str(e)
+            }
         }
     }
 }
@@ -203,6 +208,11 @@ impl Renderer {
         (w, h): (u32, u32),
     ) -> Result<(), ShaderError> {
         self.check()?;
+        if !self.compute {
+            return Err(ShaderError::Compute(
+                "this GPU can't run compute shaders, which shader wallpapers need".into(),
+            ));
+        }
         if w > MAX_COORD || h > MAX_COORD {
             return Err(ShaderError::Gpu(format!(
                 "{w} × {h} exceeds the GPU renderer's size limit"

@@ -33,8 +33,12 @@ body:
     validations:
       required: true
   - type: textarea
-    id: logs
+    id: diagnostics
     attributes:
-      label: Logs
-      description: Output of `asciimural status` and the daemon log, if any.
+      label: Sanitized diagnostics
+      description: >-
+        In Settings, choose Run diagnostics, then Copy report and paste it here,
+        or choose Export report and attach the text file. If the app won't open,
+        paste the output of `asciimural doctor` instead. The report works offline
+        and omits private paths, settings and wallpaper contents. No screenshot is needed.
       render: text

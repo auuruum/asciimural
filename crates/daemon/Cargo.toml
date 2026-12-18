@@ -22,11 +22,17 @@ directories.workspace = true
 env_logger.workspace = true
 log.workspace = true
 notify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 toml_edit.workspace = true
 
 [dev-dependencies]
+# The real app against the real daemon. Cargo allows this cycle for tests.
+asciimural-ui.workspace = true
+egui.workspace = true
+png.workspace = true
 serde_json.workspace = true
 wat.workspace = true
 

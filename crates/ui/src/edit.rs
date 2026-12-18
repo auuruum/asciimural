@@ -3,7 +3,7 @@
 //! validates the result before writing it.
 
 use asciimural_core::asc::{Param, ParamValue};
-use asciimural_core::config::{ColorChoice, MouseMode, RendererMode, ScreenConfig};
+use asciimural_core::config::{ColorChoice, GpuPreference, MouseMode, RendererMode, ScreenConfig};
 use asciimural_core::{Config, Fit};
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
@@ -11,6 +11,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
     Renderer(RendererMode),
+    Gpu(GpuPreference),
     PauseBehindFullscreen(bool),
     SaveBattery(bool),
     FpsCap(u32),
@@ -18,11 +19,11 @@ pub enum Edit {
     KeyboardEnabled(bool),
     Tray(bool),
     /// Customize's "Apply to <screen>": show `look` on `screen`, and allow
-    /// or refuse keys for its wallpaper.
+    /// or refuse keys for its wallpaper. `None` leaves permissions untouched.
     Customize {
         screen: String,
         look: ScreenConfig,
-        keyboard: bool,
+        keyboard: Option<bool>,
         params: Vec<(Param, ParamValue)>,
     },
 }
@@ -43,6 +44,7 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String, String> {
             };
             set(root, "renderer", mode.into());
         }
+        Edit::Gpu(gpu) => set(root, "gpu", gpu.to_string().into()),
         Edit::PauseBehindFullscreen(on) => set(
             table(root, "playback"),
             "pause_behind_fullscreen",
@@ -78,7 +80,9 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String, String> {
                     set(table(table(root, "params"), &look.wallpaper), &p.name, v);
                 }
             }
-            allow_keys(root, &config, &look.wallpaper, *keyboard);
+            if let Some(on) = keyboard {
+                allow_keys(root, &config, &look.wallpaper, *on);
+            }
         }
     }
     Ok(doc.to_string())
@@ -221,6 +225,34 @@ mod tests {
     }
 
     #[test]
+    fn the_gpu_is_set_without_touching_the_renderer() {
+        let named = GpuPreference::Named("Radeon \"Pro\" 5500M".into());
+        // A file from before the setting existed, with tables and comments.
+        let old = "# mine\nrenderer = \"cpu\" # quiet\n\n[playback]\nfps_cap = 30\n";
+        for text in [Config::STARTER, old] {
+            let before = parsed(text);
+            let edited = apply(text, &Edit::Gpu(named.clone())).unwrap();
+            let after = parsed(&edited);
+            assert_eq!(after.gpu, named);
+            assert_eq!(
+                Config {
+                    gpu: before.gpu.clone(),
+                    ..after
+                },
+                before
+            );
+            let edited = apply(&edited, &Edit::Renderer(RendererMode::Gpu)).unwrap();
+            assert_eq!(parsed(&edited).gpu, named);
+        }
+        let edited = apply(old, &Edit::Gpu(named)).unwrap();
+        assert!(edited.starts_with("# mine\nrenderer = \"cpu\" # quiet\ngpu = "));
+        assert!(
+            edited.ends_with("\n\n[playback]\nfps_cap = 30\n"),
+            "{edited}"
+        );
+    }
+
+    #[test]
     fn customize_writes_only_the_differences() {
         let look = ScreenConfig {
             wallpaper: "moon".into(),
@@ -234,7 +266,7 @@ mod tests {
             screen: "DP-1".into(),
             look: look.clone(),
             params: Vec::new(),
-            keyboard: false,
+            keyboard: None,
         };
         let text = apply(Config::STARTER, &edit).unwrap();
         let c = parsed(&text);
@@ -249,7 +281,7 @@ mod tests {
             screen: "DP-1".into(),
             look: ScreenConfig::default(),
             params: Vec::new(),
-            keyboard: false,
+            keyboard: None,
         };
         let c = parsed(&apply(&text, &edit).unwrap());
         assert_eq!(c.screens[0].1, Default::default());
@@ -273,11 +305,13 @@ mod tests {
             )
             .unwrap()
         };
-        let text = allow(Config::STARTER, true);
+        let text = allow(Config::STARTER, Some(true));
         assert_eq!(parsed(&text).keyboard.allow, ["~/art/planet.asc"]);
-        let text = allow(&text, true);
+        let text = allow(&text, None);
+        assert_eq!(parsed(&text).keyboard.allow, ["~/art/planet.asc"]);
+        let text = allow(&text, Some(true));
         assert_eq!(parsed(&text).keyboard.allow.len(), 1);
-        let text = allow(&text, false);
+        let text = allow(&text, Some(false));
         assert!(parsed(&text).keyboard.allow.is_empty());
     }
 

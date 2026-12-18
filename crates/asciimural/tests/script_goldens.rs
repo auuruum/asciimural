@@ -68,6 +68,21 @@ fn compare(name: &str, file: &Path, args: &[&str], out_name: &str) {
         return;
     }
     assert!(output.status.success(), "{stderr}");
+    if out_name != name {
+        // Name what really ran: software is never evidence for hardware.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let ran = stdout.trim();
+        eprintln!("{out_name}: {ran}");
+        assert!(ran.starts_with("shader ran on "), "{ran:?}");
+        match args.last() {
+            Some(&"software") => assert!(ran.ends_with("software)"), "{ran}"),
+            Some(&"gpu") => assert!(!ran.ends_with("software)"), "{ran}"),
+            _ => {}
+        }
+        if std::env::var("WGPU_BACKEND").as_deref() == Ok("dx12") {
+            assert!(ran.contains("(Dx12, "), "{ran}");
+        }
+    }
     // Refreshing copies the script pictures only. The shader comparisons
     // would race the copies (tests run in parallel), so they are skipped.
     if std::env::var_os("ASCIIMURAL_UPDATE_SCRIPT_GOLDENS").is_some() {
@@ -162,4 +177,44 @@ fn fire_shader_matches_the_script() {
         "fire.asc",
         &["--time", "2", "--cursor", "490,180"],
     );
+}
+
+/// Neither explicit class substitutes the other when the backend filter
+/// leaves no adapter, and the message says which class is missing.
+#[test]
+fn a_filter_without_adapters_reports_the_missing_class() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // A backend this system doesn't have.
+    let filter = if cfg!(target_os = "macos") {
+        "dx12"
+    } else {
+        "metal"
+    };
+    for (adapter, expected) in [
+        ("software", "no software GPU adapter"),
+        ("gpu", "no hardware GPU found"),
+        ("any", "no software GPU adapter"),
+    ] {
+        let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("missing-{adapter}.png"));
+        let _ = fs::remove_file(&out);
+        let output = Command::new(env!("CARGO_BIN_EXE_asciimural"))
+            .env("WGPU_BACKEND", filter)
+            .arg("render")
+            .arg(root.join("../../examples/shaders/planet.asc"))
+            .arg("--out")
+            .arg(&out)
+            .args(["--adapter", adapter])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{adapter}");
+        assert!(stderr.contains(expected), "{adapter}: {stderr}");
+        if cfg!(windows) && adapter != "gpu" {
+            assert!(
+                stderr.contains("WGPU_BACKEND excludes DirectX 12"),
+                "{stderr}"
+            );
+        }
+        assert!(!out.exists(), "{adapter} drew something");
+    }
 }

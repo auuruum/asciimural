@@ -1,6 +1,6 @@
 # 13. Config: one TOML file, applied live
 
-- Status: accepted
+- Status: accepted; amended by [0029](0029-portable-profiles.md)
 - Date: 2026-12-09
 
 ## Context

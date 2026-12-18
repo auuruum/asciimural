@@ -1,10 +1,11 @@
 use std::path::Path;
 
-use asciimural_ipc::{Client, ClientError, Endpoint, Renderer, Request, Response};
+use asciimural_ipc::{Client, ClientError, Profile, Renderer, Request, Response};
 
 use crate::BoxError;
 
-pub(crate) fn set(
+fn set(
+    profile: &Profile,
     mut wallpaper: String,
     screen: Option<String>,
     force: bool,
@@ -24,9 +25,10 @@ pub(crate) fn set(
     }
     let mut checked = None;
     if !force {
-        wallpaper = asciimural_daemon::resolve(wallpaper, &asciimural_daemon::library_dir()?)?;
+        wallpaper = asciimural_daemon::resolve(wallpaper, profile.library())?;
         let source = asciimural_daemon::load_source(&wallpaper)?;
-        asciimural_daemon::budget::validate(&source.wallpaper).map_err(|e| {
+        let gpu = asciimural_daemon::saved_gpu(profile.config());
+        asciimural_daemon::budget::validate(&source.wallpaper, &gpu).map_err(|e| {
             format!("{wallpaper}: {e}. Run `asciimural check` for details, or add --force to skip the cost check")
         })?;
         // The daemon reads the file again: it must be the version measured.
@@ -39,16 +41,42 @@ pub(crate) fn set(
     })
 }
 
-pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
-    let request = request?;
-    let endpoint = Endpoint::current()?;
+pub(crate) fn run_set(
+    wallpaper: String,
+    screen: Option<String>,
+    force: bool,
+) -> Result<(), BoxError> {
+    let profile = Profile::current()?;
+    let request = set(&profile, wallpaper, screen, force)?;
+    run_in(profile, request)
+}
+
+pub(crate) fn run(request: Request) -> Result<(), BoxError> {
+    run_in(Profile::current()?, request)
+}
+
+fn run_in(profile: Profile, request: Request) -> Result<(), BoxError> {
+    let endpoint = profile.endpoint();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let listing = matches!(request, Request::List);
+    let quitting = matches!(request, Request::Quit);
     let response =
-        runtime.block_on(async { Client::connect(&endpoint).await?.request(request).await });
+        runtime.block_on(async { Client::connect(endpoint).await?.request(request).await });
     let response = match response {
+        Err(ClientError::Connect(e))
+            if quitting
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+        {
+            // An offline manager (including one between subscriptions) must
+            // close too. Never launch or contact another profile to do so.
+            endpoint.signal_app_quit()?;
+            Response::Ok
+        }
         Err(ClientError::Connect(e))
             if listing
                 && matches!(
@@ -56,9 +84,8 @@ pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                 ) =>
         {
-            let dir = asciimural_daemon::library_dir()?;
             Response::Library {
-                wallpapers: asciimural_daemon::library(&dir)?,
+                wallpapers: asciimural_daemon::library(profile.library())?,
             }
         }
         other => other?,
@@ -81,7 +108,9 @@ pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
         }
         Response::Status { status } => {
             println!("{}", if status.paused { "Paused" } else { "Running" });
-            if status.screens.is_empty() {
+            if let Some(error) = status.desktop_error {
+                println!("{error}");
+            } else if status.screens.is_empty() {
                 println!("No connected screens");
             }
             for screen in status.screens {
@@ -106,10 +135,16 @@ pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
                     screen.fps,
                     if screen.covered { " (covered)" } else { "" }
                 );
+                if let Some(gpu) = screen.gpu {
+                    println!("  GPU: {}", printable(&gpu));
+                }
+                if let Some(problem) = screen.gpu_problem {
+                    println!("  GPU unavailable: {}", printable(&problem));
+                }
                 if let Some(h) = screen.heavy {
                     println!("  heavy: {}", h.detail.escape_debug());
                 }
-                if let Some(w) = warning {
+                for w in screen.assignment_warning.into_iter().chain(warning) {
                     println!("  warning: {}", w.escape_debug());
                 }
             }
@@ -119,4 +154,16 @@ pub(crate) fn run(request: Result<Request, BoxError>) -> Result<(), BoxError> {
         }
     }
     Ok(())
+}
+
+/// `text` from a driver or a settings file, safe for a terminal. Unlike
+/// `escape_debug`, it keeps quotes readable.
+pub(crate) fn printable(text: &str) -> String {
+    text.chars().fold(String::new(), |mut out, c| {
+        match c.is_control() {
+            true => out.extend(c.escape_debug()),
+            false => out.push(c),
+        }
+        out
+    })
 }
