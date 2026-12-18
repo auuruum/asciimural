@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$Binary,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$Revision,
-    [Parameter(Mandatory)][string]$OutputDirectory
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [switch]$TestFailures
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'Build the installer on Windows with PowerShell 7.' }
@@ -45,6 +46,10 @@ try {
         "--output-dir=$output", "--define=BuildDir=$work", "--define=Binary=$binaryPath",
         "--define=BinaryHash=$hash", "--define=Revision=$Revision"
     )
+    # Only for the disposable-account test, never the packaged installer.
+    if ($TestFailures) {
+        $options += '--define=TestFailures=1', '--output-filename=upgrade-faults'
+    }
     & (Join-Path $compiler 'ISCC.exe') @options (Join-Path $PSScriptRoot 'asciimural.iss')
     if ($LASTEXITCODE) { throw "ISCC failed: $LASTEXITCODE" }
 } finally {

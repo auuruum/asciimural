@@ -5,6 +5,8 @@ param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$Binary,
     [Parameter(Mandatory)][string]$Revision,
+    [Parameter(Mandatory)][string]$LegacySetup,
+    [Parameter(Mandatory)][string]$FaultSetup,
     [switch]$DisposableAccount
 )
 $ErrorActionPreference = 'Stop'
@@ -14,13 +16,16 @@ function Assert($Condition, $Message) {
     if (!$Condition) { throw $Message }
 }
 
-function Invoke-Package($File, $Options = '', [switch]$Reject) {
+function Invoke-Package($File, $Options = '', [switch]$Reject, [string]$ExpectLog) {
     $log = Join-Path $temp "$([guid]::NewGuid()).log"
     $arguments = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="{0}" {1}' -f $log, $Options
     $process = Start-Process -FilePath $File -ArgumentList $arguments -PassThru -Wait
     if (($process.ExitCode -ne 0) -ne $Reject.IsPresent) {
         Get-Content -LiteralPath $log -Tail 35
         throw "$File $Options returned $($process.ExitCode)"
+    }
+    if ($ExpectLog) {
+        Assert (Select-String -LiteralPath $log -SimpleMatch $ExpectLog -Quiet) "Did not reach: $ExpectLog"
     }
 }
 
@@ -107,6 +112,93 @@ try {
         Assert (Test-Path $file) "Default removal deleted $file"
     }
 
+    # Upgrade a genuine #47 installation with its original log and receipts.
+    $legacy = 'aa21a85b297b3a69895e44390f54d0affc95923e'
+    $exe = "$custom\asciimural.exe"
+    $environment.SetValue('Path', $seed, $expand)
+    Invoke-Package $LegacySetup ('/DIR="{0}" /TASKS="desktop,path,login"' -f $custom)
+    $original = Get-ItemProperty -LiteralPath $receipt
+    $oldHash = (Get-FileHash -LiteralPath $exe).Hash
+    Assert ($oldHash -ne $expected -and $original.DisplayVersion -ceq $legacy) 'Not the original #47 build'
+    Assert ($original.UninstallString -ceq ('"{0}\unins000.exe"' -f $custom)) 'Unexpected #47 uninstaller'
+    Assert ($original.desktop -and $original.login -eq 'check' -and $original.path -eq 'check') 'Missing ownership receipts'
+    Assert ((UserPath) -ceq "$seed;$custom") 'Legacy PATH not installed'
+    $command = '"{0}\asciimural.exe" daemon --login' -f $custom
+    Assert ($run.GetValue('asciimural') -ceq $command) 'Legacy login not installed'
+    $environment.SetValue('Path', "$seed;$custom;C:\Later", $expand)
+    $userFiles = $config, $copy, $source, $desktop, "$portable\asciimural.exe"
+    $hashes = Get-FileHash -LiteralPath $userFiles
+
+    function Check-Preserved {
+        $current = Get-ItemProperty -LiteralPath $receipt
+        foreach ($field in 'UninstallString', 'QuietUninstallString', 'InstallLocation',
+                'Inno Setup: App Path', 'Inno Setup: Selected Tasks', 'Inno Setup: Deselected Tasks',
+                'path', 'login', 'desktop', 'startmenu') {
+            Assert ($current.$field -ceq $original.$field) "Changed receipt: $field"
+        }
+        foreach ($file in $hashes) {
+            Assert ((Get-FileHash -LiteralPath $file.Path).Hash -ceq $file.Hash) "Changed $($file.Path)"
+        }
+        Assert (!(Test-Path $menu) -and (Test-Path $record)) 'Changed shortcut or PATH ownership'
+        Assert ((UserPath) -ceq "$seed;$custom;C:\Later" -and $environment.GetValueKind('Path') -eq $expand) 'Changed PATH'
+        Assert ($run.GetValue('asciimural') -ceq $command) 'Changed startup'
+    }
+
+    $mutex = [Threading.Mutex]::new($false, 'Local\asciimural.windows.x64.setup')
+    try { Invoke-Package $Setup -Reject } finally { $mutex.Dispose() }
+    Invoke-Package $Setup ('/DIR="{0}"' -f $default) -Reject
+    New-Item -ItemType File -Path "$custom\portable.flag" | Out-Null
+    Invoke-Package $Setup -Reject
+    Remove-Item -LiteralPath "$custom\portable.flag"
+    foreach ($target in $exe, "$custom\unins000.dat", "$custom\LICENSE") {
+        $locked = [IO.File]::Open($target, 'Open', 'Read', 'None')
+        try { Invoke-Package $Setup -Reject } finally { $locked.Dispose() }
+    }
+    Invoke-Package $FaultSetup '/FAULT=invalid' -Reject -ExpectLog 'Test: invalid payload'
+    Invoke-Package $FaultSetup '/FAULT=cancel' -Reject -ExpectLog 'Test: cancel before replacement'
+    Assert ((Get-FileHash -LiteralPath $exe).Hash -ceq $oldHash) 'Preflight changed old executable'
+    Check-Preserved
+    & $exe --version
+    Assert ($LASTEXITCODE -eq 0) 'Preflight prevented subsequent launch'
+
+    # Observe the real session-local stop events without opening a desktop.
+    function Stop-Event($Path) {
+        $canonical = '\\?\' + (Get-Item -LiteralPath $Path).FullName
+        $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($canonical))
+        $id = [Convert]::ToHexString($digest).ToLowerInvariant()
+        [Threading.EventWaitHandle]::new($false, 'ManualReset', "Local\asciimural-stop-$id")
+    }
+    $owned = Stop-Event $exe
+    $other = Stop-Event "$portable\asciimural.exe"
+    try {
+        Invoke-Package $Setup '/TASKS="startmenu"' -ExpectLog 'Will append to existing uninstall log'
+        Assert ($owned.WaitOne(0) -and !$other.WaitOne(0)) 'Incorrect installation stop scope'
+    } finally { $owned.Dispose(); $other.Dispose() }
+    Check-Installation $custom
+    Check-Preserved
+    Assert ((Get-ItemProperty $receipt).DisplayVersion -ceq $Revision) 'Stale Apps version'
+    Invoke-Package $Setup
+    Check-Installation $custom
+    Check-Preserved
+
+    # A genuine sharing violation on the next file after EXE replacement.
+    # Do not assume the previous EXE survived Inno cancellation.
+    Invoke-Package $FaultSetup '/FAULT=after' -Reject -ExpectLog 'Test: locked REVISION after replacing executable'
+    Check-Preserved
+    Invoke-Package $Setup
+    Check-Installation $custom
+    Check-Preserved
+    Invoke-Package $FaultSetup '/FAULT=verify' -Reject -ExpectLog 'Upgrade incomplete.'
+    Check-Preserved
+    Remove-Item -LiteralPath $exe, "$custom\REVISION"
+    Invoke-Package $Setup
+    Check-Installation $custom
+    Check-Preserved
+    Invoke-Package ($original.UninstallString.Trim('"'))
+    Assert (!(Test-Path $receipt) -and !(Test-Path $exe) -and !(Test-Path $desktop)) 'Incomplete upgraded uninstall'
+    Assert ((UserPath) -ceq "$seed;C:\Later" -and !(Test-Path $record)) 'Lost PATH edit or leaked ownership'
+    Assert ($null -eq $run.GetValue('asciimural')) 'Leaked owned Run command'
+
     # Existing unowned PATH, Run and Start menu shortcut are not ours.
     $existing = "$seed;$custom"
     $environment.SetValue('Path', $existing, $expand)
@@ -119,6 +211,9 @@ try {
     Assert ((Test-Path $desktop) -and !(Test-Path $record)) 'Wrong custom integrations'
     Assert ((UserPath) -ceq $existing -and $run.GetValue('asciimural') -ceq $foreign) 'Claimed pre-existing values'
     Set-Content -LiteralPath $desktop -Value 'replacement'
+    Invoke-Package $Setup
+    Check-Installation $custom
+    Assert ((Get-Content $desktop) -ceq 'replacement' -and !(Test-Path $record)) 'Reclaimed foreign integrations'
     Invoke-Package "$custom\unins000.exe"
     Assert ((Get-Content $menu) -ceq 'user shortcut') 'Replaced existing shortcut'
     Assert ((Get-Content $desktop) -ceq 'replacement') 'Removed edited shortcut'
@@ -133,6 +228,8 @@ try {
     Invoke-Package $Setup ('/DIR="{0}" /TASKS="login"' -f $custom)
     & "$custom\asciimural.exe" path add
     Assert ($LASTEXITCODE -eq 0 -and (UserPath) -ceq "$seed;$custom") 'Later PATH setup failed'
+    Invoke-Package $Setup
+    Assert ((UserPath) -ceq "$seed;$custom" -and !(Test-Path $menu)) 'Upgrade reset later choices'
     Invoke-Package "$custom\unins000.exe"
     Assert ($run.GetValue('asciimural') -ceq $existingLogin) 'Claimed matching login command'
     Assert ((UserPath) -ceq $seed) 'Left later owned PATH setup behind'
@@ -142,10 +239,17 @@ try {
     Invoke-Package $Setup ('/DIR="{0}" /TASKS="login"' -f $custom)
     Assert ($run.GetValue('asciimural') -ceq ('"{0}\asciimural.exe" daemon --login' -f $custom)) 'Wrong login command'
     Assert ((UserPath) -ceq $seed -and !(Test-Path $menu)) 'Ignored task deselection'
+    # Lost log: Inno must create a new pair and Apps must point to it.
+    Remove-Item -LiteralPath "$custom\unins000.dat"
+    Invoke-Package $Setup
+    Check-Installation $custom
+    $replacement = (Get-ItemProperty $receipt).UninstallString.Trim('"')
+    Assert ($replacement -ceq "$custom\unins001.exe") 'Apps points to a stale uninstaller'
     New-Item -ItemType Directory -Path "$library\project" | Out-Null
     Copy-Item $source "$library\project\source.asc"
     Copy-Item $source "$portable\source.asc"
-    Invoke-Package "$custom\unins000.exe" '/REMOVEINSTALLEDDATA=1'
+    Invoke-Package $replacement '/REMOVEINSTALLEDDATA=1'
+    Assert (!(Test-Path $receipt)) 'Replacement uninstaller leaked receipt'
     Assert ($null -eq $run.GetValue('asciimural')) 'Left login enabled'
     Assert (!(Test-Path $config) -and !(Test-Path $copy)) 'Kept managed data after explicit deletion'
     foreach ($file in $source, "$library\project\source.asc", "$portable\portable.flag", "$portable\source.asc") {

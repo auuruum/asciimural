@@ -38,6 +38,45 @@ fn signal(handle: &OwnedHandle) -> io::Result<()> {
     Ok(())
 }
 
+/// Read the same Inno AppId as Setup. The incoming helper must not turn a
+/// caller-supplied path into a stop request for some other installed build.
+pub fn installed_directory() -> io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_NOEXPAND, RRF_RT_REG_SZ, RegGetValueW,
+    };
+
+    let key = windows_sys::w!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\asciimural.windows.x64_is1"
+    );
+    let mut buffer = vec![0u16; 32768];
+    let mut bytes = (buffer.len() * 2) as u32;
+    // SAFETY: terminated names, writable buffer, byte count includes room
+    // for the terminator. Accept only the unexpanded string written by Inno.
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            windows_sys::w!("Inno Setup: App Path"),
+            RRF_RT_REG_SZ | RRF_NOEXPAND,
+            null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    let units = &buffer[..bytes as usize / 2];
+    let path = units
+        .strip_suffix(&[0])
+        .filter(|s| !s.contains(&0))
+        .ok_or_else(|| io::Error::other("invalid installation receipt"))?;
+    Ok(OsString::from_wide(path).into())
+}
+
 /// Pass the canonical executable from the installed profile.
 pub fn request_stop(executable: &Path) -> io::Result<()> {
     signal(&stop_event(executable)?)

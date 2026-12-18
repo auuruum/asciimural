@@ -107,6 +107,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
         run: rustup toolchain install
+      - name: Check out the original per-user installer and payload (#47)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: aa21a85b297b3a69895e44390f54d0affc95923e
+          path: legacy47
+          persist-credentials: false
+      - name: Build the original installation for the migration test
+        working-directory: legacy47
+        run: cargo build --locked --release -p asciimural
       - name: Build installer payload
         run: cargo build --locked --release -p asciimural
       - name: Compile with verified Inno Setup and exercise install and removal
@@ -117,7 +126,12 @@ jobs:
           $binary = 'target/release/asciimural.exe'
           ./dist/windows/build-installer.ps1 $binary $env:TESTED_SHA artifacts
           $setup = "artifacts/asciimural-windows-x86_64-$env:TESTED_SHA-setup.exe"
-          ./dist/tests/windows-installer.ps1 $setup $binary $env:TESTED_SHA -DisposableAccount
+          $legacy = 'aa21a85b297b3a69895e44390f54d0affc95923e'
+          ./legacy47/dist/windows/build-installer.ps1 legacy47/$binary $legacy test-only
+          ./dist/windows/build-installer.ps1 $binary $env:TESTED_SHA test-only -TestFailures
+          ./dist/tests/windows-installer.ps1 $setup $binary $env:TESTED_SHA -DisposableAccount `
+            -LegacySetup "test-only/asciimural-windows-x86_64-$legacy-setup.exe" `
+            -FaultSetup test-only/upgrade-faults.exe
 
   unix-artifacts:
     name: Test package (${{ matrix.platform }})
