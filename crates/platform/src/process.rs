@@ -36,8 +36,10 @@ pub fn without_console(command: &mut std::process::Command) -> &mut std::process
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        command.creation_flags(CREATE_NO_WINDOW);
+        use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+        // CREATE_NO_WINDOW can still attach the child to a private, windowless
+        // console. Detach at creation, keeping the caller's explicit pipes.
+        command.creation_flags(DETACHED_PROCESS);
     }
     command
 }

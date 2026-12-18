@@ -11,8 +11,11 @@
   control-event delivery, which remains in the native checklist.
 - Platform process-launch boundary (ticket criterion: GUI children have no
   consoles): a real Windows child probes its console attachment, including
-  manager-only release and a shared parent console. Catches lingering child
-  consoles and accidental shell detachment; misses visible Explorer timing.
+  manager-only release and a shared parent console. GUI children use
+  `DETACHED_PROCESS`: `CREATE_NO_WINDOW` can still leave a private console
+  attached. The probe checks for zero attached processes and verifies that
+  redirected stdout still works for diagnostics. It cannot verify visible
+  Explorer timing.
 - Windows shipped PE image: catches a GUI subsystem regression and a missing
   embedded detached-allocation manifest. Cannot prove an OS honors the policy.
 - Existing offline binary commands with an isolated IPC endpoint: catches an

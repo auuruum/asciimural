@@ -27,7 +27,11 @@ fn console_probe() {
         return;
     };
     match mode.as_str() {
-        "hidden" => assert_eq!(attached(), 0, "GUI-launched children must have no console"),
+        "hidden" => {
+            assert_eq!(attached(), 0, "GUI-launched children must have no console");
+            // Native doctor probes still need their redirected output pipe.
+            println!("detached probe output");
+        }
         "manager" => {
             assert_eq!(attached(), 1);
             release_manager_console();
@@ -64,6 +68,10 @@ fn gui_children_have_no_console_and_manager_preserves_shell_attachment() {
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("detached probe output"),
+        "detaching the child must preserve redirected stdout"
     );
     // Separate short-lived consoles model a direct legacy launch and a shell.
     // The test runner's own terminal is never detached or modified.
