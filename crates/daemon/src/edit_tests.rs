@@ -252,21 +252,37 @@ async fn next_skips_library_files_that_cannot_play() {
     until(&desktop, 1, "another spelling", plays("c")).await;
 }
 
+/// Another spelling of `dir`, like macOS's `/var` for `/private/var`.
+#[cfg(unix)]
+fn linked(dir: &Path) -> std::path::PathBuf {
+    fs::create_dir(dir.join("real")).unwrap();
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("alias")).unwrap();
+    dir.join("alias")
+}
+
 /// Saves keep arriving when the file's folder is replaced (a checkout, a
 /// build output) or a symlink starts naming another file.
 #[tokio::test]
 async fn saves_are_seen_after_the_folder_is_replaced() {
     let dir = tempfile::tempdir().unwrap();
-    let art = dir.path().join("art");
+    folder_replaced(dir.path()).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn saves_are_seen_after_the_folder_is_replaced_through_a_linked_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    folder_replaced(&linked(dir.path())).await;
+}
+
+async fn folder_replaced(dir: &Path) {
+    let art = dir.join("art");
     let path = art.join("live.asc");
     fs::create_dir(&art).unwrap();
     fs::write(&path, still("one")).unwrap();
     let spec = toml_path(path.to_str().unwrap());
-    config(
-        dir.path(),
-        &format!("[screens.default]\nwallpaper = {spec}\n"),
-    );
-    let desktop = Desktop::start(dir.path());
+    config(dir, &format!("[screens.default]\nwallpaper = {spec}\n"));
+    let desktop = Desktop::start(dir);
     desktop.call(|host| host.screen(&screen(1)));
     until(&desktop, 1, "start", plays("one")).await;
 
@@ -279,10 +295,10 @@ async fn saves_are_seen_after_the_folder_is_replaced() {
     until(&desktop, 1, "saved again", plays("three")).await;
 
     // Swapped in one go, without a moment when the folder is missing.
-    let next = dir.path().join("next");
+    let next = dir.join("next");
     fs::create_dir(&next).unwrap();
     fs::write(next.join("live.asc"), still("four")).unwrap();
-    fs::rename(&art, dir.path().join("old")).unwrap();
+    fs::rename(&art, dir.join("old")).unwrap();
     fs::rename(&next, &art).unwrap();
     until(&desktop, 1, "swapped", plays("four")).await;
     fs::write(&path, still("five")).unwrap();
@@ -293,31 +309,40 @@ async fn saves_are_seen_after_the_folder_is_replaced() {
 #[tokio::test]
 async fn a_retargeted_symlink_is_followed() {
     let dir = tempfile::tempdir().unwrap();
+    retargeted_symlink(dir.path()).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_retargeted_symlink_is_followed_through_a_linked_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    retargeted_symlink(&linked(dir.path())).await;
+}
+
+#[cfg(unix)]
+async fn retargeted_symlink(dir: &Path) {
     for name in ["a", "b"] {
-        fs::create_dir(dir.path().join(name)).unwrap();
-        fs::write(dir.path().join(name).join("live.asc"), still(name)).unwrap();
+        fs::create_dir(dir.join(name)).unwrap();
+        fs::write(dir.join(name).join("live.asc"), still(name)).unwrap();
     }
-    let links = dir.path().join("links");
+    let links = dir.join("links");
     fs::create_dir(&links).unwrap();
     let path = links.join("live.asc");
-    std::os::unix::fs::symlink(dir.path().join("a/live.asc"), &path).unwrap();
+    std::os::unix::fs::symlink(dir.join("a/live.asc"), &path).unwrap();
     let spec = toml_path(path.to_str().unwrap());
-    config(
-        dir.path(),
-        &format!("[screens.default]\nwallpaper = {spec}\n"),
-    );
-    let desktop = Desktop::start(dir.path());
+    config(dir, &format!("[screens.default]\nwallpaper = {spec}\n"));
+    let desktop = Desktop::start(dir);
     desktop.call(|host| host.screen(&screen(1)));
     until(&desktop, 1, "start", plays("a")).await;
     let staged = links.join("staged");
-    std::os::unix::fs::symlink(dir.path().join("b/live.asc"), &staged).unwrap();
+    std::os::unix::fs::symlink(dir.join("b/live.asc"), &staged).unwrap();
     fs::rename(&staged, &path).unwrap();
     until(&desktop, 1, "retargeted", plays("b")).await;
-    fs::write(dir.path().join("b/live.asc"), still("b2")).unwrap();
+    fs::write(dir.join("b/live.asc"), still("b2")).unwrap();
     until(&desktop, 1, "new target saved", plays("b2")).await;
-    fs::remove_file(dir.path().join("b/live.asc")).unwrap();
+    fs::remove_file(dir.join("b/live.asc")).unwrap();
     until(&desktop, 1, "target removed", holds("b2")).await;
-    fs::write(dir.path().join("b/live.asc"), still("b3")).unwrap();
+    fs::write(dir.join("b/live.asc"), still("b3")).unwrap();
     until(&desktop, 1, "target back", plays("b3")).await;
 }
 

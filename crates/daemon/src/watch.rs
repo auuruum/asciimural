@@ -62,7 +62,9 @@ pub fn config(path: &Path, tx: Sender<Work>) -> notify::Result<RecommendedWatche
 /// How long after the last write to a wallpaper file it reloads.
 const WALLPAPER_SETTLE: Duration = Duration::from_millis(200);
 
-/// What the wallpaper watcher thread matches events against.
+/// What the wallpaper watcher thread matches events against. Paths are
+/// spelled by [`real`], as are the folders registered with the watcher, so
+/// they match the paths events carry.
 #[derive(Default)]
 struct Watched {
     /// A path that events name (a configured file, or the target of a
@@ -78,8 +80,61 @@ struct Watched {
     replaced: BTreeSet<PathBuf>,
 }
 
+impl Watched {
+    /// What an event asks to settle.
+    fn changed(&mut self, e: notify::Event) -> Vec<Settling> {
+        if matches!(e.kind, EventKind::Access(_)) {
+            return Vec::new();
+        }
+        let moved = matches!(
+            e.kind,
+            EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+        );
+        let mut out = Vec::new();
+        for p in e.paths {
+            if moved && self.dirs.contains(&p) {
+                self.replaced.insert(p.clone());
+                out.push(Settling::Retry);
+                // FSEvents may report only that a watched folder went, not
+                // the files that went with it: read them again too.
+                out.extend(
+                    self.files
+                        .iter()
+                        .filter(|(name, _)| name.parent() == Some(p.as_path()))
+                        .flat_map(|(_, files)| files.iter().cloned().map(Settling::File)),
+                );
+            }
+            if let Some(files) = self.files.get(&p) {
+                out.extend(files.iter().cloned().map(Settling::File));
+            }
+            if p.parent().is_some_and(|d| self.ancestors.contains(d)) {
+                out.push(Settling::Retry);
+            }
+        }
+        out
+    }
+}
+
+/// `path` with symlinks resolved in the part that exists. FSEvents keeps
+/// one registration per real folder: two spellings of it (macOS's `/var`
+/// and `/private/var`) share it, and unwatching either ends both. So each
+/// folder is watched and matched by this one spelling.
+fn real(path: &Path) -> PathBuf {
+    for existing in path.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            let rest = path.strip_prefix(existing).unwrap_or(Path::new(""));
+            return if rest.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(rest)
+            };
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Something the watcher thread waits to settle.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Settling {
     File(PathBuf),
     Retry,
@@ -107,32 +162,9 @@ impl Wallpapers {
         thread::Builder::new()
             .name("wallpaper-watch".into())
             .spawn(move || {
-                let changed = |e: notify::Result<notify::Event>| -> Vec<Settling> {
-                    let Ok(e) = e else { return Vec::new() };
-                    if matches!(e.kind, EventKind::Access(_)) {
-                        return Vec::new();
-                    }
-                    let moved = matches!(
-                        e.kind,
-                        EventKind::Create(_)
-                            | EventKind::Remove(_)
-                            | EventKind::Modify(ModifyKind::Name(_))
-                    );
-                    let mut w = watched.lock().unwrap();
-                    let mut out = Vec::new();
-                    for p in e.paths {
-                        if moved && w.dirs.contains(&p) {
-                            w.replaced.insert(p.clone());
-                            out.push(Settling::Retry);
-                        }
-                        if let Some(files) = w.files.get(&p) {
-                            out.extend(files.iter().cloned().map(Settling::File));
-                        }
-                        if p.parent().is_some_and(|d| w.ancestors.contains(d)) {
-                            out.push(Settling::Retry);
-                        }
-                    }
-                    out
+                let changed = |e: notify::Result<notify::Event>| match e {
+                    Ok(e) => watched.lock().unwrap().changed(e),
+                    Err(_) => Vec::new(),
                 };
                 // Each file settles on its own: a file saved over and over
                 // doesn't hold back another one.
@@ -193,17 +225,22 @@ impl Wallpapers {
     pub fn set(&mut self, files: BTreeSet<PathBuf>) -> Vec<PathBuf> {
         let mut names: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
         for file in &files {
-            names.entry(file.clone()).or_default().insert(file.clone());
+            let mut add = |name: &Path| {
+                let name = match (name.parent(), name.file_name()) {
+                    (Some(dir), Some(base)) => real(dir).join(base),
+                    _ => name.to_path_buf(),
+                };
+                names.entry(name).or_default().insert(file.clone());
+            };
+            add(file);
             // A link whose target is missing right now, perhaps in the
             // middle of a save, still says where the target will be.
             let target = std::fs::canonicalize(file).or_else(|_| {
                 let target = std::fs::read_link(file)?;
                 Ok::<_, std::io::Error>(file.parent().unwrap_or(file).join(target))
             });
-            if let Ok(target) = target
-                && &target != file
-            {
-                names.entry(target).or_default().insert(file.clone());
+            if let Ok(target) = target {
+                add(&target);
             }
         }
         let dirs: BTreeSet<PathBuf> = names
@@ -304,4 +341,88 @@ pub fn power(mut last: bool, tx: Sender<Msg>, waker: Waker) -> Sender<()> {
         log::warn!("can't watch the power source: {e}");
     }
     stop
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{AccessKind, DataChange, RemoveKind, RenameMode};
+
+    fn event(kind: EventKind, path: &str) -> notify::Event {
+        notify::Event::new(kind).add_path(PathBuf::from(path))
+    }
+
+    #[test]
+    fn a_folder_that_goes_reads_its_files_again() {
+        let mut w = Watched::default();
+        let shown = PathBuf::from("/links/live.asc");
+        w.files
+            .insert("/art/live.asc".into(), BTreeSet::from([shown.clone()]));
+        w.files.insert(
+            "/other/x.asc".into(),
+            BTreeSet::from(["/other/x.asc".into()]),
+        );
+        w.dirs = BTreeSet::from(["/art".into(), "/other".into()]);
+        for kind in [
+            EventKind::Remove(RemoveKind::Folder),
+            // FSEvents: the watched root changed, nothing about its files.
+            EventKind::Remove(RemoveKind::Any),
+            EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+        ] {
+            w.replaced.clear();
+            assert_eq!(
+                w.changed(event(kind, "/art")),
+                [Settling::Retry, Settling::File(shown.clone())]
+            );
+            assert_eq!(w.replaced, BTreeSet::from(["/art".into()]));
+        }
+        let saved = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        assert_eq!(
+            w.changed(event(saved, "/art/live.asc")),
+            [Settling::File(shown)]
+        );
+        assert!(w.changed(event(saved, "/art/unrelated.asc")).is_empty());
+        let read = EventKind::Access(AccessKind::Any);
+        assert!(w.changed(event(read, "/art")).is_empty());
+    }
+
+    /// FSEvents keeps one registration per real folder, whatever spelling
+    /// registered it, and unwatching any spelling ends it. So each folder
+    /// is registered once, by its real path, also when a link's target goes.
+    #[cfg(unix)]
+    #[test]
+    fn each_folder_is_watched_once_by_its_real_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for folder in ["real/a", "real/links"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        std::fs::write(root.join("real/a/live.asc"), "").unwrap();
+        let link = root.join("alias/links/live.asc");
+        std::os::unix::fs::symlink(root.join("alias/a/live.asc"), &link).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut w = Wallpapers::start(tx).unwrap();
+        let both = BTreeSet::from([root.join("real/a"), root.join("real/links")]);
+        w.set(BTreeSet::from([link.clone()]));
+        assert_eq!(w.watching, both);
+        std::fs::remove_file(root.join("real/a/live.asc")).unwrap();
+        w.set(BTreeSet::from([link]));
+        assert_eq!(w.watching, both, "the target's folder is still watched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_has_one_spelling_whether_it_exists_or_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        assert_eq!(real(&root.join("alias")), root.join("real"));
+        assert_eq!(real(&root.join("real")), root.join("real"));
+        assert_eq!(
+            real(&root.join("alias/missing/deeper")),
+            root.join("real/missing/deeper")
+        );
+    }
 }

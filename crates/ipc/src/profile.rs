@@ -5,6 +5,44 @@ use std::path::{Path, PathBuf};
 
 use crate::{Endpoint, endpoint};
 
+/// Which profile a canonical executable selects.
+enum Kind {
+    /// Its adjacent `data/` folder.
+    Portable(PathBuf),
+    /// The user's config and data folders.
+    Installed { config: PathBuf, data: PathBuf },
+}
+
+impl Kind {
+    fn of(exe: &Path) -> io::Result<Self> {
+        let dir = exe
+            .parent()
+            .ok_or_else(|| io::Error::other("no executable directory"))?;
+        let marker = dir.join("portable.flag");
+        match marker.symlink_metadata() {
+            Ok(info) if info.is_file() => Ok(Self::Portable(dir.join("data"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                directories::ProjectDirs::from("", "", "asciimural")
+                    .map(|dirs| Self::Installed {
+                        config: dirs.config_dir().to_path_buf(),
+                        data: dirs.data_dir().to_path_buf(),
+                    })
+                    .ok_or_else(|| {
+                        io::Error::other("can't find the user config and data directories")
+                    })
+            }
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!("can't read {}: {e}", marker.display()),
+            )),
+            Ok(_) => Err(io::Error::other(format!(
+                "{} must be a file",
+                marker.display()
+            ))),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Profile {
     executable: PathBuf,
@@ -26,45 +64,35 @@ impl Profile {
     /// Inspect a particular copy without starting it or touching its data.
     pub fn for_executable(exe: &Path, override_dir: Option<PathBuf>) -> io::Result<Self> {
         let exe = exe.canonicalize()?;
-        let dir = exe
-            .parent()
-            .ok_or_else(|| io::Error::other("no executable directory"))?;
-        let marker = dir.join("portable.flag");
-        match marker.symlink_metadata() {
-            Ok(info) if info.is_file() => {
-                let data = dir.join("data");
-                Ok(Self {
-                    config: data.join("config.toml"),
-                    library: data.join("wallpapers"),
-                    endpoint: endpoint::for_profile(Some(&data), override_dir)?,
-                    portable_data: Some(data),
-                    executable: exe,
-                    cli_path_record: None,
-                })
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let dirs =
-                    directories::ProjectDirs::from("", "", "asciimural").ok_or_else(|| {
-                        io::Error::other("can't find the user config and data directories")
-                    })?;
-                Ok(Self {
-                    config: dirs.config_dir().join("config.toml"),
-                    library: dirs.data_dir().join("wallpapers"),
-                    portable_data: None,
-                    executable: exe,
-                    endpoint: endpoint::for_profile(None, override_dir)?,
-                    cli_path_record: Some(dirs.data_dir().join("cli-path.json")),
-                })
-            }
-            Err(e) => Err(io::Error::new(
-                e.kind(),
-                format!("can't read {}: {e}", marker.display()),
-            )),
-            Ok(_) => Err(io::Error::other(format!(
-                "{} must be a file",
-                marker.display()
-            ))),
-        }
+        Ok(match Kind::of(&exe)? {
+            Kind::Portable(data) => Self {
+                config: data.join("config.toml"),
+                library: data.join("wallpapers"),
+                endpoint: endpoint::for_profile(Some(&data), override_dir)?,
+                portable_data: Some(data),
+                executable: exe,
+                cli_path_record: None,
+            },
+            Kind::Installed { config, data } => Self {
+                config: config.join("config.toml"),
+                library: data.join("wallpapers"),
+                portable_data: None,
+                executable: exe,
+                endpoint: endpoint::for_profile(None, override_dir)?,
+                cli_path_record: Some(data.join("cli-path.json")),
+            },
+        })
+    }
+
+    /// What the terminal command needs to know about the copy `exe`:
+    /// whether it is portable, and else [`Profile::cli_path_record`]. The
+    /// IPC endpoint isn't looked up, so a per-user runtime folder Windows
+    /// can't find doesn't stop `asciimural path` from explaining itself.
+    pub fn terminal_setup(exe: &Path) -> io::Result<(bool, Option<PathBuf>)> {
+        Ok(match Kind::of(&exe.canonicalize()?)? {
+            Kind::Portable(_) => (true, None),
+            Kind::Installed { data, .. } => (false, Some(data.join("cli-path.json"))),
+        })
     }
 
     /// Prepare a profile for writing, leaving read-only commands free to

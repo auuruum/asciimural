@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -102,9 +102,29 @@ async fn probe<T: DeserializeOwned>(
     }
 }
 
+/// The path to run probes with. A probe compares its own path with the
+/// Run command, which Settings, the tray and Setup write with this
+/// process's ordinary path (`C:\...`), not the profile's canonical one
+/// (`\\?\C:\...`). So use this process's path while it still is the
+/// profile's executable, and the canonical path otherwise.
+fn probe_executable(profile: Option<&Path>, current: Option<PathBuf>) -> Option<PathBuf> {
+    match (profile, current) {
+        (Some(profile), Some(current))
+            if current.canonicalize().is_ok_and(|real| real == profile) =>
+        {
+            Some(current)
+        }
+        (Some(profile), _) => Some(profile.to_path_buf()),
+        (None, current) => current,
+    }
+}
+
 pub(super) async fn collect(profile: Option<&Profile>, preferred: Option<&str>) -> Vec<Check> {
-    let fallback = std::env::current_exe().ok();
-    let exe = profile.map(Profile::executable).or(fallback.as_deref());
+    let exe = probe_executable(
+        profile.map(Profile::executable),
+        std::env::current_exe().ok(),
+    );
+    let exe = exe.as_deref();
     let login = async {
         match profile {
             Some(p) if p.portable() => info(
@@ -538,5 +558,42 @@ fn login_check(result: Result<Login, State>) -> Check {
             HELP,
         ),
         Err(state) => probe_problem("login", state, HELP),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The probe runs as this process's own spelling of the profile's
+    /// executable, never as another file.
+    #[test]
+    fn probes_run_as_the_ordinary_path_of_the_profiles_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("installed");
+        std::fs::create_dir(&folder).unwrap();
+        let exe = folder.join("asciimural.exe");
+        std::fs::write(&exe, "").unwrap();
+        // Unix: through a linked folder. Windows: `C:\` for `\\?\C:\`.
+        #[cfg(unix)]
+        let ordinary = {
+            std::os::unix::fs::symlink(&folder, dir.path().join("link")).unwrap();
+            dir.path().join("link/asciimural.exe")
+        };
+        #[cfg(windows)]
+        let ordinary = exe.clone();
+        let canonical = exe.canonicalize().unwrap();
+        assert_ne!(ordinary, canonical);
+        let chosen = |current: &Path| probe_executable(Some(&canonical), Some(current.into()));
+        assert_eq!(chosen(&ordinary), Some(ordinary.clone()));
+        let other = folder.join("other.exe");
+        std::fs::write(&other, "").unwrap();
+        assert_eq!(chosen(&other), Some(canonical.clone()), "another file");
+        assert_eq!(chosen(&folder.join("gone.exe")), Some(canonical.clone()));
+        assert_eq!(
+            probe_executable(None, Some(ordinary.clone())),
+            Some(ordinary)
+        );
+        assert_eq!(probe_executable(Some(&canonical), None), Some(canonical));
     }
 }

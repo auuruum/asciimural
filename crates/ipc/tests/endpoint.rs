@@ -112,6 +112,33 @@ async fn a_portable_copy_can_use_a_long_scratch_root_without_sharing_its_endpoin
     assert!(b.endpoint().bind().await.is_ok());
 }
 
+/// The terminal command selects the same profile as everything else, but
+/// never needs the IPC runtime folder (`tests/cli_path.rs` runs it where
+/// Windows can't find one).
+#[test]
+fn the_terminal_setup_selects_the_profile_without_an_endpoint() {
+    use asciimural_ipc::Profile;
+    use std::fs;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let exe = scratch.path().join("asciimural");
+    fs::write(&exe, "").unwrap();
+    let installed = Profile::for_executable(&exe, None).unwrap();
+    assert_eq!(
+        Profile::terminal_setup(&exe).unwrap(),
+        (false, installed.cli_path_record().map(ToOwned::to_owned))
+    );
+    let marker = scratch.path().join("portable.flag");
+    fs::write(&marker, "").unwrap();
+    assert!(Profile::for_executable(&exe, None).unwrap().portable());
+    assert_eq!(Profile::terminal_setup(&exe).unwrap(), (true, None));
+    // A marker that isn't a file selects nothing, as for the profile.
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir(&marker).unwrap();
+    assert!(Profile::for_executable(&exe, None).is_err());
+    assert!(Profile::terminal_setup(&exe).is_err());
+}
+
 #[test]
 fn the_app_lock_publishes_its_process_identity_for_its_lifetime() {
     use asciimural_ipc::AppIdentity;

@@ -972,9 +972,18 @@ async fn an_over_budget_software_shader_is_stopped_on_its_own_screen() {
     let stopped = warning(&now, "DP-1").unwrap();
     assert!(stopped.contains("too slow for this screen"), "{stopped}");
     assert_eq!(warning(&now, "DP-2"), None);
+    let escalated = notifications
+        .try_recv()
+        .expect("stopping escalates the slowdown warning once");
+    assert_eq!(escalated.urgency, Urgency::Critical, "{escalated:?}");
+    assert!(
+        escalated.summary.contains("stopped on DP-1"),
+        "{escalated:?}"
+    );
+    assert_eq!(play(5, 27), [false, true], "stays stopped");
     assert!(
         notifications.try_recv().is_err(),
-        "stopping doesn't notify twice"
+        "a stopped wallpaper isn't told again"
     );
 }
 
@@ -1230,10 +1239,21 @@ async fn resources_name_each_screens_adapter_and_forget_what_is_gone() {
     let mut client = desktop.connect().await;
     let geforce = || gpu("GeForce", GpuBackend::Dx12, GpuClass::DiscreteGpu);
     let warp = || gpu("WARP", GpuBackend::Dx12, GpuClass::Cpu);
-    desktop.call(move |host| {
+    desktop.call(|host| {
         for id in [1, 2, 3, 4] {
             host.screen(&screen(id));
         }
+    });
+    // Installing a prepared scene starts its numbers afresh: report frames
+    // only after every screen has one, as a backend would.
+    timeout(WAIT, async {
+        while !desktop.call(|host| (1..=4).all(|id| host.view_mut(id).is_some())) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("scenes prepared");
+    desktop.call(move |host| {
         for id in [1, 2] {
             host.gpu_changed(id, ScreenGpu::Used(geforce()));
             host.renderer_changed(id, Some(ActiveRenderer::Gpu));
@@ -1420,7 +1440,11 @@ async fn status_observes_presentations_and_subscribers_can_reconnect() {
     );
     assert_eq!(current.screens[0].renderer, Some(Renderer::Cpu));
     assert_eq!(current.screens[1].renderer, Some(Renderer::Gpu));
-    assert_eq!(current.screens[0].fps, 3.0);
+    // Six presented frames. Whether they read 3.0 or 2.5 depends on when
+    // in the current 250 ms bucket the status is taken (see
+    // `live::tests::a_burst_reads_by_the_time_passed_in_the_current_bucket`).
+    let fps = current.screens[0].fps;
+    assert!(fps == 3.0 || fps == 2.5, "six frames read {fps} fps");
     assert_eq!(current.screens[1].fps, 0.0);
     event(
         &mut sub,

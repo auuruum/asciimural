@@ -43,7 +43,8 @@ banners and screen status separately from automated results.
    the scratch config to exercise live playback rather than the import
    gate. Confirm using `resources` and **Screens** that it actually
    slows down or stops due to budget, not adapter unavailability. Expect
-   at most one warning for that wallpaper, not another when it stops.
+   one warning when it slows down and one critical warning when it stops
+   ([ADR 0037](../adr/0037-notification-escalation.md)), nothing more.
 4. Repeat a fresh failure with Windows notifications off, in Do not
    disturb/Focus assist, and with **Tray icon** disabled. Check that the
    manager still gives the screen-specific warning and remedy and that
