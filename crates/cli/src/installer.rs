@@ -1,5 +1,5 @@
-//! Private interface to dist/windows/asciimural.iss. No installer-supplied
-//! paths: act on this executable and its installed profile only.
+//! Private interface to dist/windows/asciimural.iss. Only the verified
+//! incoming stop helper can address a different, registered executable.
 
 use std::{fs, io, path::Path};
 
@@ -7,6 +7,9 @@ use std::{fs, io, path::Path};
 #[derive(Debug, clap::Subcommand)]
 pub enum Action {
     Stop,
+    StopForUpgrade {
+        destination: std::path::PathBuf,
+    },
     SetupPath {
         #[arg(long)]
         enable: bool,
@@ -49,6 +52,12 @@ fn perform(action: Action) -> Result<u8, crate::BoxError> {
     const PREEXISTING: u8 = 10;
     match action {
         Action::Stop => installer::request_stop(profile.executable())?,
+        Action::StopForUpgrade { destination } => {
+            if let Some(target) = upgrade_target(&installer::installed_directory()?, &destination)?
+            {
+                installer::request_stop(&target)?;
+            }
+        }
         Action::SetupPath { enable } => {
             if matches!(
                 path.state()?,
@@ -117,6 +126,20 @@ fn ordinary_directory(dir: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+// Never run a possibly damaged old executable. Missing files are repairable.
+fn upgrade_target(registered: &Path, destination: &Path) -> io::Result<Option<std::path::PathBuf>> {
+    if !registered.is_absolute() || registered != destination || !ordinary_directory(registered)? {
+        return Err(io::Error::other("invalid upgrade destination"));
+    }
+    let exe = registered.join("asciimural.exe");
+    match exe.symlink_metadata() {
+        Ok(info) if info.is_file() && !redirected(&info) => exe.canonicalize().map(Some),
+        Ok(_) => Err(io::Error::other("refusing redirected executable")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn remove_data(config: &Path, library: &Path) -> io::Result<()> {
     let has_config = ordinary_directory(config.parent().expect("profile config directory"))?;
     let has_library = ordinary_directory(library)?;
@@ -156,6 +179,38 @@ fn remove_data(config: &Path, library: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     const MOON: &str = include_str!("../../../examples/moon.asc");
+
+    #[test]
+    fn upgrade_stops_only_the_registered_nonportable_copy_and_allows_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let exe = dir.join("asciimural.exe");
+        assert_eq!(upgrade_target(&dir, &dir).unwrap(), None);
+        fs::write(&exe, "damaged").unwrap();
+        assert_eq!(
+            upgrade_target(&dir, &dir).unwrap(),
+            Some(exe.canonicalize().unwrap())
+        );
+        assert!(upgrade_target(&dir, &dir.join("other")).is_err());
+        fs::write(dir.join("portable.flag"), "").unwrap();
+        assert!(upgrade_target(&dir, &dir).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upgrade_does_not_follow_links_to_another_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let other = dir.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("asciimural.exe"), "other").unwrap();
+        let linked = dir.join("alias");
+        std::os::unix::fs::symlink(&other, &linked).unwrap();
+        assert!(upgrade_target(&linked, &linked).is_err());
+        std::os::unix::fs::symlink(other.join("asciimural.exe"), dir.join("asciimural.exe"))
+            .unwrap();
+        assert!(upgrade_target(&dir, &dir).is_err());
+    }
 
     #[test]
     fn only_installed_settings_and_flat_library_are_removed() {
