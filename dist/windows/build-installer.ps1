@@ -52,6 +52,12 @@ try {
     }
     & (Join-Path $compiler 'ISCC.exe') @options (Join-Path $PSScriptRoot 'asciimural.iss')
     if ($LASTEXITCODE) { throw "ISCC failed: $LASTEXITCODE" }
+
+    # Record the checksum alongside package.ps1's, for the test-artifact
+    # SHA256SUMS described in docs/test-artifacts.md.
+    $setupName = if ($TestFailures) { 'upgrade-faults.exe' } else { "asciimural-windows-x86_64-$Revision-setup.exe" }
+    $setupHash = (Get-FileHash -LiteralPath (Join-Path $output $setupName) -Algorithm SHA256).Hash.ToLowerInvariant()
+    Add-Content -LiteralPath (Join-Path $output 'SHA256SUMS') -Value "$setupHash  $setupName"
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force
 }
