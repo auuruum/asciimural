@@ -46,6 +46,20 @@ These gates are not native compatibility evidence.
   not every client of the installed profile. No process enumeration, force
   close or profile-wide `quit`. If files are busy, close the indicated
   handles and retry or cancel; silent uninstall aborts instead of prompting.
+- Uninstall never runs or removes an `asciimural.exe` that isn't this
+  build (another build, a folder or a link): Inno's log, also one kept
+  from an older build, would delete that name whatever it holds. It stops
+  and asks you to move the file out to keep it, or to repair with Setup.
+- If `asciimural.exe` is missing (not merely unreadable, and in an
+  ordinary, not redirected, folder), uninstall asks first and runs
+  nothing. It applies the executable's own ownership rules under the same
+  session mutexes as Settings and the CLI: owned shortcuts, this copy's
+  exact Run command, and its recorded PATH entry only if it is listed
+  exactly once and nothing else expands to it (type and other entries
+  kept). Ambiguous entries and installed data stay;
+  `/REMOVEINSTALLEDDATA=1` is refused. A file that appears meanwhile stops
+  it before Inno removes the name. Repair with Setup first to remove
+  everything.
 - Uninstall checks its receipts under the per-user Inno uninstall key, the
   current PATH ownership record, the exact Run command and shortcut hashes.
   Pre-existing and edited shortcuts, other commands and unrelated PATH
@@ -144,7 +158,8 @@ executable to the extracted portable one.
    another build using the installed profile and with a CLI file lock.
    Retry after releasing it; separately cancel and verify a later uninstall.
 3. Test pre-existing matching and foreign Run commands, duplicated PATH,
-   changed shortcuts, later Settings toggles and a locked executable. Check
+   changed shortcuts, later Settings toggles, a locked, changed or
+   missing executable. Check
    that no unrelated entry changes. Reinstall after keeping data and verify
    the same wallpaper and settings.
 4. Repeat with explicit data deletion and with a directory junction to a

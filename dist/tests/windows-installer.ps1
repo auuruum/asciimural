@@ -255,6 +255,81 @@ try {
     foreach ($file in $source, "$library\project\source.asc", "$portable\portable.flag", "$portable\source.asc") {
         Assert (Test-Path $file) "Removed unrelated file: $file"
     }
+
+    # Uninstall never runs or removes an executable that isn't this build.
+    # Without one it runs nothing, keeps data and removes only what the
+    # executable's own ownership rules prove is this copy's.
+    $changedDir = Join-Path $temp 'Changed 変'
+    $changedExe = "$changedDir\asciimural.exe"
+    $environment.SetValue('Path', $seed, $expand)
+    Invoke-Package $Setup ('/DIR="{0}" /TASKS="startmenu,path,login"' -f $changedDir)
+    Check-Installation $changedDir
+    $changedLogin = '"{0}" daemon --login' -f $changedExe
+    $uninstaller = (Get-ItemProperty $receipt).UninstallString.Trim('"')
+    $environment.SetValue('Path', "$seed;$changedDir;C:\Later", $expand)
+    function Check-Untouched {
+        Assert ((Test-Path $receipt) -and (Test-Path $menu)) 'Removed the uninstall entry or shortcut'
+        Assert ($run.GetValue('asciimural') -ceq $changedLogin) 'Changed startup'
+        Assert ((UserPath) -ceq "$seed;$changedDir;C:\Later" -and (Test-Path $record)) 'Changed PATH'
+    }
+    Check-Untouched
+    # Still a working build, so running it would signal its stop event.
+    $stream = [IO.File]::Open($changedExe, 'Append', 'Write')
+    try { $stream.Write([byte[]](0, 1, 2), 0, 3) } finally { $stream.Dispose() }
+    $changedHash = (Get-FileHash -LiteralPath $changedExe).Hash
+    $signal = Stop-Event $changedExe
+    try {
+        Invoke-Package $uninstaller -Reject -ExpectLog 'is not the build this uninstaller installed'
+        Assert (!$signal.WaitOne(0)) 'Ran a changed executable'
+    } finally { $signal.Dispose() }
+    Assert ((Get-FileHash -LiteralPath $changedExe).Hash -ceq $changedHash) 'Did not keep a changed executable'
+    Check-Untouched
+    Remove-Item -LiteralPath $changedExe
+    New-Item -ItemType Directory -Path $changedExe | Out-Null
+    Invoke-Package $uninstaller -Reject -ExpectLog 'is not the build this uninstaller installed'
+    Assert (Test-Path -LiteralPath $changedExe -PathType Container) 'Removed a folder in its place'
+    Check-Untouched
+    Remove-Item -LiteralPath $changedExe
+    New-Item -ItemType Directory -Path "$roaming\config" -Force | Out-Null
+    Set-Content -LiteralPath $config -Value 'renderer = "auto"'
+    Invoke-Package $uninstaller '/REMOVEINSTALLEDDATA=1' -Reject -ExpectLog 'installed data cannot be removed safely'
+    Check-Untouched
+    # Settings or the CLI changing the same integration holds uninstall back.
+    $held = [Threading.Mutex]::new($true, 'Local\asciimural-cli-path')
+    try {
+        Invoke-Package $uninstaller -Reject -ExpectLog 'The terminal command is being changed elsewhere'
+    } finally { $held.ReleaseMutex(); $held.Dispose() }
+    Check-Untouched
+    $held = [Threading.Mutex]::new($true, 'Local\asciimural-login-startup')
+    try {
+        Invoke-Package $uninstaller -Reject -ExpectLog 'Start at login is being changed elsewhere'
+    } finally { $held.ReleaseMutex(); $held.Dispose() }
+    Assert ((UserPath) -ceq "$seed;C:\Later" -and !(Test-Path $record)) 'Did not remove the owned PATH entry'
+    Assert ($environment.GetValueKind('Path') -eq $expand) 'Changed PATH type'
+    Assert ($run.GetValue('asciimural') -ceq $changedLogin -and (Test-Path $receipt)) 'Changed startup while busy'
+    Invoke-Package $uninstaller -ExpectLog 'asciimural.exe is missing, so uninstall will run nothing'
+    Assert (!(Test-Path $receipt) -and !(Test-Path $menu)) 'Left the uninstall entry or owned shortcut'
+    Assert ($null -eq $run.GetValue('asciimural')) 'Left the owned login command'
+    Assert ((UserPath) -ceq "$seed;C:\Later") 'Changed independent PATH entries'
+    Assert (Test-Path $config) 'Removed data without its checks'
+
+    # Ambiguous entries stay: a duplicated PATH entry, and a login command
+    # that was there before Setup, even if it names this copy.
+    $environment.SetValue('Path', $seed, $expand)
+    $run.SetValue('asciimural', $changedLogin)
+    Invoke-Package $Setup ('/DIR="{0}" /TASKS="path,login"' -f $changedDir)
+    Check-Installation $changedDir
+    $uninstaller = (Get-ItemProperty $receipt).UninstallString.Trim('"')
+    $doubled = "$seed;$changedDir;$changedDir"
+    $environment.SetValue('Path', $doubled, $expand)
+    Remove-Item -LiteralPath $changedExe
+    Invoke-Package $uninstaller -ExpectLog 'asciimural.exe is missing, so uninstall will run nothing'
+    Assert (!(Test-Path $receipt)) 'Left the uninstall entry'
+    Assert ((UserPath) -ceq $doubled -and (Test-Path $record)) 'Removed an ambiguous PATH entry'
+    Assert ($run.GetValue('asciimural') -ceq $changedLogin) 'Removed a login command Setup did not add'
+    $run.DeleteValue('asciimural')
+    $environment.SetValue('Path', $seed, $expand)
+    Remove-Item -LiteralPath $record
 } finally {
     if ($null -eq $before) { $environment.DeleteValue('Path', $false) }
     else { $environment.SetValue('Path', $before, $kind) }
