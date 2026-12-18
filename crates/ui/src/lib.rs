@@ -62,11 +62,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .with_drag_and_drop(true),
         ..Default::default()
     };
+    #[cfg(windows)]
+    let mut setup_stop = None;
     eframe::run_native(
         "asciimural",
         options,
-        Box::new(move |cc| {
+        Box::new(|cc| {
             setup(&cc.egui_ctx);
+            #[cfg(windows)]
+            if !profile.portable() {
+                let ctx = cc.egui_ctx.clone();
+                match asciimural_platform::installer::listen(profile.executable(), move || {
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+                }) {
+                    Ok(listener) => setup_stop = Some(listener),
+                    Err(e) => log::warn!("close the manager manually before uninstalling: {e}"),
+                }
+            }
             let remote = Remote::connect(cc.egui_ctx.clone(), profile);
             let mut app = App::new(remote, Clock::Real);
             // eframe lists every adapter to choose the window's.

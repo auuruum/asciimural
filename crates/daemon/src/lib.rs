@@ -71,6 +71,8 @@ pub(crate) enum Msg {
     Views(Vec<View>),
     Pause(bool, Pending),
     Battery(bool),
+    #[cfg(windows)]
+    StopInstallation,
     /// An edited wallpaper file couldn't be loaded; screens showing it
     /// keep the previous version. `None` clears the warning.
     ReloadWarning {
@@ -150,6 +152,10 @@ pub fn run(opts: Options) -> Result<(), BoxError> {
     let mut daemon =
         Daemon::new(settings, library, endpoint, live, work, inbox).portable(profile.portable());
     daemon.notices = notices;
+    #[cfg(windows)]
+    if !profile.portable() {
+        daemon.installed_exe = Some(profile.executable().to_owned());
+    }
     desktop.run(Box::new(daemon))?;
     Ok(())
 }
@@ -227,6 +233,12 @@ struct Daemon {
     last_report: Instant,
     watcher: Option<notify::RecommendedWatcher>,
     power_watch: Option<Sender<()>>,
+    #[cfg(windows)]
+    installed_exe: Option<PathBuf>,
+    #[cfg(windows)]
+    setup_stop: Option<asciimural_platform::installer::Listener>,
+    #[cfg(windows)]
+    uninstalling: bool,
     notices: Notices,
 }
 
@@ -268,6 +280,12 @@ impl Daemon {
             last_report: now,
             watcher: None,
             power_watch: None,
+            #[cfg(windows)]
+            installed_exe: None,
+            #[cfg(windows)]
+            setup_stop: None,
+            #[cfg(windows)]
+            uninstalling: false,
             notices: Notices::default(),
         }
     }
@@ -481,6 +499,17 @@ impl Host for Daemon {
                     ))
                 })?,
         );
+        #[cfg(windows)]
+        if let Some(exe) = self.installed_exe.take() {
+            let (tx, wake) = (self.tx.clone(), waker.clone());
+            match asciimural_platform::installer::listen(&exe, move || {
+                let _ = tx.send(Msg::StopInstallation);
+                wake.wake();
+            }) {
+                Ok(listener) => self.setup_stop = Some(listener),
+                Err(e) => log::warn!("quit the daemon manually before uninstalling: {e}"),
+            }
+        }
         self.power_watch = Some(watch::power(self.on_battery, self.tx.clone(), waker));
         sample_process_cpu(Arc::downgrade(&self.live));
         if self.on_battery {
@@ -521,6 +550,10 @@ impl Host for Daemon {
                     self.live.pause(paused);
                     done.success();
                 }
+                // Unlike tray Quit, do not stop a different build's manager
+                // just because it is subscribed to this profile.
+                #[cfg(windows)]
+                Msg::StopInstallation => self.uninstalling = true,
                 Msg::Battery(b) => {
                     self.on_battery = b;
                     log::info!("{}", if b { "on battery" } else { "on mains power" });
@@ -547,6 +580,10 @@ impl Host for Daemon {
     }
 
     fn should_quit(&self) -> bool {
+        #[cfg(windows)]
+        if self.uninstalling {
+            return true;
+        }
         self.live.quitting()
     }
 

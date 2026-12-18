@@ -26,6 +26,10 @@ and workflow. These builds are not signed or notarized; macOS or other OS
 protections may warn or refuse to open them. Do not bypass those protections.
 No signing credentials, release tags or GitHub Releases are involved.
 
+The [Windows installer smoke test](testing/windows-installer.md) builds
+and exercises a per-user installer on a disposable Windows Server runner.
+Windows artifact publication is separate (#50).
+
 Successful packaging and a command-line smoke test do not verify live desktop
 support. In particular, a native macOS wallpaper backend is not implemented.
 Verify actual desktop behavior separately on the target hardware and OS; see

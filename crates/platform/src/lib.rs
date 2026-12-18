@@ -28,6 +28,8 @@ pub mod gnome;
 mod gpu;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod hyprland;
+#[cfg(windows)]
+pub mod installer;
 pub mod login;
 #[cfg(target_os = "macos")]
 pub mod macos;

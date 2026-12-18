@@ -154,6 +154,18 @@ impl System {
         }
     }
 
+    /// Uninstallation must not clean up a different copy's stale record,
+    /// even if that copy disappeared since Setup last checked.
+    #[cfg(windows)]
+    pub fn remove_current(&self) -> io::Result<()> {
+        if self.portable {
+            return Err(io::Error::other(State::Portable.hint()));
+        }
+        let dir = windows::folder(&self.exe)?.map_err(|s| io::Error::other(s.hint()))?;
+        let _mutation = windows::Mutation::lock()?;
+        WindowsCli::new(&dir).remove_current(&mut Registry::user())
+    }
+
     #[cfg(windows)]
     fn native_set(&self, on: bool) -> io::Result<String> {
         match windows::folder(&self.exe)? {

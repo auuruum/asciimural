@@ -4,6 +4,8 @@ mod build;
 mod check;
 mod doctor;
 mod frames;
+#[cfg(any(windows, test))]
+mod installer;
 mod new;
 mod path;
 mod remote;
@@ -33,6 +35,12 @@ pub struct Cli {
 pub enum Command {
     #[command(hide = true)]
     NativeDoctor { probe: String },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Installer {
+        #[command(subcommand)]
+        action: installer::Action,
+    },
     /// Run the wallpaper in the background (started at login).
     Daemon {
         /// Settings file to use instead of the default one.
@@ -347,6 +355,8 @@ pub fn main() -> ExitCode {
             force,
         }) => remote::run_set(wallpaper, screen, force),
         Some(Command::Doctor { json }) => return doctor::run(json),
+        #[cfg(windows)]
+        Some(Command::Installer { action }) => return installer::run(action),
         Some(Command::NativeDoctor { probe }) => {
             return match asciimural_daemon::doctor::run_native_probe(&probe) {
                 Ok(()) => ExitCode::SUCCESS,

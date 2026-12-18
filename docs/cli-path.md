@@ -25,6 +25,10 @@ made them:
 
 ## Windows
 
+[Setup](testing/windows-installer.md) offers the same change as a preselected
+task. Clear it to leave your PATH alone. Uninstall checks the ownership
+record again and never cleans up another copy's stale entry.
+
 This copy's folder goes at the end of your user PATH
 (`HKCU\Environment\Path`), so it never hides another program. The value
 keeps its type, `%VARIABLES%`, empty entries and order. The record is
