@@ -1034,6 +1034,51 @@ async fn resuming_playback_keeps_coverage_and_caps_independent() {
 }
 
 #[tokio::test]
+async fn battery_changes_the_frame_deadline_without_raising_a_lower_screen_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        "renderer = 'cpu'\n[playback]\nsave_battery = true\nfps_cap = 20\n[screens.default]\nwallpaper = 'fire'\nfps = 60\neffects = []\n[screens.DP-2]\nfps = 5\n",
+    )
+    .unwrap();
+    let desktop = Desktop::start(dir.path());
+    desktop.call(|host| {
+        host.screen(&Screen {
+            width: 1920,
+            height: 1080,
+            ..screen(1)
+        });
+        host.screen(&Screen {
+            width: 3840,
+            height: 2160,
+            ..screen(2)
+        });
+    });
+    desktop.draw(1, 1).await;
+    desktop.draw(2, 1).await;
+    desktop.call(|host| {
+        // Start on a frame boundary for both animations.
+        let at = host.start + Duration::from_secs(1);
+        for id in [1, 2] {
+            host.frame(id, at).unwrap();
+        }
+        // Inject only the power notification. Check the deadlines the real
+        // backends use, without a laptop, real-time sleeps or measuring jitter.
+        for (battery, fast_ms) in [(false, 50), (true, 100), (false, 50)] {
+            host.tx.send(Msg::Battery(battery)).unwrap();
+            host.woken();
+            for (id, interval) in [(1, fast_ms), (2, 200)] {
+                assert_eq!(
+                    host.next_frame(id, at),
+                    Some(at + Duration::from_millis(interval)),
+                    "screen {id}, battery: {battery}"
+                );
+            }
+        }
+    });
+}
+
+#[tokio::test]
 async fn unavailable_desktop_reports_the_problem_without_stopping_control() {
     let dir = tempfile::tempdir().unwrap();
     let desktop = Desktop::start(dir.path());

@@ -19,6 +19,93 @@ crates/bench/live.sh [seconds-per-case] [name-regex]
 CPU is the share of one core for the whole process, PSS is its
 proportional memory (shared pages split between the processes using them).
 
+For release workload settings, sampling, and remaining Windows 10/11
+observations, see [Wallpaper performance and power](testing/windows-performance.md).
+
+## Milestone #19 Linux regression check
+
+Compare the milestone checkpoint (`83fd4e1`) with its merge base on `main`
+(`f4300f914c9b2975cd2466812d2aa79312801577`). Use separate checkouts (or
+`git archive`) and **separate target directories**: the two builds have the
+same package versions and bench cases. Use the same toolchain, machine,
+and Vulkan ICD for both. On Linux, to force software Vulkan for this
+headless comparison, point `VK_DRIVER_FILES` at the system's lavapipe ICD
+manifest. Confirm the adapter printed in the output is software.
+
+```sh
+export WGPU_BACKEND=vulkan
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json # path varies by distro
+# In each checkout, build once with its own target dir; then alternate releases.
+cargo build --locked --release -p asciimural-bench
+target/release/asciimural-bench \
+  'frame  planet 1080p @12px' 'frame  planet 4K @6px' \
+  'cpu 1080p moon.asc fill' 'cpu 4K moon.asc fill' \
+  'cpu update 1080p fire.asc' 'cpu update 4K fire.asc' \
+  'cpu update 1080p script planet @12px' 'cpu update 4K script planet @6px' \
+  'gpu update 1080p fire.asc' 'gpu update 4K fire.asc' \
+  'gpu update 1080p script planet @12px' 'gpu update 4K script planet @6px'
+```
+
+Measured on Linux 6.8 x64, Intel Core i3-8100 (4 cores), Rust 1.99.1,
+Mesa 25.2.8 lavapipe (`llvmpipe`, Vulkan software, LLVM 20.1.2). Three
+paired release runs, alternating order (baseline first, candidate first,
+baseline first). Median of the per-run medians in milliseconds per frame;
+1080p @12 px is 267×69 cells and 4K @6 px is 1067×273 cells.
+
+| Stage | 1080p baseline → candidate | 4K baseline → candidate |
+| --- | ---: | ---: |
+| Planet Wasm, compute only | 1.44 → 1.45 | 22.43 → 22.56 |
+| Moon, full CPU redraw | 1.15 → 1.17 | 5.28 → 5.27 |
+| Fire frames, CPU incremental draw | 0.631 → 0.622 | 2.44 → 2.44 |
+| Planet grids, CPU incremental draw | 0.940 → 0.945 | 9.02 → 9.08 |
+| Fire frames, wgpu CPU submit | 0.076 → 0.075 | 0.087 → 0.086 |
+| Planet grids, wgpu CPU submit | 0.215 → 0.211 | 1.61 → 1.61 |
+
+No material change in these stage medians (about −2.4% to +1.7% before
+rounding). This is a smoke comparison, not a threshold: for example, the
+1080p Moon per-run medians ranged from 1.14–1.41 ms before and 1.14–1.44 ms
+after, and the 4K wgpu Planet case had only 10 samples per run. At the dense
+4K setting Wasm generation alone exceeded a 60 FPS frame's 16.7 ms budget
+on this CPU, on both builds.
+
+This measures CPU-side stage durations with offscreen buffers. The GPU
+rows time grid preparation/upload/submit, **not** shader execution time,
+GPU utilization or hardware presentation. The Moon case measures a redraw,
+not its overhead when idle. It does not cover the compositor swapchain,
+output scheduling or graphics memory in the live Wayland daemon. A real
+Wayland comparison on the same display topology and adapter is still due,
+using `crates/bench/live.sh` with `ASCIIMURAL_BIN` for each release. X11 and
+macOS have no live backend to compare at this milestone.
+
+### Automated parity and playback checks
+
+On the same Linux machine, both revisions passed CPU image goldens and
+CPU-vs-wgpu grid and shader parity with the Vulkan software adapter. Use
+`ASCIIMURAL_REQUIRE_GPU_TEST=software` alongside the ICD filter above so
+missing software coverage fails, not skips. Hardware parity cases at the
+milestone checkpoint skipped with no hardware adapter; they are not
+hardware evidence. No reference images were changed.
+
+```sh
+# Both revisions:
+ASCIIMURAL_REQUIRE_GPU_TEST=software cargo test --locked --release \
+  -p asciimural-render-cpu -p asciimural-render-gpu -- --nocapture
+# Also at the milestone checkpoint (with the #51 test):
+ASCIIMURAL_REQUIRE_GPU_TEST=software cargo test --locked --release \
+  -p asciimural-core -p asciimural-daemon -p asciimural-shader -- --nocapture
+```
+
+The shared release tests verified that a static CPU screen goes idle until
+invalidated, covered outputs leave other deadlines alone, recovery preserves
+pause and assignments, and resource reports identify and clear adapters.
+With a simulated AC→battery→AC notification, 60 FPS frame art on the
+1080p output (20 FPS global cap) was due after 50→100→50 ms, while 5 FPS
+art on the 4K output stayed at 200 ms. The existing config test also checks
+that a lower global cap is not raised. The GPU-time guard and per-screen
+software guard passed using injected timings (slowdown, then stop; other
+screens continue). This verifies policy, not hardware shader cost, power
+state detection, timer precision or resource usage on a Windows desktop.
+
 ## Live shaders vs scripts (2026-12-12)
 
 Hyprland, three 1080p outputs, RTX 4060 (Vulkan). Same release binary,

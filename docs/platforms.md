@@ -99,6 +99,10 @@ lines when that folder isn't on PATH. Linux and macOS share the code. See
 | Opt-in terminal command: this copy's folder at the end of the per-user `Path`, type and other entries kept, recorded ownership. See [cli-path](cli-path.md). | Policy tests on every OS; registry adapter tests run on Windows CI only. Native checks [pending](testing/cli-path.md). |
 | Tray: daemon-owned Windows notification-area icon, restored on Explorer restart. See [ADR 0036](adr/0036-windows-tray.md). | Menu and recovery policy tested offscreen; [native checklist pending](testing/windows-tray.md). |
 
+For release measurements on Windows 10 and 11, use the
+[performance and power checklist](testing/windows-performance.md). It
+separates native observations from Linux and simulated Host results.
+
 #### One executable: Explorer and terminals (#21)
 
 The executable keeps the console subsystem so cmd and PowerShell wait for CLI
