@@ -620,37 +620,44 @@ fn an_unavailable_swapchain_image_is_retried_without_losing_the_frame() {
 fn animated_gpu_screens_keep_their_own_refresh_pacing() {
     let mut host = gpu_host();
     host.ticks_per_color = Some(1);
-    let (fake, _, presented) = Fake::new(&[Api::Dx12], &[]);
-    let (events, mut run, graphics) = start(fake);
-    let shell = std::thread::spawn(move || {
+    super::auto::play(&mut host, super::auto::dx12(), |desk| {
         let mut slow = display("slow", 1920, 1920, 96);
         slow.refresh_mhz = Some(20_000);
-        run.shell.sync(vec![display("a", 0, 1920, 96), slow]);
-        run.shell.handle();
-        run.shell.handle();
-        let mut count = BTreeMap::<ScreenId, usize>::new();
-        while count.values().filter(|&&n| n >= 3).count() < 2 {
-            let (id, _) = presented.recv_timeout(Duration::from_secs(5)).unwrap();
-            *count.entry(id).or_default() += 1;
+        desk.run.shell.sync(vec![display("a", 0, 1920, 96), slow]);
+        desk.run.shell.handle();
+        desk.run.shell.handle();
+        let next = || desk.presented.recv_timeout(super::auto::WAIT).unwrap().0;
+        let mut first = [next(), next()];
+        first.sort_unstable();
+        assert_eq!(first, [1, 2]);
+
+        // Drive the real host loop with virtual time. A busy runner may
+        // otherwise miss entire refresh intervals on the faster screen.
+        let mut previous = 0;
+        for (ms, screen) in [
+            (17, 1),
+            (34, 1),
+            (50, 2),
+            (51, 1),
+            (68, 1),
+            (85, 1),
+            (100, 2),
+        ] {
+            desk.pass(Duration::from_millis(ms - previous));
+            assert_eq!(next(), screen, "presentation at {ms} ms");
+            previous = ms;
         }
-        run.shell.quit();
     });
-    serve_with(&mut host, events, None, graphics);
-    shell.join().unwrap();
-    let slow = host.screens.values().find(|s| !s.primary).unwrap().id;
-    for (id, ticks) in &host.ticks {
-        let minimum = if *id == slow {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_micros(16_683)
-        };
-        assert!(ticks.windows(2).all(|pair| pair[1] - pair[0] >= minimum));
+    let start = host.ticks[&1][0];
+    for (id, expected) in [(1, &[0, 17, 34, 51, 68, 85][..]), (2, &[0, 50, 100][..])] {
+        let ticks: Vec<_> = host.ticks[&id].iter().map(|&at| at - start).collect();
+        let expected: Vec<_> = expected
+            .iter()
+            .copied()
+            .map(Duration::from_millis)
+            .collect();
+        assert_eq!(ticks, expected, "screen {id}");
     }
-    let fast = host.ticks.iter().find(|(id, _)| **id != slow).unwrap().1;
-    assert!(
-        fast.len() > host.ticks[&slow].len(),
-        "the slow screen didn't hold back the fast one"
-    );
 }
 
 #[test]

@@ -16,7 +16,9 @@ fn login_invocation_selects_the_daemon_without_opening_the_manager() {
         String::from_utf8_lossy(&output.stderr)
     );
     let help = String::from_utf8(output.stdout).unwrap();
-    assert!(help.contains("Usage: asciimural daemon"), "{help}");
+    let binary = format!("asciimural{}", std::env::consts::EXE_SUFFIX);
+    let usage = format!("Usage: {binary} daemon [OPTIONS]");
+    assert!(help.lines().any(|line| line == usage), "{help}");
     assert!(help.contains("--config"), "{help}");
     assert!(
         !help.contains("--login"),
