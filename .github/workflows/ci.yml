@@ -46,7 +46,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        # Report failures across test binaries in one run, not one per push.
+        run: cargo test --workspace --no-fail-fast
 
       - name: Require Vulkan pixel parity on Linux
         if: runner.os == 'Linux'
