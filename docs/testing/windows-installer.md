@@ -133,8 +133,8 @@ elevated: this does **not** verify non-admin installation or a real desktop.
 
 Repeat on Windows 10 1809 and 11 separately. Record build SHA, OS/build,
 account type, logs and observed outcomes; no screenshots. Use downloaded
-packages when available (#50), checking their hashes and comparing the
-installed executable to the extracted portable one.
+packages (#50), checking their hashes and comparing the installed
+executable to the extracted portable one.
 
 1. With no developer tools or admin rights, verify no elevation or machine
    writes, destination selection, both shortcut targets and terminal use
@@ -159,3 +159,37 @@ installed executable to the extracted portable one.
    the executable open exclusively and retry after releasing it. Check the
    error guidance, rerun Setup after an interruption, launch, uninstall
    keeping data and reinstall. Do not expect the old EXE to survive.
+
+## Portable ZIP (#50)
+
+`dist/windows/package.ps1` builds the portable ZIP from the same locked
+`$binary` passed to `build-installer.ps1`, so both test packages always
+carry the same executable. Unlike `build-installer.ps1`, it does plain file
+I/O (no Inno Setup, no `$IsWindows` check) and runs on any OS with
+PowerShell 7:
+
+```powershell
+./dist/windows/package.ps1 $binary $revision artifacts
+```
+
+The ZIP contains `asciimural.exe`, `REVISION`, `LICENSE`, both font OFL
+notices and an empty `portable.flag` (see
+[portable profiles](../adr/0029-portable-profiles.md)); the installed copy
+never carries that marker. The script appends a `SHA256SUMS` line for its
+own output, and `build-installer.ps1` does the same for the setup EXE, so
+one `SHA256SUMS` in the output directory covers both packages.
+
+`dist/tests/windows-package.ps1` exercises the script against a crafted
+minimal PE header (valid and non-x64), without a real Windows build, and
+can run locally:
+
+```powershell
+pwsh -File dist/tests/windows-package.ps1
+```
+
+The `windows-installer` CI job builds the release executable once, calls
+`build-installer.ps1` then `package.ps1` on it, and verifies the uploaded
+ZIP's extracted executable and REVISION match that same build before
+uploading the setup EXE, ZIP and `SHA256SUMS` with 14-day retention (see
+[test artifacts](../test-artifacts.md)). Packaging success is not a native
+Windows desktop check.

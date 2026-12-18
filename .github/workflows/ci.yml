@@ -116,6 +116,9 @@ jobs:
       - name: Build the original installation for the migration test
         working-directory: legacy47
         run: cargo build --locked --release -p asciimural
+      - name: Test the portable packaging script
+        shell: pwsh
+        run: ./dist/tests/windows-package.ps1
       - name: Build installer payload
         run: cargo build --locked --release -p asciimural
       - name: Compile with verified Inno Setup and exercise install and removal
@@ -123,8 +126,10 @@ jobs:
         env:
           TESTED_SHA: ${{ github.sha }}
         run: |
+          if ((git rev-parse HEAD) -ne $env:TESTED_SHA) { throw 'Checked-out HEAD does not match TESTED_SHA' }
           $binary = 'target/release/asciimural.exe'
           ./dist/windows/build-installer.ps1 $binary $env:TESTED_SHA artifacts
+          ./dist/windows/package.ps1 $binary $env:TESTED_SHA artifacts
           $setup = "artifacts/asciimural-windows-x86_64-$env:TESTED_SHA-setup.exe"
           $legacy = 'aa21a85b297b3a69895e44390f54d0affc95923e'
           ./legacy47/dist/windows/build-installer.ps1 legacy47/$binary $legacy test-only
@@ -132,6 +137,56 @@ jobs:
           ./dist/tests/windows-installer.ps1 $setup $binary $env:TESTED_SHA -DisposableAccount `
             -LegacySetup "test-only/asciimural-windows-x86_64-$legacy-setup.exe" `
             -FaultSetup test-only/upgrade-faults.exe
+
+      - name: Verify the Windows test package and run its extracted executable
+        shell: pwsh
+        env:
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          $binary = 'target/release/asciimural.exe'
+          $setup = "artifacts/asciimural-windows-x86_64-$env:TESTED_SHA-setup.exe"
+          $zip = "artifacts/asciimural-windows-x86_64-$env:TESTED_SHA.zip"
+          if (!(Test-Path -LiteralPath $setup)) { throw 'Missing setup.exe in artifacts' }
+          Push-Location artifacts
+          try {
+            foreach ($line in Get-Content SHA256SUMS) {
+              $recorded, $file = $line -split '  ', 2
+              $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -ne $recorded) { throw "Checksum mismatch for $file" }
+            }
+          } finally { Pop-Location }
+          Expand-Archive -LiteralPath $zip -DestinationPath extracted
+          $package = "extracted/asciimural-windows-x86_64-$env:TESTED_SHA"
+          $layout = (Get-ChildItem -LiteralPath extracted -Recurse -Force |
+            ForEach-Object { [IO.Path]::GetRelativePath('extracted', $_.FullName) -replace '\\', '/' } |
+            Sort-Object) -join ','
+          $wanted = ('', '/Inter-OFL.txt', '/JetBrainsMono-OFL.txt', '/LICENSE', '/REVISION', '/asciimural.exe', '/portable.flag' |
+            ForEach-Object { "asciimural-windows-x86_64-$env:TESTED_SHA$_" } | Sort-Object) -join ','
+          if ($layout -cne $wanted) { throw "Unexpected ZIP layout: $layout" }
+          # Both packages were built from this one locked $binary; the setup
+          # EXE's payload is checked against it too, in windows-installer.ps1.
+          $expected = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash
+          if ((Get-FileHash -LiteralPath "$package/asciimural.exe").Hash -ne $expected) {
+            throw 'Portable ZIP executable does not match the locked build'
+          }
+          if (!(Test-Path "$package/portable.flag")) { throw 'Portable ZIP missing portable.flag' }
+          if ((Get-Content "$package/REVISION") -cne $env:TESTED_SHA) { throw 'Wrong revision in ZIP' }
+          foreach ($notice in 'LICENSE', 'Inter-OFL.txt', 'JetBrainsMono-OFL.txt') {
+            if (!(Test-Path "$package/$notice")) { throw "Missing $notice in ZIP" }
+          }
+          & "$package/asciimural.exe" --version
+          if ($LASTEXITCODE) { throw 'Extracted portable executable failed' }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asciimural-windows-x86_64-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/*-setup.exe
+            artifacts/*.zip
+            artifacts/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
 
   unix-artifacts:
     name: Test package (${{ matrix.platform }})
