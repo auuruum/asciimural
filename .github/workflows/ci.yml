@@ -99,6 +99,26 @@ jobs:
           cargo run --locked -p asciimural -- render target/ci-fire.asc --out target/ci-fire.png --size 640x360
           cargo run --locked -p asciimural -- render target/ci-planet.asc --out target/ci-planet.png --size 640x360
 
+  windows-installer:
+    name: Windows installer smoke test
+    needs: check
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: rustup toolchain install
+      - name: Build installer payload
+        run: cargo build --locked --release -p asciimural
+      - name: Compile with verified Inno Setup and exercise install and removal
+        shell: pwsh
+        env:
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          $binary = 'target/release/asciimural.exe'
+          ./dist/windows/build-installer.ps1 $binary $env:TESTED_SHA artifacts
+          $setup = "artifacts/asciimural-windows-x86_64-$env:TESTED_SHA-setup.exe"
+          ./dist/tests/windows-installer.ps1 $setup $binary $env:TESTED_SHA -DisposableAccount
+
   unix-artifacts:
     name: Test package (${{ matrix.platform }})
     needs: check

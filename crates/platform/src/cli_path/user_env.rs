@@ -169,6 +169,15 @@ impl WindowsCli {
         }
     }
 
+    /// Unlike an explicit user removal, Setup never clears stale entries
+    /// that belonged to a different executable.
+    pub fn remove_current(&self, env: &mut impl Environment) -> io::Result<()> {
+        if matches!(self.state(env)?, State::On(_)) {
+            self.remove(env)?;
+        }
+        Ok(())
+    }
+
     fn add(&self, env: &mut impl Environment) -> io::Result<String> {
         let (expand, before, created) = match env.user_path()? {
             UserPath::Text { expand, text } => (expand, text, false),
@@ -487,6 +496,20 @@ mod tests {
         cli().set(&mut env, false).unwrap();
         assert_eq!(env.path(), r"C:\A");
         assert_eq!(env.owned, None);
+    }
+
+    #[test]
+    fn uninstall_removes_only_the_current_copy_even_if_another_is_stale() {
+        let mut env = Fake::text(r"C:\My Tools");
+        let other = WindowsCli::new(OTHER);
+        other.set(&mut env, true).unwrap();
+        assert_eq!(cli().state(&env).unwrap(), State::Stale);
+        cli().remove_current(&mut env).unwrap();
+        assert_eq!(env.path(), format!(r"C:\My Tools;{OTHER}"));
+        assert_eq!(env.owned.as_ref().unwrap().segment, OTHER);
+        other.remove_current(&mut env).unwrap();
+        assert_eq!(env.path(), r"C:\My Tools");
+        assert!(env.owned.is_none());
     }
 
     #[test]
