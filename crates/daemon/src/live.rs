@@ -428,4 +428,22 @@ mod tests {
             assert_eq!(rate.fps(rate.since + later), 0.0, "frames stopped");
         }
     }
+
+    /// A burst is spread over the whole window, which includes the part of
+    /// the current bucket that has passed: the same six frames read 3.0
+    /// early in a bucket and 2.5 late in it, until they age out.
+    #[test]
+    fn a_burst_reads_by_the_time_passed_in_the_current_bucket() {
+        let rate = Rate::new();
+        let at = |ms| rate.since + Duration::from_millis(ms);
+        for _ in 0..6 {
+            rate.presented(at(100));
+        }
+        assert_eq!(rate.fps(at(100)), 3.0);
+        assert_eq!(rate.fps(at(2100)), 3.0, "window 2.1 s");
+        assert_eq!(rate.fps(at(2181)), 3.0, "window 2.181 s");
+        assert_eq!(rate.fps(at(2182)), 2.5, "window 2.182 s");
+        assert_eq!(rate.fps(at(2249)), 2.5, "window 2.249 s");
+        assert_eq!(rate.fps(at(2250)), 0.0, "older than eight buckets");
+    }
 }

@@ -1,6 +1,6 @@
 # 24. Shader wallpapers: one WGSL file, computed on the GPU or the CPU
 
-- Status: accepted
+- Status: accepted; amended by [0037](0037-notification-escalation.md)
 - Date: 2026-12-12
 - Amends: [0021](0021-auto-renderer-by-cost.md) for shader wallpapers
 
