@@ -1,5 +1,7 @@
 //! Exercise the shipped command against isolated profiles and local endpoints.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -8,25 +10,6 @@ use std::time::Duration;
 use asciimural_ipc::{Lines, Profile, Request, RequestFrame, Stream};
 use serde_json::{Value, json};
 use tokio::time::timeout;
-
-/// Copies the binary when the scratch directory is on another filesystem.
-/// `cp` holds the writable file, not this process: a child that a parallel
-/// test forks meanwhile would inherit it, and running the copy would fail
-/// with "Text file busy".
-#[cfg(unix)]
-fn copy_exe(source: &Path, exe: &Path) -> std::io::Result<()> {
-    let status = Command::new("cp").arg(source).arg(exe).status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!("cp: {status}")))
-    }
-}
-
-#[cfg(windows)]
-fn copy_exe(source: &Path, exe: &Path) -> std::io::Result<()> {
-    fs::copy(source, exe).map(|_| ())
-}
 
 struct Copy {
     root: tempfile::TempDir,
@@ -45,9 +28,7 @@ impl Copy {
         fs::create_dir(&dir).unwrap();
         let source = Path::new(env!("CARGO_BIN_EXE_asciimural"));
         let exe = dir.join(source.file_name().unwrap());
-        fs::hard_link(source, &exe)
-            .or_else(|_| copy_exe(source, &exe))
-            .unwrap();
+        common::place_exe(&exe);
         fs::write(dir.join("portable.flag"), b"").unwrap();
         Self { root, exe }
     }

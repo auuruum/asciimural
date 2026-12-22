@@ -1,6 +1,8 @@
 //! `asciimural path` through the shipped binary. Every run gets a scratch
 //! home and environment; the real PATH, shell files and registry are never
 //! used (on Windows only portable copies run here, which read nothing).
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -11,9 +13,7 @@ fn copy(dir: &Path, portable: bool) -> PathBuf {
     } else {
         "asciimural"
     });
-    std::fs::hard_link(env!("CARGO_BIN_EXE_asciimural"), &exe)
-        .or_else(|_| std::fs::copy(env!("CARGO_BIN_EXE_asciimural"), &exe).map(|_| ()))
-        .unwrap();
+    common::place_exe(&exe);
     if portable {
         std::fs::write(dir.join("portable.flag"), "").unwrap();
     }

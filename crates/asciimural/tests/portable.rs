@@ -1,5 +1,7 @@
 //! Exercise portable copies of the shipped binary without changing the user profile.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -10,9 +12,7 @@ fn portable(dir: &Path) -> PathBuf {
     fs::create_dir(dir).unwrap();
     let source = Path::new(env!("CARGO_BIN_EXE_asciimural"));
     let exe = dir.join(source.file_name().unwrap());
-    fs::hard_link(source, &exe)
-        .or_else(|_| fs::copy(source, &exe).map(|_| ()))
-        .unwrap();
+    common::place_exe(&exe);
     fs::write(dir.join("portable.flag"), "").unwrap();
     exe
 }
