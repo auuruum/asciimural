@@ -1,9 +1,17 @@
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use asciimural_core::{Cell, Fit, builtin};
 use asciimural_render_cpu::{Canvas, PixelFormat};
 
 use super::*;
+
+/// One GPU test at a time: lavapipe on CI crashes when several devices
+/// render at once.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static GPU: Mutex<()> = Mutex::new(());
+    GPU.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
@@ -51,6 +59,7 @@ fn adapters(class: Class) -> Vec<wgpu::Adapter> {
 
 #[test]
 fn hardware_matches_cpu_pixels() {
+    let _gpu = one_at_a_time();
     for adapter in adapters(Class::Hardware) {
         matches_cpu_pixels(&adapter);
     }
@@ -58,6 +67,7 @@ fn hardware_matches_cpu_pixels() {
 
 #[test]
 fn software_matches_cpu_pixels() {
+    let _gpu = one_at_a_time();
     for adapter in adapters(Class::Software) {
         matches_cpu_pixels(&adapter);
     }
@@ -209,6 +219,7 @@ fn matches_cpu_pixels(adapter: &wgpu::Adapter) {
 
 #[test]
 fn hardware_shader_frames_match_the_cpu_path() {
+    let _gpu = one_at_a_time();
     for adapter in adapters(Class::Hardware) {
         shader_frames_match_the_cpu_path(&adapter, asciimural_shader::AdapterChoice::Any);
     }
@@ -217,6 +228,7 @@ fn hardware_shader_frames_match_the_cpu_path() {
 /// Both devices are software: this passes or fails without any hardware.
 #[test]
 fn software_shader_frames_match_the_cpu_path() {
+    let _gpu = one_at_a_time();
     for adapter in adapters(Class::Software) {
         shader_frames_match_the_cpu_path(&adapter, asciimural_shader::AdapterChoice::Software);
     }
@@ -224,6 +236,7 @@ fn software_shader_frames_match_the_cpu_path() {
 
 #[test]
 fn a_gpu_without_compute_refuses_shaders_but_still_draws_grids() {
+    let _gpu = one_at_a_time();
     use asciimural_core::Wallpaper;
     use asciimural_shader::{Finish, GridSize, Input, Mouse, Program, ShaderFrame};
 
