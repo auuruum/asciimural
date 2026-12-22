@@ -451,6 +451,8 @@ fn the_windows_hint_names_a_filter_that_hides_warp() {
 
 #[test]
 fn a_failed_device_reports_why_instead_of_panicking() {
+    // Breaks a device of its own, but only while no other test uses one.
+    let _shared = device();
     let Ok(mut gpu) = Gpu::open(AdapterChoice::Software) else {
         return;
     };
