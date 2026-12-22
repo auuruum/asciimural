@@ -143,7 +143,7 @@ daemon logs each screen's name when it starts ("DP-1: 1920 × 1080").
 | Setting | Default | Meaning |
 |---|---|---|
 | `renderer` | inherited | `auto`, `gpu` or `cpu`, just for this screen. |
-| `wallpaper` | `"fire"` | A built-in wallpaper (`fire`, `moon`, `donut`, `fire-shader`, `planet`) or the path to an `.asc` file. `~/` means your home folder. |
+| `wallpaper` | `"fire"` | A built-in wallpaper (`fire`, `moon`, `donut`, `fire-shader`, `planet`, `earth`) or the path to an `.asc` file. `~/` means your home folder. |
 | `fit` | `"fill"` | Static and frames only: `fill` covers the screen, cropping the edges; `fit` shows the whole picture. |
 | `character_size` | `12` | Font size (6–24 px) for a script or shader grid. The grid covers the whole screen; `fit` does not apply. |
 | `fps` | the wallpaper's | Playback speed of a frames, script or shader wallpaper (above 0, up to 240). |

@@ -27,6 +27,9 @@ use custom ramps, parallax and periodic noise. [Life](shaders/life.asc)
 and [Ripples](shaders/ripples.asc) retain state between frames.
 [Fire](shaders/fire.asc) and [Planet](shaders/planet.asc) are live ports
 of the scripts below, also built in as `fire-shader` and `planet`.
+[Earth](shaders/earth.asc), built in as `earth`, turns the real globe; its
+coastlines come from [Natural Earth](https://www.naturalearthdata.com)
+(public domain).
 
 ```sh
 asciimural check examples/shaders/life.asc --out /tmp/life-check

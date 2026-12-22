@@ -8,6 +8,12 @@ once it has releases.
 
 ## [Unreleased]
 
+### Added
+
+- `earth`, a new built-in shader wallpaper: the real Earth with its
+  continents, deserts and polar ice under thin clouds, turning east on a
+  tilted axis. `planet` is unchanged.
+
 ### Fixed
 
 - The Screens tab and "Use on all screens" now follow the wallpaper you
