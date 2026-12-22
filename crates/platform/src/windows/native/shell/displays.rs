@@ -1,5 +1,6 @@
-//! CCD active paths. A source is already oriented and in physical desktop
-//! pixels. Never use the target's signal size or rotate the source twice.
+//! CCD active paths. A source is in physical desktop pixels: its position is
+//! final, but its size is from before the path's rotation. Never use the
+//! target's signal size.
 
 use std::ptr::{null, null_mut};
 
@@ -65,6 +66,13 @@ fn string(units: &[u16]) -> String {
     String::from_utf16(&units[..n]).unwrap_or_default()
 }
 
+fn oriented(width: u32, height: u32, rotation: DISPLAYCONFIG_ROTATION) -> (u32, u32) {
+    match rotation {
+        DISPLAYCONFIG_ROTATION_ROTATE90 | DISPLAYCONFIG_ROTATION_ROTATE270 => (height, width),
+        _ => (width, height),
+    }
+}
+
 fn read(path: DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Result<DisplayPath> {
     // SAFETY: legacy query above; check the discriminant before reading the union.
     let index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
@@ -73,11 +81,12 @@ fn read(path: DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Res
         .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
         .ok_or(QUERY_FAILED)?;
     let source = unsafe { mode.Anonymous.sourceMode };
+    let (width, height) = oriented(source.width, source.height, path.targetInfo.rotation);
     let pixels = Area {
         x: source.position.x,
         y: source.position.y,
-        width: source.width,
-        height: source.height,
+        width,
+        height,
     };
     if pixels.width == 0 || pixels.height == 0 {
         return Err(QUERY_FAILED);
@@ -134,5 +143,22 @@ fn dpi(pixels: Area) -> Result<u32> {
         let dpi = GetDpiForWindow(probe);
         DestroyWindow(probe);
         (dpi != 0).then_some(dpi).ok_or(QUERY_FAILED)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quarter_turns_swap_the_source_size() {
+        for (rotation, size) in [
+            (DISPLAYCONFIG_ROTATION_IDENTITY, (1920, 1080)),
+            (DISPLAYCONFIG_ROTATION_ROTATE90, (1080, 1920)),
+            (DISPLAYCONFIG_ROTATION_ROTATE180, (1920, 1080)),
+            (DISPLAYCONFIG_ROTATION_ROTATE270, (1080, 1920)),
+        ] {
+            assert_eq!(oriented(1920, 1080, rotation), size);
+        }
     }
 }

@@ -15,6 +15,8 @@ once it has releases.
   the desktop.
 - A screen already covered by a fullscreen app when the daemon starts is
   now paused; it used to keep drawing behind the app.
+- Windows: a rotated (portrait) monitor now gets a portrait wallpaper and is
+  drawn upright in the Screens tab. It was treated as landscape.
 
 ### Changed
 
