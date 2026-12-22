@@ -52,7 +52,7 @@ cargo install --path crates/asciimural   # puts asciimural in ~/.cargo/bin
 asciimural daemon
 ```
 
-It shows the built-in `fire` on every monitor. Change what each screen shows
+It shows the built-in `ouranos` on every monitor. Change what each screen shows
 in `~/.config/asciimural/config.toml` (created on first run). Saved changes
 apply at once. Every setting is in [`docs/config.md`](docs/config.md), and
 starting at login is in [`docs/autostart.md`](docs/autostart.md). Stop any

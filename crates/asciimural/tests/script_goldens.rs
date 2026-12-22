@@ -55,8 +55,12 @@ fn compare(name: &str, file: &Path, args: &[&str], out_name: &str) {
         .arg(file)
         .arg("--out")
         .arg(&out)
-        .args(["--size", "640x360"])
         .args(args)
+        .args(if args.contains(&"--size") {
+            &[][..]
+        } else {
+            &["--size", "640x360"][..]
+        })
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -188,6 +192,38 @@ fn fire_shader_matches_the_script() {
         "fire.asc",
         &["--time", "2", "--cursor", "490,180"],
     );
+}
+
+/// Both styles. Rounding may flip a few characters or dither dots between
+/// drivers, so this allows the scripts' small share of different pixels.
+#[test]
+fn ouranos_shader() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let letters = root.join("../../examples/shaders/ouranos.asc");
+    let text = fs::read_to_string(&letters).unwrap();
+    let in_dots = text.replace(r#"default = "letters""#, r#"default = "dots""#);
+    assert_ne!(in_dots, text);
+    let dots = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ouranos-dots.asc");
+    fs::write(&dots, in_dots).unwrap();
+    let adapter =
+        std::env::var("ASCIIMURAL_SHADER_ADAPTER").unwrap_or_else(|_| "software".to_owned());
+    for (name, file) in [("ouranos-letters", &letters), ("ouranos-dots", &dots)] {
+        compare(
+            name,
+            file,
+            &[
+                "--time",
+                "2",
+                "--character-size",
+                "6",
+                "--size",
+                "1280x960",
+                "--adapter",
+                &adapter,
+            ],
+            name,
+        );
+    }
 }
 
 /// Neither explicit class substitutes the other when the backend filter

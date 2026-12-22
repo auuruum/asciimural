@@ -1205,6 +1205,7 @@ pub fn import(paths: &[PathBuf], dir: &Path, gpu: &GpuPreference) -> Result<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asciimural_core::config::DEFAULT_WALLPAPER;
 
     fn scratch_profile() -> (tempfile::TempDir, Profile) {
         // Keep the portable socket below macOS's sockaddr_un path limit.
@@ -1574,7 +1575,7 @@ mod tests {
         remote.poll();
         assert!(remote.notice.is_some());
         assert_eq!(remote.config.screen("DP-1").wallpaper, "planet");
-        assert_eq!(remote.config.screen("DP-2").wallpaper, "fire");
+        assert_eq!(remote.config.screen("DP-2").wallpaper, DEFAULT_WALLPAPER);
     }
 
     fn resources(screens: &[u32]) -> asciimural_ipc::Resources {

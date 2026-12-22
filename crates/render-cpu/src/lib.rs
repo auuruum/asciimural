@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use asciimural_core::effects::{self, InputState, Pointer, Ripple};
 use asciimural_core::{CellMetrics, Effects, Fit, Grid, Placement, Rgb, Wallpaper};
 
+mod dots;
 mod draw;
 
 pub use draw::{Damage, Renderer, Shown};
@@ -64,7 +65,10 @@ impl Font {
 
     /// Coverage and placement at the given font size.
     pub fn rasterize(&self, ch: char, px: f32) -> (fontdue::Metrics, Vec<u8>) {
-        self.font.rasterize(ch, px)
+        match dots::mask(ch) {
+            Some(mask) => dots::rasterize(mask, self.metrics, self.ascent, px),
+            None => self.font.rasterize(ch, px),
+        }
     }
 }
 

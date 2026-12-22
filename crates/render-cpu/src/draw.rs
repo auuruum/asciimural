@@ -659,6 +659,7 @@ mod tests {
 
     const CHARS: &[char] = &[
         ' ', ' ', ' ', '.', ':', '#', '@', 'W', 'j', '_', 'Á', 'ǅ', '│', '─', '┼', '█', '▀', '╬',
+        '⣿', '⠁', '⢕',
     ];
 
     fn mutate(rng: &mut Rng, g: &mut Grid, changes: usize) {

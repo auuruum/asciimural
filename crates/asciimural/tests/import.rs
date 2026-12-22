@@ -1,5 +1,7 @@
 //! Exercise the shipped CLI with a private portable library and no daemon.
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -14,9 +16,7 @@ fn profile() -> tempfile::TempDir {
     // an executable while the tests launch concurrent copies.
     let tmp = tempfile::tempdir_in(source.parent().unwrap()).unwrap();
     let exe = tmp.path().join(source.file_name().unwrap());
-    fs::hard_link(source, &exe)
-        .or_else(|_| fs::copy(source, &exe).map(|_| ()))
-        .unwrap();
+    common::place_exe(&exe);
     fs::write(tmp.path().join("portable.flag"), "").unwrap();
     tmp
 }

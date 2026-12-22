@@ -15,7 +15,7 @@ use crate::asc::{MAX_FPS, Problem};
 use crate::{Effects, Fit, Rgb};
 
 /// The wallpaper every screen shows until the user picks one.
-pub const DEFAULT_WALLPAPER: &str = "fire";
+pub const DEFAULT_WALLPAPER: &str = "ouranos";
 /// Frame rate cap when the file doesn't set one.
 pub const DEFAULT_FPS_CAP: u32 = 60;
 /// The frame rate used on battery when `save_battery` is on.
@@ -184,7 +184,7 @@ impl Default for Playback {
 /// What one screen shows, and how.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScreenConfig {
-    /// A built-in wallpaper's name (`fire`) or a path to an `.asc` file.
+    /// A built-in wallpaper's name (`ouranos`) or a path to an `.asc` file.
     pub wallpaper: String,
     pub fit: Fit,
     /// Font size in pixels (script wallpapers only).

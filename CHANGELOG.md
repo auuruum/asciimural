@@ -8,12 +8,6 @@ once it has releases.
 
 ## [Unreleased]
 
-### Added
-
-- `earth`, a new built-in shader wallpaper: the real Earth with its
-  continents, deserts and polar ice under thin clouds, turning east on a
-  tilted axis. `planet` is unchanged.
-
 ### Fixed
 
 - The Screens tab and "Use on all screens" now follow the wallpaper you
@@ -24,6 +18,8 @@ once it has releases.
 
 ### Changed
 
+- New installs show `ouranos` instead of `fire`. Settings that already name a
+  wallpaper keep it.
 - Much lighter daemon. The CPU renderer repaints and sends to the
   compositor only the cells that changed (pixel-identical to a full
   redraw), frames that change nothing are not sent at all, and full draws
@@ -38,6 +34,13 @@ once it has releases.
 
 ### Added
 
+- `earth`, a new built-in shader wallpaper: the real Earth with its
+  continents, deserts and polar ice under thin clouds, turning east on a
+  tilted axis. `planet` is unchanged.
+- `ouranos`: a built-in shader wallpaper of a ringed ice giant in letters,
+  or in dithered dots. Its look, colors, spin and caption can be changed.
+- Braille patterns are drawn as a 2×4 grid of solid dots by both renderers;
+  the bundled font has no glyphs for them.
 - `asciimural-bench`: benchmarks for every hot path
   (`cargo run --release -p asciimural-bench [filter]`), and
   `crates/bench/live.sh` to measure the real daemon.

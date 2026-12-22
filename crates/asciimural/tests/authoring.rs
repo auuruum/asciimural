@@ -1,6 +1,8 @@
 //! Offline public CLI contracts. Shader authoring needs a compute adapter,
 //! but never a running daemon or desktop.
 
+mod common;
+
 use std::process::Command;
 
 #[test]
@@ -10,9 +12,7 @@ fn new_check_and_install_work_offline() {
     // known-folder APIs need not honor HOME/XDG environment overrides.
     let source = std::path::Path::new(env!("CARGO_BIN_EXE_asciimural"));
     let exe = tmp.path().join(source.file_name().unwrap());
-    std::fs::hard_link(source, &exe)
-        .or_else(|_| std::fs::copy(source, &exe).map(|_| ()))
-        .unwrap();
+    common::place_exe(&exe);
     std::fs::write(tmp.path().join("portable.flag"), "").unwrap();
     let run = |args: &[&str]| {
         Command::new(&exe)
@@ -55,6 +55,8 @@ fn new_check_and_install_work_offline() {
         "gallery/tunnel.asc",
         "gallery/fire.asc",
         "gallery/planet.asc",
+        "gallery/ouranos.asc",
+        "gallery/earth.asc",
         "gallery/life.asc",
         "gallery/ripples.asc",
     ] {
@@ -228,9 +230,7 @@ fn an_explicit_adapter_overrides_the_gpu_setting() {
     let tmp = tempfile::tempdir().unwrap();
     let source = std::path::Path::new(env!("CARGO_BIN_EXE_asciimural"));
     let exe = tmp.path().join(source.file_name().unwrap());
-    std::fs::hard_link(source, &exe)
-        .or_else(|_| std::fs::copy(source, &exe).map(|_| ()))
-        .unwrap();
+    common::place_exe(&exe);
     std::fs::write(tmp.path().join("portable.flag"), "").unwrap();
     std::fs::create_dir(tmp.path().join("data")).unwrap();
     let config = tmp.path().join("data/config.toml");

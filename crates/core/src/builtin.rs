@@ -18,6 +18,10 @@ pub const ALL: &[(&str, &str)] = &[
         include_str!("../../../examples/shaders/planet.asc"),
     ),
     ("earth", include_str!("../../../examples/shaders/earth.asc")),
+    (
+        "ouranos",
+        include_str!("../../../examples/shaders/ouranos.asc"),
+    ),
 ];
 
 /// The names, for messages and listings.

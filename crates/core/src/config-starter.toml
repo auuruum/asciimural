@@ -36,7 +36,7 @@ tray = true
 # What every screen shows.
 [screens.default]
 # A built-in wallpaper (fire, moon, donut) or the path to an .asc file.
-wallpaper = "fire"
+wallpaper = "ouranos"
 # fill: cover the whole screen, cropping the edges. fit: show all of it.
 fit = "fill"
 # Font size in pixels for script wallpapers (6–24).

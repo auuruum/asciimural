@@ -1,5 +1,7 @@
 //! Compile and render a loose file using the binary's embedded SDK.
 
+mod common;
+
 use std::fs;
 use std::process::Command;
 
@@ -10,9 +12,7 @@ fn build_and_render_without_shipping_the_source() {
     fs::create_dir(&work).unwrap();
     let source = std::path::Path::new(env!("CARGO_BIN_EXE_asciimural"));
     let exe = work.join(source.file_name().unwrap());
-    fs::hard_link(source, &exe)
-        .or_else(|_| fs::copy(source, &exe).map(|_| ()))
-        .unwrap();
+    common::place_exe(&exe);
     fs::write(work.join("portable.flag"), "").unwrap();
     let script = work.join("hello café 日本.rs");
     let packed = work.join("hello café 日本.asc");
