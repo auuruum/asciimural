@@ -457,7 +457,7 @@ async fn looks_reach_scenes_and_clients_and_survive_a_restart() {
         host.screen(&screen(2));
     });
     until(&desktop, 1, "restored", plays("live")).await;
-    until(&desktop, 2, "restored", plays("Fire")).await;
+    until(&desktop, 2, "restored", plays("Ouranos")).await;
     assert_eq!(looks(&desktop), live);
     let mut client = desktop.connect().await;
     assert!(!status(&mut client).await.paused);
@@ -673,7 +673,8 @@ async fn the_app_other_clients_and_the_scenes_agree() {
     ok(&mut client, Request::Next).await;
     app_until(&desktop, &mut app, "next", |a| {
         let first = presented(a, "DP-1").map(|w| w.selection);
-        first.as_deref() == Some("moon")
+        // The default is the last built-in, so this wraps to the first.
+        first.as_deref() == Some("fire")
             && presented(a, "DP-2").map(|w| w.selection) == first
             && showing(a, "DP-1") == first
     })

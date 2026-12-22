@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::script_tests::screen;
+use asciimural_core::config::DEFAULT_WALLPAPER;
 use asciimural_ipc::{
     Client, ClientError, ErrorCode, Event, Lines, MAX_LINE_BYTES, Message, Request, Response,
     ServerFrame, Status, Subscription,
@@ -230,7 +231,7 @@ async fn notification_failures_leave_each_screen_diagnosable_without_retrying() 
 }
 
 #[tokio::test]
-async fn first_launch_plays_fire_and_profile_quit_preserves_the_saved_selection() {
+async fn first_launch_plays_the_default_and_profile_quit_preserves_the_saved_selection() {
     let root = tempfile::tempdir().unwrap();
     let unrelated_root = tempfile::tempdir().unwrap();
     let desktop = Desktop::start(root.path());
@@ -246,7 +247,7 @@ async fn first_launch_plays_fire_and_profile_quit_preserves_the_saved_selection(
             .as_ref()
             .unwrap()
             .selection,
-        "fire"
+        DEFAULT_WALLPAPER
     );
     drop(app); // Closing the manager does not stop or change playback.
     assert!(!desktop.call(|host| host.should_quit()));
@@ -561,7 +562,7 @@ async fn inline_screen_settings_can_be_patched_without_reformatting_the_file() {
     let text = fs::read_to_string(path).unwrap();
     let parsed = Config::parse(&text).unwrap().config;
     assert!(text.contains("# keep this"));
-    assert_eq!(parsed.default_screen.wallpaper, "fire");
+    assert_eq!(parsed.default_screen.wallpaper, DEFAULT_WALLPAPER);
     assert_eq!(parsed.screen("DP-1").wallpaper, "moon");
     assert_eq!(parsed.screen("DP-1").fit, asciimural_core::Fit::Fit);
 }
@@ -633,7 +634,7 @@ async fn set_all_reaches_a_covered_screen_when_it_becomes_visible() {
     );
     assert_eq!(
         current.screens[1].wallpaper.as_ref().unwrap().selection,
-        "fire"
+        DEFAULT_WALLPAPER
     );
     desktop.call(|host| {
         let now = Instant::now();
@@ -1437,7 +1438,7 @@ async fn status_observes_presentations_and_subscribers_can_reconnect() {
     assert_eq!(resources.screens[1].renderer, Some(Renderer::Gpu));
     assert_eq!(
         current.screens[0].wallpaper.as_ref().unwrap().selection,
-        "fire"
+        DEFAULT_WALLPAPER
     );
     assert_eq!(current.screens[0].renderer, Some(Renderer::Cpu));
     assert_eq!(current.screens[1].renderer, Some(Renderer::Gpu));
@@ -1473,7 +1474,7 @@ async fn status_observes_presentations_and_subscribers_can_reconnect() {
             .as_ref()
             .unwrap()
             .selection,
-        "fire"
+        DEFAULT_WALLPAPER
     );
     assert!(
         warnings.try_recv().is_err(),

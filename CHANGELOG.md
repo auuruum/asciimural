@@ -18,6 +18,8 @@ once it has releases.
 
 ### Changed
 
+- New installs show `ouranos` instead of `fire`. Settings that already name a
+  wallpaper keep it.
 - Much lighter daemon. The CPU renderer repaints and sends to the
   compositor only the cells that changed (pixel-identical to a full
   redraw), frames that change nothing are not sent at all, and full draws

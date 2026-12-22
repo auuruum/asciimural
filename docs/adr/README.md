@@ -43,3 +43,4 @@ add a new ADR that supersedes the old one and mark the old one
 | [0035](0035-terminal-command.md) | The terminal command: recorded, reversible and never assumed |
 | [0036](0036-windows-tray.md) | Windows tray: a native notification icon owned by the daemon |
 | [0037](0037-notification-escalation.md) | Wallpaper notifications: once, and once more if it gets worse |
+| [0038](0038-default-wallpaper.md) | The default wallpaper is Ouranos |

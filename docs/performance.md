@@ -124,7 +124,7 @@ bash crates/bench/live.sh 4 '(script|shader).*30fps.*\(gpu\)'
 
 The shaders reduce CPU time, not necessarily resident memory. Both are
 built in as `fire-shader` and `planet`. The original `fire` is a different
-12 fps frame animation and stays the default. The script examples remain
+12 fps frame animation. The script examples remain
 available, including keyboard control in Planet. Both shader ports are
 tested against the scripts' four golden PNGs: at most one level per
 channel (GPU rounding). On this machine lavapipe matched exactly.
@@ -199,7 +199,7 @@ otherwise; `auto` is the default renderer.
 | case | before: CPU | after: CPU | before: PSS | after: PSS |
 |---|---|---|---|---|
 | static `moon` (auto) | 0.1% | 0.0% | 49 MiB | 8 MiB |
-| `fire` frames, 12 fps (auto, the default wallpaper) | 0.6% | 1.4% | 59 MiB | 24 MiB |
+| `fire` frames, 12 fps (auto, the default wallpaper then) | 0.6% | 1.4% | 59 MiB | 24 MiB |
 | script fire, 30 fps @12px (auto) | 5.0% | 3.1% | 71 MiB | 30 MiB |
 | script planet, 30 fps @12px (auto) | 9.6% | 8.8% | 72 MiB | 30 MiB |
 | script planet, 60 fps @6px (auto, moves to the GPU) | 62.0% | 48.8% | 73 MiB | 71 MiB |

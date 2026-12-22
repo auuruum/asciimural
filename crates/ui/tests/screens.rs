@@ -7,6 +7,7 @@
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
+use asciimural_core::config::DEFAULT_WALLPAPER;
 use asciimural_core::{Config, builtin};
 use asciimural_ipc::{
     AdapterMemory, MemorySegment, ProcessUsage, Renderer, Request, ScreenAdapter, ScreenArea,
@@ -121,10 +122,12 @@ fn app() -> App {
     let library = builtin::names()
         .map(|n| Entry::new(n.into(), true, builtin::get(n).unwrap()))
         .collect();
-    let settings = format!(
-        "{}\n[screens.HDMI-A-1]\nwallpaper = 'moon'\n",
-        Config::STARTER
-    );
+    // The same wallpapers as in `status`, whatever the default is.
+    let mut config = Config::parse(Config::STARTER).unwrap().config;
+    config.default_screen.wallpaper = "fire".into();
+    let starter = Config::STARTER.replace(DEFAULT_WALLPAPER, "fire");
+    assert_eq!(Config::parse(&starter).unwrap().config, config);
+    let settings = format!("{starter}\n[screens.HDMI-A-1]\nwallpaper = 'moon'\n");
     let mut remote = Remote::fixed(status, &settings, library);
     let daemon = usage(
         42,
