@@ -9,6 +9,7 @@ mod shader;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use super::topology::Attach;
 use super::*;
 use crate::Area;
 use crate::{Adapters, Frame, KeyboardEvent, MouseMode, PointerEvent};
@@ -235,6 +236,11 @@ pub(super) fn display(target: &str, x: i32, width: u32, dpi: u32) -> DisplayPath
     }
 }
 
+/// What the shell sends right after a new [`Event::Screen`].
+fn announced(id: ScreenId) -> Event {
+    Event::Restored(id, 0, ().announce())
+}
+
 #[test]
 fn mixed_dpi_screens_report_logical_layout_but_present_full_source_pixels() {
     let mut host = still();
@@ -292,6 +298,51 @@ fn mixed_dpi_screens_report_logical_layout_but_present_full_source_pixels() {
         })
     );
     assert_eq!(screens[1].refresh_mhz, Some(59_940));
+}
+
+#[test]
+fn a_new_screen_draws_its_first_frame_once_its_window_is_announced() {
+    let mut host = still();
+    let (send, events) = mpsc::channel();
+    let (frames, receive) = mpsc::channel();
+    send.send(Event::Ready(Pump {
+        frames,
+        requests: mpsc::channel().0,
+        wake: Box::new(|| true),
+    }))
+    .unwrap();
+    let shell = std::thread::spawn(move || {
+        let mut outputs = Outputs::default();
+        let (queue, queued) = mpsc::channel();
+        outputs
+            .sync(
+                vec![display("a", 0, 1920, 96)],
+                &queue,
+                |_| Ok(()),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        // The shell thread can be interrupted between the two.
+        let screen = queued.try_recv().unwrap();
+        assert!(matches!(screen, Event::Screen(_)));
+        send.send(screen).unwrap();
+        let early = receive.recv_timeout(Duration::from_millis(100));
+        let window = queued.try_recv().unwrap();
+        assert!(matches!(window, Event::Restored(..)));
+        send.send(window).unwrap();
+        let frame = early
+            .is_err()
+            .then(|| receive.recv_timeout(Duration::from_secs(5)));
+        if let Some(Ok(Some(frame))) = frame {
+            send.send(Event::Returned(frame, true)).unwrap();
+        }
+        send.send(Event::Wake).unwrap();
+        assert!(early.is_err(), "drawn before the window was announced");
+        receive
+    });
+    serve(&mut host, events);
+    shell.join().unwrap();
+    assert_eq!(host.shown, 1);
 }
 
 #[test]
@@ -577,6 +628,7 @@ fn animated_views_wake_on_their_own_refresh_deadlines() {
             refresh_mhz: Some(rate),
         }))
         .unwrap();
+        send.send(announced(id)).unwrap();
     }
     let shell = std::thread::spawn(move || {
         let mut count = [0; 2];
@@ -628,6 +680,7 @@ fn identical_cpu_frames_do_not_submit_again() {
         refresh_mhz: Some(60_000),
     }))
     .unwrap();
+    send.send(announced(1)).unwrap();
     let shell = std::thread::spawn(move || {
         let mut colors = Vec::new();
         for _ in 0..2 {
@@ -956,6 +1009,7 @@ fn static_surface_repaints_on_damage_then_keeps_serving_after_stack_loss() {
     };
     send.send(Event::Ready(pump)).unwrap();
     send.send(Event::Screen(screen)).unwrap();
+    send.send(announced(1)).unwrap();
     let shell = std::thread::spawn(move || {
         for i in 0..2 {
             let frame = receive
