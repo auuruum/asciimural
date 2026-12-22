@@ -183,25 +183,30 @@ fn fire_shader_matches_the_script() {
     );
 }
 
-/// Dots at both caption sizes. Rounding may flip a few dither dots between
+/// Both styles. Rounding may flip a few characters or dither dots between
 /// drivers, so this allows the scripts' small share of different pixels.
 #[test]
 fn ouranos_shader() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let file = root.join("../../examples/shaders/ouranos.asc");
+    let letters = root.join("../../examples/shaders/ouranos.asc");
+    let text = fs::read_to_string(&letters).unwrap();
+    let in_dots = text.replace(r#"default = "letters""#, r#"default = "dots""#);
+    assert_ne!(in_dots, text);
+    let dots = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ouranos-dots.asc");
+    fs::write(&dots, in_dots).unwrap();
     let adapter =
         std::env::var("ASCIIMURAL_SHADER_ADAPTER").unwrap_or_else(|_| "software".to_owned());
-    for (name, size) in [("ouranos-t2", "640x360"), ("ouranos-t2-fine", "1280x960")] {
+    for (name, file) in [("ouranos-letters", &letters), ("ouranos-dots", &dots)] {
         compare(
             name,
-            &file,
+            file,
             &[
                 "--time",
                 "2",
                 "--character-size",
                 "6",
                 "--size",
-                size,
+                "1280x960",
                 "--adapter",
                 &adapter,
             ],

@@ -71,6 +71,6 @@ every one.
 | [`tunnel.asc`](gallery/tunnel.asc) | polar coordinates, `noise` with a period, a dark middle |
 | [`fire.asc`](gallery/fire.asc) | `fbm` flames, a bounded per-cell loop, colors mixed like the Rust SDK |
 | [`planet.asc`](gallery/planet.asc) | a lit sphere, a choice param, stars from `hash` |
-| [`ouranos.asc`](gallery/ouranos.asc) | braille dots with ordered dithering (8 per cell), rings around a sphere, text |
+| [`ouranos.asc`](gallery/ouranos.asc) | a dense character ramp, rings and shadow, live text; also braille dots with ordered dithering |
 | [`life.asc`](gallery/life.asc) | memory: Conway's Life stepping at its own rate, clicks sow cells |
 | [`ripples.asc`](gallery/ripples.asc) | memory: the wave equation, the mouse stirs, clicks drop stones |

@@ -27,8 +27,8 @@ use custom ramps, parallax and periodic noise. [Life](shaders/life.asc)
 and [Ripples](shaders/ripples.asc) retain state between frames.
 [Fire](shaders/fire.asc) and [Planet](shaders/planet.asc) are live ports
 of the scripts below, also built in as `fire-shader` and `planet`.
-[Ouranos](shaders/ouranos.asc) dithers a ringed planet with eight braille dots
-per cell; also built in as `ouranos`.
+[Ouranos](shaders/ouranos.asc) draws a ringed planet in letters, or dithered with
+eight braille dots per cell; also built in as `ouranos`.
 
 ```sh
 asciimural check examples/shaders/life.asc --out /tmp/life-check
