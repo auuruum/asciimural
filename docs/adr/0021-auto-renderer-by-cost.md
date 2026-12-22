@@ -2,7 +2,7 @@
 
 - Status: accepted; amended for shader wallpapers by [0024](0024-shader-wallpapers.md)
 - Date: 2026-12-10
-- Amends: [0011](0011-rendering.md)
+- Amends: [0011](0011-rendering.md); on Windows see also [0030](0030-windows-gpu-windows.md)
 
 ## Context
 
@@ -29,7 +29,8 @@ With `renderer = "auto"`:
   paused behind a fullscreen app) moves back to the CPU. The GPU device
   closes when no screen uses it.
 - A GPU failure keeps the screen on the CPU, as before, and `auto` doesn't
-  try the GPU again until the `renderer` setting changes.
+  try the GPU again until the `renderer` setting changes. Shaders and
+  `gpu` first try a lost GPU again ([0031](0031-graphics-recovery.md)).
 
 `gpu` and `cpu` keep their meaning.
 

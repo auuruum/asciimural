@@ -34,7 +34,7 @@ are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
 | `render-gpu` | core, shader, render-cpu (font) | grid → GPU texture with wgpu: glyph atlas + one instance per cell |
 | `script` | core, sdk | loads a script's WASM module in wasmtime and calls it each frame |
 | `sdk` | | the script author's API; builds for `wasm32-unknown-unknown` |
-| `ipc` | | request/response/event types, line framing and local transport |
+| `ipc` | | profile discovery, request/response/event types, line framing and local transport |
 | `platform` | core, shader, sdk, render-cpu/gpu | draws and presents frames for each desktop backend, behind `cfg` |
 | `daemon` | core, shader, render-cpu (font metrics), script, ipc, platform | the background process |
 | `ui` | core, daemon (scenes, library), platform, render-cpu, script, shader, ipc | the egui app; previews run the daemon's scene code (ADR 0023) |
@@ -66,7 +66,9 @@ are not built yet are marked in [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Daemon and backends
 
-A backend (`asciimural_platform::run`) owns the event loop and the screens.
+A backend (`asciimural_platform::Desktop`) reserves the desktop and owns the
+event loop and the screens. The reservation is independent of the app lock
+and IPC listener, and is held until the daemon has stopped.
 The daemon implements `asciimural_platform::Host`, and the backend calls it:
 
 - `screen` / `screen_removed`: monitors come and go or change size.
@@ -81,7 +83,9 @@ The daemon implements `asciimural_platform::Host`, and the backend calls it:
   scenes or apply a runtime flag. IPC accept, reads, writes, library scans,
   and settings/scene preparation do not run on the compositor thread.
 
-The backend follows the daemon's `renderer` setting. In `auto`, a shader starts on the GPU; other art
+The backend follows the daemon's `renderer` setting, and `gpu_preference` for
+which GPU that is; `gpu_changed` reports the one in use or why there is none
+(ADR 0032). In `auto`, a shader starts on the GPU; other art
 starts on the CPU and moves to the GPU only when CPU drawing gets expensive,
 then back after 30 idle seconds (ADR 0021). A GPU surface failure switches
 that output to the CPU; device failure switches every output using that
@@ -108,7 +112,7 @@ the screen drops back to the wallpaper's own rate (`core::input::Tracker`).
 ## IPC
 
 - Transport: a Unix socket (Linux, macOS) or a named pipe (Windows), via
-  `interprocess`, at a per-user path.
+  `interprocess`, scoped to the current user and profile.
 - Framing: one JSON object per line, UTF-8.
 - Every message carries the protocol version (`asciimural_ipc::PROTOCOL_VERSION`).
   A client with a different major version gets a clear error.
@@ -120,8 +124,9 @@ the screen drops back to the wallpaper's own rate (`core::input::Tracker`).
 
 ## Config
 
-- `config.toml` in the OS config folder (the `directories` crate), for example
-  `~/.config/asciimural/config.toml`.
+- App, CLI and daemon resolve the same profile before accessing settings,
+  library or IPC. The installed profile uses OS directories; a portable
+  copy keeps config and library beside the executable (ADR 0029).
 - The daemon watches the file and applies changes live. The app and CLI
   change settings by asking the daemon, which writes the file.
 - A broken file is reported and the last good config stays in use.
@@ -136,7 +141,10 @@ and writes instances directly to the renderer. Software and PNG paths
 read cells back and use the CPU renderer. See [shader API](docs/shader-api.md).
 
 The control thread watches active files and prepares new views after a
-200 ms debounce. A failed parse or compile keeps the last good view.
+200 ms debounce. A failed parse, compile or script start keeps the last good
+view. Last good versions are kept for every wallpaper named in the settings,
+so an unplugged screen can return with one; only connected screens' files are
+watched, and the others are read again on return.
 `Live` supplies IPC resource snapshots without drawing; the per-screen
 meter drives warnings and fps reductions. See [performance](docs/performance.md).
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use asciimural_core::asc::{Input, ParamValue};
-use asciimural_core::config::{ColorChoice, ScreenConfig};
+use asciimural_core::config::{ColorChoice, GpuPreference, ScreenConfig};
 use asciimural_core::effects;
 use asciimural_core::input::Tracker;
 use asciimural_core::layout::CellMetrics;
@@ -479,6 +479,17 @@ impl View {
         }
     }
 
+    /// Expire hover and click effects without replaying them after unlock.
+    pub fn clear_input(&mut self) {
+        self.tracker = Tracker::default();
+        if let Art::Shader(shader) = &mut self.wallpaper.art {
+            shader.clicks.clear();
+        }
+        if matches!(self.wallpaper.art, Art::Script { mouse: true, .. }) {
+            self.script_event(Event::MouseLeave);
+        }
+    }
+
     pub fn pointer(&mut self, event: PointerEvent, t: f64) {
         let e = match event {
             PointerEvent::Moved { x, y } => {
@@ -536,15 +547,16 @@ impl View {
         if paused {
             return None;
         }
+        let Some(last_draw) = self.last_draw else {
+            return Some(now);
+        };
         let at = |secs: f64| start + Duration::from_secs_f64(secs.max(0.0));
         let mut due: Option<Instant> = None;
         let mut want = |i: Instant| due = Some(due.map_or(i, |d: Instant| d.min(i)));
-
-        if self.dirty || self.last_draw.is_none() {
-            return Some(now);
-        }
         let w = &self.wallpaper;
-        if let Art::Script { next_frame, .. } = &w.art {
+        if self.dirty {
+            want(now);
+        } else if let Art::Script { next_frame, .. } = &w.art {
             want(next_frame.unwrap_or(now));
         } else if let Art::Shader(s) = &w.art {
             want(s.next_frame.unwrap_or(now));
@@ -562,12 +574,13 @@ impl View {
             want(at(change));
         }
         let due = due?;
-        // Mouse effects must not bypass a slowdown imposed by the guard.
+        // Invalidations (including uncover) and mouse effects must also
+        // respect the cap and any slowdown imposed by the guard.
         let mut cap = f64::from(limit.max(1));
         if self.slowdown > 1.0 {
             cap = cap.min(self.shader_fps());
         }
-        let earliest = self.last_draw? + Duration::from_secs_f64(1.0 / cap);
+        let earliest = last_draw + Duration::from_secs_f64(1.0 / cap);
         Some(due.max(earliest))
     }
 
@@ -716,14 +729,21 @@ impl View {
 /// Runs shader frames on a device of its own and reads them back, for
 /// whoever draws with the CPU renderer outside the backend: app previews,
 /// tests and benchmarks.
-pub struct Offscreen {
-    gpu: Option<Result<shader::Gpu, String>>,
-    choice: shader::AdapterChoice,
-}
+pub struct Offscreen(shader::SharedDevice);
 
 impl Offscreen {
     pub fn new(choice: shader::AdapterChoice) -> Offscreen {
-        Offscreen { gpu: None, choice }
+        Offscreen::with(shader::SharedDevice::new(choice))
+    }
+
+    pub fn with(device: shader::SharedDevice) -> Offscreen {
+        Offscreen(device)
+    }
+
+    /// Uses the GPU `gpu` asks for from now on. Returns whether every
+    /// runner has to start over ([`shader::SharedDevice::prefer`]).
+    pub fn prefer(&mut self, gpu: &GpuPreference) -> bool {
+        self.0.prefer(gpu)
     }
 
     /// The cells `frame` shows, after any shader ran.
@@ -731,18 +751,11 @@ impl Offscreen {
         &mut self,
         frame: &'a Frame<'_>,
         runner: &mut shader::Runner,
-    ) -> Result<Cow<'a, Grid>, String> {
+        now: Instant,
+    ) -> Result<Cow<'a, Grid>, shader::DrawError> {
         match &frame.picture {
             Picture::Grid(g) => Ok(Cow::Borrowed(*g)),
-            Picture::Shader(s) => {
-                let choice = self.choice;
-                let gpu = self
-                    .gpu
-                    .get_or_insert_with(|| shader::Gpu::open(choice).map_err(|e| e.to_string()))
-                    .as_mut()
-                    .map_err(|e| e.clone())?;
-                gpu.draw(runner, s).map(Cow::Owned)
-            }
+            Picture::Shader(s) => self.0.draw(runner, s, now).map(Cow::Owned),
         }
     }
 }
@@ -755,6 +768,8 @@ mod tests {
 
     fn screen() -> Screen {
         Screen {
+            primary: false,
+            assignment_warning: None,
             id: 1,
             name: "DP-1".into(),
             description: String::new(),

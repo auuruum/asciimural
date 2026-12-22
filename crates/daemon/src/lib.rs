@@ -5,6 +5,7 @@
 pub mod budget;
 mod control;
 mod cost;
+pub mod doctor;
 mod import;
 mod live;
 mod notice;
@@ -18,7 +19,7 @@ mod watch;
 
 pub use import::{Import, import};
 pub use settings::{
-    Source, library, load_source, load_wallpaper, resolve, revision, set_wallpaper,
+    Source, library, load_source, load_wallpaper, resolve, revision, saved_gpu, set_wallpaper,
 };
 
 use std::collections::HashMap;
@@ -29,10 +30,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use asciimural_core::{CellMetrics, Config};
-use asciimural_ipc::{Endpoint, Heavy, Renderer};
+use asciimural_ipc::{Endpoint, Heavy, Profile, Renderer};
 use asciimural_platform::{
-    ActiveRenderer, Adapters, Drawn, Frame, Host, KeyboardEvent, MouseMode, PointerEvent,
-    RendererMode, Screen, ScreenId, Waker, power, process,
+    ActiveRenderer, Adapters, Drawn, Frame, GpuPreference, Host, KeyboardEvent, MouseMode,
+    PointerEvent, RendererMode, Screen, ScreenGpu, ScreenId, Waker, notify::Urgency, power,
+    process,
 };
 use asciimural_render_cpu::Font;
 
@@ -52,6 +54,9 @@ const REPORT_EVERY: Duration = Duration::from_secs(10);
 pub struct Options {
     /// Settings file to use instead of the default one.
     pub config: Option<PathBuf>,
+    /// A manager-spawned child must honor Quit received during startup.
+    /// Explicit terminal and login starts leave this false.
+    pub from_manager: bool,
 }
 
 pub(crate) enum Msg {
@@ -66,6 +71,8 @@ pub(crate) enum Msg {
     Views(Vec<View>),
     Pause(bool, Pending),
     Battery(bool),
+    #[cfg(windows)]
+    StopInstallation,
     /// An edited wallpaper file couldn't be loaded; screens showing it
     /// keep the previous version. `None` clears the warning.
     ReloadWarning {
@@ -74,24 +81,82 @@ pub(crate) enum Msg {
     },
 }
 
+/// The daemon could not start because another profile owns the desktop.
+pub const DESKTOP_OWNED_EXIT: u8 = 3;
+/// The daemon could not write to the selected portable data directory.
+pub const PORTABLE_UNWRITABLE_EXIT: u8 = 4;
+
+#[derive(Debug)]
+struct PortableUnwritable(std::io::Error);
+
+impl std::fmt::Display for PortableUnwritable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for PortableUnwritable {}
+
+/// Exit statuses shared by the standalone daemon and the app's launcher.
+pub fn failure_exit_code(error: &(dyn std::error::Error + 'static)) -> u8 {
+    if matches!(
+        error.downcast_ref(),
+        Some(asciimural_platform::Error::DesktopOwned)
+    ) {
+        DESKTOP_OWNED_EXIT
+    } else if error.is::<PortableUnwritable>() {
+        PORTABLE_UNWRITABLE_EXIT
+    } else {
+        1
+    }
+}
+
 /// Runs the daemon until Quit, desktop shutdown or an error.
 pub fn run(opts: Options) -> Result<(), BoxError> {
     init_logging();
-    let path = match opts.config {
-        Some(p) => p,
-        None => default_config_path()?,
-    };
-    let library = library_dir()?;
+    let profile = Profile::current()?;
+    if opts.from_manager && profile.endpoint().app_quit_requested() {
+        return Ok(());
+    }
+    let desktop = asciimural_platform::Desktop::reserve()?;
+    profile.prepare().map_err(PortableUnwritable)?;
+    let path = opts.config.unwrap_or_else(|| profile.config().to_owned());
+    let library = profile.library().to_owned();
+    let endpoint = profile.endpoint().clone();
     let live = Arc::new(Live::new());
     let (work, inbox) = mpsc::channel();
     // Own the endpoint before touching the settings. Keep it until the
     // backend and the settings writer have both stopped.
-    let _server = server::Server::start(Endpoint::current()?, live.clone(), work.clone())
+    let _server = server::Server::start(endpoint.clone(), live.clone(), work.clone())
         .map_err(|e| format!("can't start local IPC: {e}"))?;
+    // Quit may have arrived after the first check while the desktop or
+    // listener was being prepared. Once bound, a live Quit uses IPC.
+    if opts.from_manager && endpoint.app_quit_requested() {
+        return Ok(());
+    }
     let settings = Settings::open(path.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
     log::info!("settings: {}", settings.path.display());
-    let daemon = Daemon::new(settings, library, live, work, inbox);
-    asciimural_platform::run(Box::new(daemon))?;
+    #[cfg(windows)]
+    let notices = {
+        let work = work.clone();
+        Notices::new(move |notification| {
+            work.send(Work::Notice(notification))
+                .map_err(|error| error.to_string())
+        })
+    };
+    #[cfg(not(windows))]
+    let notices = Notices::new(|notification| {
+        asciimural_platform::notify::send(notification);
+        Ok(())
+    });
+    let mut daemon =
+        Daemon::new(settings, library, endpoint, live, work, inbox).portable(profile.portable());
+    daemon.notices = notices;
+    #[cfg(windows)]
+    if !profile.portable() {
+        daemon.installed_exe = Some(profile.executable().to_owned());
+    }
+    desktop.run(Box::new(daemon))?;
     Ok(())
 }
 
@@ -101,21 +166,6 @@ fn init_logging() {
     let _ = env_logger::Builder::from_env(env)
         .format_target(false)
         .try_init();
-}
-
-fn project_dirs() -> Result<directories::ProjectDirs, BoxError> {
-    directories::ProjectDirs::from("", "", "asciimural")
-        .ok_or_else(|| "can't find the home folder to keep settings in".into())
-}
-
-/// The folder whose `.asc` files make up the wallpaper library.
-pub fn library_dir() -> Result<PathBuf, BoxError> {
-    Ok(project_dirs()?.data_dir().join("wallpapers"))
-}
-
-/// `config.toml` in the OS's config folder.
-pub fn default_config_path() -> Result<PathBuf, BoxError> {
-    Ok(project_dirs()?.config_dir().join("config.toml"))
 }
 
 struct Output {
@@ -129,9 +179,20 @@ struct Output {
     idle: bool,
     heavy: Option<Heavy>,
     renderer: Option<ActiveRenderer>,
+    /// Why this screen can't use the GPU it was set to use.
+    gpu_problem: Option<String>,
 }
 
 impl Output {
+    fn mark_idle(&mut self, live: &Live) {
+        // A later measurement window must not span the gap.
+        if !self.idle {
+            self.idle = true;
+            self.meter.interrupt();
+            live.idle(self.screen.id);
+        }
+    }
+
     fn usage(&self, limit: u32, software: bool, video_memory: u64) -> live::Usage {
         let target = self.view.as_ref().map_or(0.0, |v| {
             if v.shader_cells().is_some() {
@@ -157,25 +218,40 @@ struct Daemon {
     config: Config,
     on_battery: bool,
     paused: bool,
+    suspended: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     live: Arc<Live>,
     outputs: HashMap<ScreenId, Output>,
     work: Sender<Work>,
-    startup: Option<(Settings, PathBuf, Receiver<Work>)>,
+    startup: Option<(Settings, PathBuf, Endpoint, Receiver<Work>)>,
+    /// Whether this copy runs a portable profile (login is not offered).
+    portable: bool,
     control: Option<thread::JoinHandle<()>>,
     metrics: CellMetrics,
     start: Instant,
     last_report: Instant,
     watcher: Option<notify::RecommendedWatcher>,
     power_watch: Option<Sender<()>>,
+    #[cfg(windows)]
+    installed_exe: Option<PathBuf>,
+    #[cfg(windows)]
+    setup_stop: Option<asciimural_platform::installer::Listener>,
+    #[cfg(windows)]
+    uninstalling: bool,
     notices: Notices,
 }
 
 impl Daemon {
+    fn portable(mut self, portable: bool) -> Self {
+        self.portable = portable;
+        self
+    }
+
     fn new(
         settings: Settings,
         library: PathBuf,
+        endpoint: Endpoint,
         live: Arc<Live>,
         work: Sender<Work>,
         inbox: Receiver<Work>,
@@ -190,18 +266,26 @@ impl Daemon {
             config: settings.config.clone(),
             on_battery: power::on_battery(),
             paused: false,
+            suspended: false,
             tx,
             rx,
             live,
             outputs: HashMap::new(),
             work,
-            startup: Some((settings, library, inbox)),
+            startup: Some((settings, library, endpoint, inbox)),
+            portable: false,
             control: None,
             metrics: Font::bundled().cell_metrics(),
             start: now,
             last_report: now,
             watcher: None,
             power_watch: None,
+            #[cfg(windows)]
+            installed_exe: None,
+            #[cfg(windows)]
+            setup_stop: None,
+            #[cfg(windows)]
+            uninstalling: false,
             notices: Notices::default(),
         }
     }
@@ -225,19 +309,6 @@ impl Daemon {
             view.inherit_input(previous);
         }
         log::info!("{}: prepared {}", view.screen.name, view.wallpaper.name);
-        if view.wallpaper.is_error()
-            && let Some(message) = view.status().warning
-        {
-            self.notices.once(
-                &view.settings.wallpaper,
-                "failed",
-                format!(
-                    "asciimural can't show the wallpaper on {}",
-                    view.screen.name
-                ),
-                message,
-            );
-        }
         // A still may never complete a second measurement window.
         self.live.usage(view.screen.id, live::Usage::default());
         output.view = Some(view);
@@ -253,7 +324,7 @@ impl Daemon {
         let Some(output) = self.outputs.get_mut(&id) else {
             return;
         };
-        let mode = self.config.renderer_for(&output.screen.name);
+        let mode = self.config.renderer_for(output.screen.settings_key());
         if let Some(view) = output.view.as_mut()
             && let Some(cells) = view.shader_cells()
             && !view.wallpaper.is_error()
@@ -264,7 +335,7 @@ impl Daemon {
                 Verdict::SlowDown(why) => {
                     view.slow_down(limit);
                     let message = format!(
-                        "{} is too slow here: {why}; lowered to {:.0} fps",
+                        "{} is too slow here: {why}; lowered to {:.0} fps. Lower the frame rate in Customize or choose a lighter wallpaper.",
                         view.wallpaper.name,
                         view.effective_shader_fps(limit)
                     );
@@ -274,11 +345,12 @@ impl Daemon {
                     if view.take_wallpaper_changed() {
                         self.live.wallpaper(id, view.status());
                     }
+                    self.notices.budget(view, false);
                 }
                 Verdict::Stop(why) => {
-                    let message = format!("this shader is too slow for this screen: {why}");
-                    let selection = view.settings.wallpaper.clone();
-                    let name = view.wallpaper.name.clone();
+                    let message = format!(
+                        "this shader is too slow for this screen: {why}. Lower the frame rate in Customize or choose a lighter wallpaper."
+                    );
                     view.fail(&message);
                     if view.take_wallpaper_changed() {
                         self.live.wallpaper(id, view.status());
@@ -289,12 +361,7 @@ impl Daemon {
                     output.heavy = None;
                     self.live.heavy(id, None);
                     self.live.usage(id, live::Usage::default());
-                    self.notices.once(
-                        &selection,
-                        "stopped",
-                        format!("asciimural stopped {name}"),
-                        format!("{message}. Pick another wallpaper or lower its settings."),
-                    );
+                    self.notices.budget(view, true);
                     return;
                 }
             }
@@ -306,13 +373,13 @@ impl Daemon {
             {
                 log::warn!("{}: heavy screen: {}", output.screen.name, h.detail);
                 self.notices.once(
-                    &view.settings.wallpaper,
-                    "heavy",
+                    view,
+                    Urgency::Normal,
+                    format!("Heavy wallpaper on {}", output.screen.name),
                     format!(
-                        "asciimural: {} is heavy on {}",
-                        view.wallpaper.name, output.screen.name
+                        "See asciimural → Screens. {}",
+                        heavy_advice(h, output.gpu_problem.as_deref())
                     ),
-                    heavy_advice(h),
                 );
             }
             output.heavy = heavy.clone();
@@ -354,10 +421,7 @@ fn sample_process_cpu(live: std::sync::Weak<Live>) {
         .name("cpu-sample".into())
         .spawn(move || {
             while let Some(live) = live.upgrade() {
-                let Some(cpu) = process::cpu_time() else {
-                    return;
-                };
-                live.process_cpu(Instant::now(), cpu);
+                live.process_cpu(Instant::now(), process::cpu_time());
                 drop(live);
                 thread::sleep(cost::WINDOW);
             }
@@ -368,9 +432,13 @@ fn sample_process_cpu(live: std::sync::Weak<Live>) {
 }
 
 /// What to tell the user about a heavy screen.
-fn heavy_advice(h: &Heavy) -> String {
+fn heavy_advice(h: &Heavy, gpu_problem: Option<&str>) -> String {
     use asciimural_ipc::HeavyReason::*;
     match h.reason {
+        SoftwareNoGpu if let Some(why) = gpu_problem => format!(
+            "{}. The shader runs on the CPU because the GPU can't: {why}. Choose another GPU in Settings or pick a lighter wallpaper.",
+            h.detail
+        ),
         SoftwareNoGpu => format!(
             "{}. The shader runs on the CPU because no GPU works here; check the GPU driver or pick a lighter wallpaper.",
             h.detail
@@ -403,7 +471,8 @@ impl Drop for Daemon {
 
 impl Host for Daemon {
     fn started(&mut self, waker: Waker) -> Result<(), asciimural_platform::Error> {
-        let (settings, library, inbox) = self.startup.take().expect("Host::started runs once");
+        let (settings, library, endpoint, inbox) =
+            self.startup.take().expect("Host::started runs once");
         match watch::config(&settings.path, self.work.clone()) {
             Ok(w) => self.watcher = Some(w),
             Err(e) => log::warn!(
@@ -417,7 +486,7 @@ impl Host for Daemon {
             self.metrics,
             self.tx.clone(),
             waker.clone(),
-            tray::Tray::new(self.live.clone(), waker.clone()),
+            tray::Tray::new(endpoint, self.live.clone(), waker.clone(), self.portable),
         )
         .watch_files(self.work.clone());
         self.control = Some(
@@ -430,6 +499,17 @@ impl Host for Daemon {
                     ))
                 })?,
         );
+        #[cfg(windows)]
+        if let Some(exe) = self.installed_exe.take() {
+            let (tx, wake) = (self.tx.clone(), waker.clone());
+            match asciimural_platform::installer::listen(&exe, move || {
+                let _ = tx.send(Msg::StopInstallation);
+                wake.wake();
+            }) {
+                Ok(listener) => self.setup_stop = Some(listener),
+                Err(e) => log::warn!("quit the daemon manually before uninstalling: {e}"),
+            }
+        }
         self.power_watch = Some(watch::power(self.on_battery, self.tx.clone(), waker));
         sample_process_cpu(Arc::downgrade(&self.live));
         if self.on_battery {
@@ -470,6 +550,10 @@ impl Host for Daemon {
                     self.live.pause(paused);
                     done.success();
                 }
+                // Unlike tray Quit, do not stop a different build's manager
+                // just because it is subscribed to this profile.
+                #[cfg(windows)]
+                Msg::StopInstallation => self.uninstalling = true,
                 Msg::Battery(b) => {
                     self.on_battery = b;
                     log::info!("{}", if b { "on battery" } else { "on mains power" });
@@ -485,6 +569,9 @@ impl Host for Daemon {
                         {
                             view.set_warning(warning.clone());
                             self.live.reloaded(output.screen.id, view.status());
+                            if warning.is_some() {
+                                self.notices.reload_rejected(view);
+                            }
                         }
                     }
                 }
@@ -493,18 +580,59 @@ impl Host for Daemon {
     }
 
     fn should_quit(&self) -> bool {
+        #[cfg(windows)]
+        if self.uninstalling {
+            return true;
+        }
         self.live.quitting()
     }
 
+    fn suspended(&mut self, suspended: bool) {
+        if self.suspended == suspended {
+            return;
+        }
+        self.suspended = suspended;
+        if !suspended {
+            return;
+        }
+        for output in self.outputs.values_mut() {
+            output.rate.clear();
+            output.mark_idle(&self.live);
+            if let Some(view) = &mut output.view {
+                view.clear_input();
+            }
+        }
+    }
+
     fn mouse_mode(&self) -> MouseMode {
-        self.config.mouse
+        if self.suspended {
+            MouseMode::Off
+        } else {
+            self.config.mouse
+        }
     }
 
     fn renderer_mode(&self, id: ScreenId) -> RendererMode {
         match self.outputs.get(&id) {
-            Some(o) => self.config.renderer_for(&o.screen.name),
+            Some(o) => self.config.renderer_for(o.screen.settings_key()),
             None => self.config.renderer,
         }
+    }
+
+    fn gpu_preference(&self) -> &GpuPreference {
+        &self.config.gpu
+    }
+
+    fn gpu_changed(&mut self, id: ScreenId, gpu: ScreenGpu) {
+        let (gpu, problem) = match gpu {
+            ScreenGpu::Unused => (None, None),
+            ScreenGpu::Used(gpu) => (Some(gpu), None),
+            ScreenGpu::Unavailable(reason) => (None, Some(reason)),
+        };
+        if let Some(output) = self.outputs.get_mut(&id) {
+            output.gpu_problem.clone_from(&problem);
+        }
+        self.live.gpu(id, gpu, problem);
     }
 
     fn shows_shader(&self, id: ScreenId) -> bool {
@@ -514,21 +642,17 @@ impl Host for Daemon {
             .is_some_and(|v| v.shader_cells().is_some())
     }
 
-    fn shader_failed(&mut self, id: ScreenId, message: &str) {
-        let Some(view) = self.view_mut(id) else {
+    fn wallpaper_failed(&mut self, id: ScreenId, message: &str) {
+        let Some(view) = self
+            .outputs
+            .get_mut(&id)
+            .and_then(|output| output.view.as_mut())
+        else {
             return;
         };
-        let selection = view.settings.wallpaper.clone();
-        let name = view.wallpaper.name.clone();
         view.fail(message);
-        let status = view.status();
-        self.live.wallpaper(id, status);
-        self.notices.once(
-            &selection,
-            "failed",
-            format!("asciimural can't show {name}"),
-            message.to_owned(),
-        );
+        self.live.wallpaper(id, view.status());
+        self.notices.failure(view);
     }
 
     fn adapters(&mut self, adapters: Adapters) {
@@ -561,6 +685,13 @@ impl Host for Daemon {
         }
     }
 
+    fn desktop_error(&mut self, message: Option<&str>) {
+        if let Some(message) = message {
+            log::warn!("{message}");
+        }
+        self.live.desktop_error(message);
+    }
+
     fn screen(&mut self, screen: &Screen) {
         let rate = self.live.screen(screen);
         let output = self.outputs.entry(screen.id).or_insert_with(|| Output {
@@ -573,6 +704,7 @@ impl Host for Daemon {
             idle: false,
             heavy: None,
             renderer: None,
+            gpu_problem: None,
         });
         output.screen.clone_from(screen);
         if let Some(v) = output.view.as_mut() {
@@ -603,6 +735,9 @@ impl Host for Daemon {
     }
 
     fn pointer(&mut self, id: ScreenId, event: PointerEvent, now: Instant) {
+        if self.suspended {
+            return;
+        }
         let t = self.seconds(now);
         if let Some(v) = self.view_mut(id) {
             v.pointer(event, t);
@@ -610,7 +745,8 @@ impl Host for Daemon {
     }
 
     fn wants_keyboard(&self, id: ScreenId) -> bool {
-        self.config.mouse != MouseMode::Off
+        !cfg!(windows)
+            && self.mouse_mode() != MouseMode::Off
             && self
                 .outputs
                 .get(&id)
@@ -632,23 +768,23 @@ impl Host for Daemon {
         let t = self.seconds(now);
         let limit = self.config.fps_limit(self.on_battery);
         let output = self.outputs.get_mut(&id)?;
-        let paused =
-            self.paused || (self.config.playback.pause_behind_fullscreen && output.covered);
+        let paused = self.suspended
+            || self.paused
+            || (self.config.playback.pause_behind_fullscreen && output.covered);
         let next = output
             .view
             .as_ref()?
             .next_frame(self.start, now, t, limit, paused);
-        if next.is_none() && !output.idle {
-            // Nothing draws until something changes: a later window must
-            // not span the gap, and the CPU it took is in the past.
-            output.idle = true;
-            output.meter.interrupt();
-            self.live.idle(id);
+        if next.is_none() {
+            output.mark_idle(&self.live);
         }
         next
     }
 
     fn frame(&mut self, id: ScreenId, now: Instant) -> Option<Frame<'_>> {
+        if self.suspended {
+            return None;
+        }
         let t = self.seconds(now);
         Some(self.view_mut(id)?.frame(now, t))
     }
@@ -659,7 +795,16 @@ impl Host for Daemon {
             if let Some(view) = &mut output.view
                 && view.take_wallpaper_changed()
             {
-                self.live.wallpaper(id, view.status());
+                let status = view.status();
+                let (failed, warned) = (status.error, status.warning.is_some());
+                // Publish first so the app has the reason if the user opens
+                // Screens from a warning. A prepared view alone isn't playback.
+                self.live.wallpaper(id, status);
+                if failed {
+                    self.notices.failure(view);
+                } else if warned {
+                    self.notices.reload_rejected(view);
+                }
             }
             output.idle = false;
             if drawn.presented {
@@ -684,6 +829,8 @@ impl Host for Daemon {
     }
 }
 
+#[cfg(test)]
+mod edit_tests;
 #[cfg(test)]
 mod ipc_tests;
 #[cfg(test)]

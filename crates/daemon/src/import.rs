@@ -4,6 +4,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use asciimural_core::config::GpuPreference;
+
 use crate::settings::{MAX_LIBRARY_ENTRIES, library_paths, read_disk, read_wallpaper};
 
 pub struct Import {
@@ -14,7 +16,8 @@ pub struct Import {
 
 /// Validate the exact bytes that will be installed, then publish the whole
 /// file at once. A concurrent import must never replace another wallpaper.
-pub fn import(path: &Path, dir: &Path) -> Result<Import, String> {
+/// `gpu` is the setting the wallpaper will play with.
+pub fn import(path: &Path, dir: &Path, gpu: &GpuPreference) -> Result<Import, String> {
     if !path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("asc"))
@@ -22,7 +25,7 @@ pub fn import(path: &Path, dir: &Path) -> Result<Import, String> {
         return Err(format!("{} isn't an .asc wallpaper", path.display()));
     }
     let (wallpaper, text) = read_wallpaper(path)?;
-    crate::budget::validate(&wallpaper).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::budget::validate(&wallpaper, gpu).map_err(|e| format!("{}: {e}", path.display()))?;
 
     // Check all names, including numbered copies even if an earlier one was deleted.
     let identical = |p: &Path| {

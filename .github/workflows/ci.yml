@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -25,7 +26,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Installs the toolchain pinned in rust-toolchain.toml, with its
       # components and the wasm32 target.
@@ -36,7 +37,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev mesa-vulkan-drivers
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Format
         run: cargo fmt --all --check
@@ -45,16 +46,34 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        # Report failures across test binaries in one run, not one per push.
+        run: cargo test --workspace --no-fail-fast
 
       - name: Require Vulkan pixel parity on Linux
         if: runner.os == 'Linux'
         env:
-          ASCIIMURAL_REQUIRE_GPU_TEST: '1'
+          ASCIIMURAL_REQUIRE_GPU_TEST: software
           WGPU_BACKEND: vulkan
         run: |
           cargo test -p asciimural-render-gpu -p asciimural-shader
-          cargo test -p asciimural --test script_goldens
+          cargo test -p asciimural --test script_goldens -- --nocapture
+          cargo test -p asciimural --test authoring over_budget -- --nocapture
+          cargo test -p asciimural-platform software_adapter -- --nocapture
+
+      # Hosted runners have no GPU: this is WARP, not hardware evidence.
+      - name: Require DirectX 12 software pixel parity on Windows
+        if: runner.os == 'Windows'
+        env:
+          ASCIIMURAL_REQUIRE_GPU_TEST: software
+          WGPU_BACKEND: dx12
+        # PowerShell would only report the last command's failure.
+        shell: bash
+        run: |
+          cargo test -p asciimural-render-gpu software -- --nocapture
+          cargo test -p asciimural-shader -- --nocapture
+          cargo test -p asciimural --test script_goldens -- --nocapture
+          cargo test -p asciimural --test authoring over_budget -- --nocapture
+          cargo test -p asciimural-platform software_adapter -- --nocapture
 
       - name: Check shader gallery on lavapipe
         if: runner.os == 'Linux'
@@ -80,3 +99,148 @@ jobs:
           cargo run --locked -p asciimural -- build examples/scripts/planet --out target/ci-planet.asc
           cargo run --locked -p asciimural -- render target/ci-fire.asc --out target/ci-fire.png --size 640x360
           cargo run --locked -p asciimural -- render target/ci-planet.asc --out target/ci-planet.png --size 640x360
+
+  windows-installer:
+    name: Windows installer smoke test
+    needs: check
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: rustup toolchain install
+      - name: Check out the original per-user installer and payload (#47)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: aa21a85b297b3a69895e44390f54d0affc95923e
+          path: legacy47
+          persist-credentials: false
+      - name: Build the original installation for the migration test
+        working-directory: legacy47
+        run: cargo build --locked --release -p asciimural
+      - name: Test the portable packaging script
+        shell: pwsh
+        run: ./dist/tests/windows-package.ps1
+      - name: Build installer payload
+        run: cargo build --locked --release -p asciimural
+      - name: Compile with verified Inno Setup and exercise install and removal
+        shell: pwsh
+        env:
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:TESTED_SHA) { throw 'Checked-out HEAD does not match TESTED_SHA' }
+          $binary = 'target/release/asciimural.exe'
+          ./dist/windows/build-installer.ps1 $binary $env:TESTED_SHA artifacts
+          ./dist/windows/package.ps1 $binary $env:TESTED_SHA artifacts
+          $setup = "artifacts/asciimural-windows-x86_64-$env:TESTED_SHA-setup.exe"
+          $legacy = 'aa21a85b297b3a69895e44390f54d0affc95923e'
+          ./legacy47/dist/windows/build-installer.ps1 legacy47/$binary $legacy test-only
+          ./dist/windows/build-installer.ps1 $binary $env:TESTED_SHA test-only -TestFailures
+          ./dist/tests/windows-installer.ps1 $setup $binary $env:TESTED_SHA -DisposableAccount `
+            -LegacySetup "test-only/asciimural-windows-x86_64-$legacy-setup.exe" `
+            -FaultSetup test-only/upgrade-faults.exe
+
+      - name: Verify the Windows test package and run its extracted executable
+        shell: pwsh
+        env:
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          $binary = 'target/release/asciimural.exe'
+          $setup = "artifacts/asciimural-windows-x86_64-$env:TESTED_SHA-setup.exe"
+          $zip = "artifacts/asciimural-windows-x86_64-$env:TESTED_SHA.zip"
+          if (!(Test-Path -LiteralPath $setup)) { throw 'Missing setup.exe in artifacts' }
+          Push-Location artifacts
+          try {
+            foreach ($line in Get-Content SHA256SUMS) {
+              $recorded, $file = $line -split '  ', 2
+              $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -ne $recorded) { throw "Checksum mismatch for $file" }
+            }
+          } finally { Pop-Location }
+          Expand-Archive -LiteralPath $zip -DestinationPath extracted
+          $package = "extracted/asciimural-windows-x86_64-$env:TESTED_SHA"
+          $layout = (Get-ChildItem -LiteralPath extracted -Recurse -Force |
+            ForEach-Object { [IO.Path]::GetRelativePath('extracted', $_.FullName) -replace '\\', '/' } |
+            Sort-Object) -join ','
+          $wanted = ('', '/Inter-OFL.txt', '/JetBrainsMono-OFL.txt', '/LICENSE', '/REVISION', '/asciimural.exe', '/portable.flag' |
+            ForEach-Object { "asciimural-windows-x86_64-$env:TESTED_SHA$_" } | Sort-Object) -join ','
+          if ($layout -cne $wanted) { throw "Unexpected ZIP layout: $layout" }
+          # Both packages were built from this one locked $binary; the setup
+          # EXE's payload is checked against it too, in windows-installer.ps1.
+          $expected = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash
+          if ((Get-FileHash -LiteralPath "$package/asciimural.exe").Hash -ne $expected) {
+            throw 'Portable ZIP executable does not match the locked build'
+          }
+          if (!(Test-Path "$package/portable.flag")) { throw 'Portable ZIP missing portable.flag' }
+          if ((Get-Content "$package/REVISION") -cne $env:TESTED_SHA) { throw 'Wrong revision in ZIP' }
+          foreach ($notice in 'LICENSE', 'Inter-OFL.txt', 'JetBrainsMono-OFL.txt') {
+            if (!(Test-Path "$package/$notice")) { throw "Missing $notice in ZIP" }
+          }
+          & "$package/asciimural.exe" --version
+          if ($LASTEXITCODE) { throw 'Extracted portable executable failed' }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asciimural-windows-x86_64-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/*-setup.exe
+            artifacts/*.zip
+            artifacts/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  unix-artifacts:
+    name: Test package (${{ matrix.platform }})
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+          - os: macos-26-intel
+            platform: macos-x86_64
+          - os: macos-26
+            platform: macos-aarch64
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: rustup toolchain install
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+      - name: Test packaging interface
+        run: python3 dist/tests/test_unix_package.py
+      - name: Build and package tested revision
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          cargo build --locked --release -p asciimural
+          dist/unix/package.sh target/release/asciimural "$PLATFORM" "$TESTED_SHA" artifacts
+      - name: Verify package and run extracted executable
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          (cd artifacts && shasum -a 256 -c SHA256SUMS)
+          mkdir extracted
+          tar -xzf "artifacts/asciimural-$PLATFORM-$TESTED_SHA.tar.gz" -C extracted
+          package="extracted/asciimural-$PLATFORM-$TESTED_SHA"
+          test -x "$package/asciimural"
+          cmp target/release/asciimural "$package/asciimural"
+          test "$(cat "$package/REVISION")" = "$TESTED_SHA"
+          "$package/asciimural" --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asciimural-${{ matrix.platform }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/*.tar.gz
+            artifacts/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0

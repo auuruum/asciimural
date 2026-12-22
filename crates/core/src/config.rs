@@ -61,6 +61,48 @@ impl fmt::Display for RendererMode {
     }
 }
 
+/// Which GPU draws when a renderer uses one, independently of
+/// [`RendererMode`], which says whether one may be used (ADR 0032).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GpuPreference {
+    /// Any GPU that works, low-power ones first.
+    #[default]
+    Auto,
+    /// Never a discrete GPU while the computer has an integrated one.
+    PowerSaving,
+    /// Never an integrated GPU while the computer has a discrete one.
+    HighPerformance,
+    /// Only the GPU with this name.
+    Named(String),
+}
+
+impl FromStr for GpuPreference {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "" => Err("`gpu` is empty (expected auto, power-saving, \
+                       high-performance or the name of a GPU)"
+                .into()),
+            "auto" => Ok(GpuPreference::Auto),
+            "power-saving" => Ok(GpuPreference::PowerSaving),
+            "high-performance" => Ok(GpuPreference::HighPerformance),
+            name => Ok(GpuPreference::Named(name.to_owned())),
+        }
+    }
+}
+
+impl fmt::Display for GpuPreference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            GpuPreference::Auto => "auto",
+            GpuPreference::PowerSaving => "power-saving",
+            GpuPreference::HighPerformance => "high-performance",
+            GpuPreference::Named(name) => name,
+        })
+    }
+}
+
 /// How the wallpaper reacts to the mouse.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MouseMode {
@@ -216,6 +258,8 @@ impl Default for SystemConfig {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
     pub renderer: RendererMode,
+    /// The GPU for every screen whose renderer uses one.
+    pub gpu: GpuPreference,
     pub playback: Playback,
     pub mouse: MouseMode,
     pub keyboard: KeyboardConfig,
@@ -260,6 +304,11 @@ impl Config {
                 .string("renderer", v)?
                 .parse()
                 .map_err(|e| p.err("renderer", e))?;
+        }
+
+        if let Some(v) = table.remove("gpu") {
+            let s = p.string("gpu", v)?;
+            config.gpu = s.parse().map_err(|e| p.err("gpu", e))?;
         }
 
         if let Some(v) = table.remove("playback") {
@@ -620,6 +669,33 @@ mod tests {
     #[test]
     fn empty_file_is_the_default() {
         assert_eq!(parse(""), Config::default());
+    }
+
+    #[test]
+    fn the_gpu_preference_is_independent_of_the_renderer() {
+        for (text, gpu) in [
+            ("", GpuPreference::Auto),
+            ("gpu = 'auto'", GpuPreference::Auto),
+            ("gpu = 'power-saving'", GpuPreference::PowerSaving),
+            ("gpu = 'high-performance'", GpuPreference::HighPerformance),
+            (
+                "gpu = ' Radeon RX 6600 '",
+                GpuPreference::Named("Radeon RX 6600".into()),
+            ),
+        ] {
+            for renderer in ["auto", "gpu", "cpu"] {
+                let c = parse(&format!("renderer = '{renderer}'\n{text}"));
+                assert_eq!(c.gpu, gpu);
+                assert_eq!(c.renderer.to_string(), renderer);
+            }
+            // What the app writes means the same when it is read back.
+            assert_eq!(gpu.to_string().parse(), Ok(gpu));
+        }
+        for setting in ["''", "'  '", "true", "1"] {
+            let error = Config::parse(&format!("\ngpu = {setting}")).unwrap_err();
+            assert_eq!(error.line, Some(2));
+            assert!(error.to_string().contains("gpu"), "{error}");
+        }
     }
 
     #[test]

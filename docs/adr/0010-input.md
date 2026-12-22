@@ -20,6 +20,8 @@ see what the user types into other apps.
   - the bare desktop has focus (clicked, and no app focused since)
 - Keys typed in other apps are never read. Where desktop focus can't be
   detected (macOS, GNOME), keyboard input is unavailable, and the docs say so.
+  The initial Windows backend does not acquire wallpaper keyboard input at
+  all. Its manager explains this without editing saved permissions.
 
 ## Consequences
 

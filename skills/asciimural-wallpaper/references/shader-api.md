@@ -231,6 +231,8 @@ The user picks with `renderer` (globally or per screen):
 - `cpu`: software adapter (lavapipe on Linux, WARP on Windows). macOS has
   no software adapter, so shaders need the GPU there.
 
+Which GPU is the separate [`gpu`](config.md#gpu) setting.
+
 Results on different GPUs and the software adapter can differ by rounding.
 Don't rely on exact float equality (`==` on computed floats, or
 `hash` of a computed float); compare with tolerances and hash integers.

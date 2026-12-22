@@ -6,6 +6,10 @@
 # cpu: never use it.
 renderer = "auto"
 
+# Which GPU, when one is used: auto (low-power first), power-saving,
+# high-performance, or a GPU's name.
+gpu = "auto"
+
 [playback]
 # Stop drawing a screen while a fullscreen app covers it.
 pause_behind_fullscreen = true

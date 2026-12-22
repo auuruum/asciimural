@@ -1,6 +1,6 @@
 # 18. Git workflow
 
-- Status: accepted
+- Status: superseded by [0026](0026-milestone-integration.md)
 - Date: 2026-12-09
 
 ## Context

@@ -7,6 +7,8 @@ use egui::{
     Align2, Color32, Frame, Key, Margin, Modifiers, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2,
 };
 
+use asciimural_platform::cli_path::State as TerminalState;
+
 use crate::preview::{Clock, Previews};
 use crate::remote::{Command, Entry, Link, Remote};
 use crate::theme::{self, Weight};
@@ -30,6 +32,9 @@ pub enum Filter {
     Shader,
 }
 
+pub(crate) const WINDOWS_KEYBOARD_HINT: &str =
+    "Windows never sends keys to wallpapers. Saved permissions are kept.";
+
 pub struct App {
     pub remote: Remote,
     pub previews: Previews,
@@ -41,25 +46,61 @@ pub struct App {
     pub filter: Filter,
     /// The selected screen on the Screens tab (its name).
     pub screen: Option<String>,
-    /// Whether the daemon starts at login, as last read.
+    /// Whether this copy is registered at login, as last read. A Windows
+    /// approval block is explained separately in the row hint.
     pub autostart: bool,
-    /// Whether this platform can start it at login yet.
+    /// Whether login startup can currently be changed safely.
     pub autostart_supported: bool,
+    /// Show the Windows-specific input controls (also set by fixed-state tests).
+    pub windows_input: bool,
     pub autostart_hint: Option<&'static str>,
+    /// A native login read/write failure, independent of daemon/config errors.
+    pub autostart_error: Option<String>,
+    /// Keep a failed mutation visible until the user retries successfully.
+    pub autostart_change_error: Option<String>,
+    #[cfg(windows)]
+    login_checked: Option<std::time::Instant>,
+    /// The terminal command switch: on when asciimural set it up for this
+    /// profile (`docs/cli-path.md`).
+    pub terminal: bool,
+    /// Whether turning the terminal command switch is safe now.
+    pub terminal_changeable: bool,
+    /// What the switch does or why it can't, as last read.
+    pub terminal_hint: String,
+    /// A native read failure, independent of daemon/config errors.
+    pub terminal_error: Option<String>,
+    /// A failed change, kept until the user retries successfully.
+    pub terminal_change_error: Option<String>,
+    terminal_checked: Option<std::time::Instant>,
+    /// A read in progress. Scanning PATH can be slow (network folders), so
+    /// Settings never waits for it.
+    terminal_reading: Option<std::sync::mpsc::Receiver<Result<TerminalState, String>>>,
     /// The settings file, as shown in Settings.
     pub config_path: String,
+    pub(crate) diagnostics: settings::Diagnostics,
     /// Result of the last file drop.
     pub import_note: Option<Result<String, String>>,
     importing: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
     /// Files dropped while an import runs; they're imported next.
     dropped: Vec<std::path::PathBuf>,
+    /// The names of the GPUs the app's window found when it opened, for the
+    /// GPU setting. Looking again could wake a sleeping one.
+    pub gpus: Vec<String>,
+    /// The GPU setting shows its choices.
+    pub(crate) gpu_open: bool,
     /// The accent this frame.
     pub accent: Color32,
 }
 
 impl App {
     pub fn new(remote: Remote, clock: Clock) -> App {
-        App {
+        let profile = remote.profile.as_ref();
+        let installed = profile.is_some_and(|p| !p.portable());
+        let config_path = profile
+            .map(|p| home_relative(p.config()))
+            .unwrap_or_default();
+        let diagnostics = settings::Diagnostics::new(profile.cloned());
+        let mut app = App {
             remote,
             previews: Previews::new(clock),
             tab: Tab::Library,
@@ -67,17 +108,169 @@ impl App {
             selected: None,
             filter: Filter::All,
             screen: None,
-            autostart: crate::autostart::enabled(),
-            autostart_supported: crate::autostart::supported(),
-            autostart_hint: crate::autostart::hint(),
-            config_path: asciimural_daemon::default_config_path()
-                .map(|p| home_relative(&p))
-                .unwrap_or_default(),
+            autostart: installed && crate::autostart::enabled(),
+            autostart_supported: installed && crate::autostart::supported(),
+            windows_input: cfg!(windows),
+            autostart_hint: if installed {
+                crate::autostart::hint()
+            } else {
+                Some("Start at login isn't available in portable mode.")
+            },
+            autostart_error: None,
+            autostart_change_error: None,
+            #[cfg(windows)]
+            login_checked: None,
+            terminal: false,
+            terminal_changeable: false,
+            terminal_hint: String::new(),
+            terminal_error: None,
+            terminal_change_error: None,
+            terminal_checked: None,
+            terminal_reading: None,
+            config_path,
+            diagnostics,
             import_note: None,
             importing: None,
             dropped: Vec::new(),
+            gpus: Vec::new(),
+            gpu_open: false,
             accent: theme::FALLBACK_ACCENT,
+        };
+        // The real state is read when Settings opens, not at launch.
+        app.apply_terminal_state(Ok(TerminalState::Off(
+            "Turning this on lets terminals run asciimural from any folder.".into(),
+        )));
+        #[cfg(windows)]
+        app.refresh_login();
+        app
+    }
+
+    /// Give an offscreen app a scratch profile for read-only diagnostics,
+    /// without connecting its otherwise fixed daemon state to a live profile.
+    pub fn with_diagnostics_profile(mut self, profile: asciimural_ipc::Profile) -> Self {
+        self.diagnostics = settings::Diagnostics::new(Some(profile));
+        self
+    }
+
+    /// Apply a system login observation. Also used with fixed daemon state in
+    /// offscreen tests; it never reads or changes a native startup entry.
+    pub fn apply_login_state(&mut self, state: Result<asciimural_platform::login::State, String>) {
+        use asciimural_platform::login::State;
+        self.autostart_error = None;
+        self.autostart = matches!(&state, Ok(State::On | State::Blocked));
+        self.autostart_supported = matches!(&state, Ok(State::Off | State::On | State::Blocked));
+        self.autostart_hint = match state {
+            Ok(State::Off | State::On) => None,
+            Ok(State::Portable) => Some("Start at login isn't available in portable mode."),
+            Ok(State::Foreign) => Some(
+                "Another copy or a stale entry owns Start at login. Disable it from that copy or inspect the Windows Run entry.",
+            ),
+            Ok(State::Blocked) => Some(
+                "Registered, but Windows disabled startup. Enable asciimural in Windows Settings → Apps → Startup.",
+            ),
+            Err(error) => {
+                self.autostart_error = Some(error);
+                Some("Start at login couldn't be read. Check permissions and try again.")
+            }
+        };
+    }
+
+    /// Apply a terminal command observation. Also used with fixed daemon
+    /// state in offscreen tests; it never reads or changes the system.
+    pub fn apply_terminal_state(&mut self, state: Result<TerminalState, String>) {
+        self.terminal_error = None;
+        match state {
+            Ok(state) => {
+                self.terminal = state.owned();
+                self.terminal_changeable = state.changeable();
+                self.terminal_hint = state.hint();
+            }
+            Err(error) => {
+                self.terminal = false;
+                self.terminal_changeable = false;
+                self.terminal_hint =
+                    "The terminal command couldn't be read. Check permissions and try again."
+                        .into();
+                self.terminal_error = Some(error);
+            }
         }
+    }
+
+    /// Read the terminal command off the UI thread, at most once a second,
+    /// while Settings is visible.
+    fn poll_terminal(&mut self, ctx: &egui::Context) {
+        // Fixed-state/offscreen apps never look at the user's setup.
+        if self.remote.profile.is_none() {
+            return;
+        }
+        if let Some(reading) = &self.terminal_reading {
+            match reading.try_recv() {
+                Ok(state) => {
+                    self.terminal_reading = None;
+                    self.apply_terminal_state(state);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.terminal_reading = None,
+            }
+        }
+        let second = std::time::Duration::from_secs(1);
+        if self
+            .terminal_checked
+            .is_none_or(|last| last.elapsed() >= second)
+        {
+            self.terminal_checked = Some(std::time::Instant::now());
+            let system = self
+                .remote
+                .profile
+                .as_ref()
+                .map_or_else(|| Err(std::io::Error::other("no profile")), terminal);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let state = system
+                    .and_then(|system| system.state())
+                    .map_err(|e| format!("Can't read the terminal command: {e}"));
+                let _ = tx.send(state);
+                ctx.request_repaint();
+            });
+            self.terminal_reading = Some(rx);
+        }
+        ctx.request_repaint_after(second);
+    }
+
+    /// Turn the terminal command on or off for this profile, at the user's
+    /// request, and show the result at once.
+    pub(crate) fn set_terminal(&mut self, on: bool) {
+        let Some(profile) = &self.remote.profile else {
+            return;
+        };
+        let system = terminal(profile);
+        let result = system
+            .as_ref()
+            .map_err(|e| e.to_string())
+            .and_then(|system| {
+                let result = system.set(on).map_err(|e| e.to_string());
+                let state = system
+                    .state()
+                    .map_err(|e| format!("Can't read the terminal command: {e}"));
+                self.terminal_reading = None;
+                self.terminal_checked = Some(std::time::Instant::now());
+                self.apply_terminal_state(state);
+                result
+            });
+        self.terminal_change_error = result
+            .err()
+            .map(|e| format!("Can't change the terminal command: {e}"));
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn refresh_login(&mut self) {
+        // Fixed-state/offscreen apps must never query the user's registry.
+        let Some(profile) = &self.remote.profile else {
+            return;
+        };
+        self.apply_login_state(crate::autostart::state(profile.portable()));
+        self.login_checked = Some(std::time::Instant::now());
     }
 
     /// The preview entry a `wallpaper` setting selects.
@@ -85,9 +278,13 @@ impl App {
         self.remote.entry(spec)
     }
 
-    /// The first screen, which counts as the primary one.
+    /// A primary change can arrive via screen events in any order.
     pub fn primary(&self) -> Option<&ScreenStatus> {
-        self.remote.status.screens.first()
+        let screens = &self.remote.status.screens;
+        screens
+            .iter()
+            .find(|s| s.primary)
+            .or_else(|| screens.first())
     }
 
     pub fn screen_named(&self, name: &str) -> Option<&ScreenStatus> {
@@ -97,7 +294,7 @@ impl App {
     /// Follow the assignment, not the last presented frame. While this app
     /// is fullscreen, the desktop behind it may never get another frame.
     pub fn showing(&self, screen: &ScreenStatus) -> String {
-        self.remote.config.screen(&screen.name).wallpaper
+        self.remote.look(screen).wallpaper
     }
 
     /// Names of the screens assigned `spec`.
@@ -156,7 +353,7 @@ impl App {
             .as_ref()
             .is_none_or(|n| !screens.iter().any(|s| &s.name == n))
         {
-            self.screen = screens.first().map(|s| s.name.clone());
+            self.screen = self.primary().map(|s| s.name.clone());
         }
     }
 
@@ -266,14 +463,16 @@ impl App {
             return;
         }
         let dropped = std::mem::take(&mut self.dropped);
+        let Some(profile) = self.remote.profile.clone() else {
+            return;
+        };
+        let gpu = self.remote.config.gpu.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ui.ctx().clone();
         let worker = std::thread::Builder::new()
             .name("import".into())
             .spawn(move || {
-                let result = asciimural_daemon::library_dir()
-                    .map_err(|e| e.to_string())
-                    .and_then(|dir| crate::remote::import(&dropped, &dir));
+                let result = crate::remote::import(&dropped, profile.library(), &gpu);
                 let _ = tx.send(result);
                 ctx.request_repaint();
             });
@@ -291,10 +490,31 @@ impl App {
     pub fn show(&mut self, ui: &mut Ui) {
         self.remote.poll();
         self.settle();
+        self.previews.prefer(&self.remote.config.gpu);
         self.accent = self.accent_now();
         theme::set_accent(ui.ctx(), self.accent);
-        self.shortcuts(ui);
-        self.drops(ui);
+        if !self.diagnostics.export_open() {
+            self.shortcuts(ui);
+            self.drops(ui);
+        }
+        if self.tab == Tab::Settings {
+            self.poll_terminal(ui.ctx());
+        } else {
+            self.terminal_checked = None;
+        }
+        #[cfg(windows)]
+        if self.tab == Tab::Settings {
+            if self
+                .login_checked
+                .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(1))
+            {
+                self.refresh_login();
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
+        } else {
+            self.login_checked = None;
+        }
 
         egui::Panel::top("header")
             .exact_size(56.0)
@@ -315,6 +535,18 @@ impl App {
                     r.top() + 0.5,
                     egui::Stroke::new(1.0, theme::HAIRLINE),
                 );
+                let connection_error = match &self.remote.link {
+                    Link::Down(reason) if !self.remote.link.can_start() => Some(reason),
+                    _ => None,
+                };
+                if let Some(error) = self.remote.start_failure.as_ref().or(connection_error) {
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(32.0);
+                        ui.label(egui::RichText::new(error).color(theme::ERROR));
+                        ui.add_space(32.0);
+                    });
+                }
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     if self.customize.is_some() {
                         customize::show(self, ui);
@@ -396,7 +628,7 @@ impl App {
         let (label, enabled) = match &self.remote.link {
             Link::Up if self.remote.status.paused => ("Resume", true),
             Link::Up => ("Pause", true),
-            Link::Down(_) => ("Start", true),
+            Link::Down(_) => ("Start", self.remote.link.can_start()),
             Link::Connecting => ("Start", false),
         };
         if widgets::button(ui, label, ButtonKind::Small, 34.0, 0.0, enabled).clicked() {
@@ -413,7 +645,7 @@ impl App {
             Link::Up if n == 1 => "running on 1 screen".to_owned(),
             Link::Up => format!("running on {n} screens"),
             Link::Connecting => "connecting".to_owned(),
-            Link::Down(_) => "not running".to_owned(),
+            Link::Down(_) => self.remote.link.label().to_owned(),
         };
         let font = theme::inter(13.0, Weight::Regular);
         let text = widgets::galley(ui, &status, font.clone(), theme::TEXT_2, 0.0);
@@ -467,6 +699,20 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
+        if let Some(token) = self.remote.activation_token.take() {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+                if let (Ok(display), Ok(window)) = (_frame.display_handle(), _frame.window_handle())
+                    && let Err(e) =
+                        asciimural_platform::manager::activate_wayland(display, window, &token)
+                {
+                    log::warn!("can't activate the manager: {e}");
+                }
+            }
+            #[cfg(not(all(unix, not(target_os = "macos"))))]
+            let _ = token; // Viewport restore/focus is native on Windows/macOS.
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -510,6 +756,17 @@ pub fn describe(w: &Wallpaper) -> String {
         parts.push(format!("{} fps", fps.round()));
     }
     parts.join(" · ")
+}
+
+/// This copy's terminal command setup (`docs/cli-path.md`).
+fn terminal(
+    profile: &asciimural_ipc::Profile,
+) -> std::io::Result<asciimural_platform::cli_path::System> {
+    Ok(asciimural_platform::cli_path::System::new(
+        &std::env::current_exe()?,
+        profile.portable(),
+        profile.cli_path_record().map(std::path::Path::to_path_buf),
+    ))
 }
 
 /// `~/.config/asciimural/config.toml` rather than the full path.
