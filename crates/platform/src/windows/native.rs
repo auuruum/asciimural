@@ -682,15 +682,21 @@ impl Painter {
             self.graphics.close(id);
             out.path = Path::Waiting(api);
         }
+        // A new screen draws to its first window before this event arrives.
+        // Don't draw the same picture twice.
+        let known =
+            out.attachment == Some(attachment) && out.window.is_some_and(|w| w.kind == Kind::Gdi);
         out.release_window(self.pump.as_ref());
         out.attachment = Some(attachment);
         out.window = Some(window);
-        out.repaint = true;
+        out.repaint |= !known;
         out.retry_at = None;
         match out.path {
             Path::Cpu if window.kind == Kind::Gdi => {
                 self.renderer_changed(id, out, host, Some(ActiveRenderer::Cpu));
-                host.redraw(id);
+                if !known {
+                    host.redraw(id);
+                }
                 Ok(())
             }
             Path::Waiting(api) if window.kind == api.window() => {

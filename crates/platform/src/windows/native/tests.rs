@@ -647,6 +647,43 @@ fn identical_cpu_frames_do_not_submit_again() {
 }
 
 #[test]
+fn a_screen_drawn_before_its_first_window_is_announced_is_not_drawn_again() {
+    let mut host = still();
+    let (send, events) = mpsc::channel();
+    let (frames, receive) = mpsc::channel();
+    send.send(Event::Ready(Pump {
+        frames,
+        requests: mpsc::channel().0,
+        wake: Box::new(|| true),
+    }))
+    .unwrap();
+    let mut outputs = Outputs::default();
+    let (scanned, scan) = mpsc::channel();
+    outputs
+        .sync(
+            vec![display("a", 0, 8, 96)],
+            &scanned,
+            |_| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    let shell = std::thread::spawn(move || {
+        let frame = || receive.recv_timeout(Duration::from_millis(500));
+        send.send(scan.recv().unwrap()).unwrap();
+        let first = frame().unwrap().unwrap();
+        let restored = scan.recv().unwrap();
+        assert!(matches!(restored, Event::Restored(..)));
+        send.send(restored).unwrap();
+        send.send(Event::Returned(first, true)).unwrap();
+        assert!(frame().is_err(), "the same picture again");
+        send.send(Event::Wake).unwrap();
+    });
+    serve(&mut host, events);
+    shell.join().unwrap();
+    assert_eq!(host.shown, 1);
+}
+
+#[test]
 fn one_failed_monitor_does_not_block_a_retained_screen_on_resume() {
     let (send, events) = mpsc::channel();
     let mut outputs = Outputs::default();
