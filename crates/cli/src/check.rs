@@ -5,9 +5,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use asciimural_core::config::GpuPreference;
 use asciimural_core::{Effects, Fit, Wallpaper};
 use asciimural_daemon::budget::{self, Cost, Measure};
 use asciimural_render_cpu::Still;
+use asciimural_shader::AdapterChoice;
 use serde_json::{Value, json};
 
 use crate::frames::{self, Shaders};
@@ -33,7 +35,8 @@ pub enum Outcome {
 pub struct Options {
     pub out: Option<PathBuf>,
     pub json: bool,
-    pub adapter: Adapter,
+    /// `None` follows the GPU setting; an explicit adapter ignores it.
+    pub adapter: Option<Adapter>,
     pub character_size: u8,
 }
 
@@ -115,7 +118,11 @@ fn check_into(file: &Path, opts: &Options, report: &mut Report) -> Outcome {
         report.errors.push(format!("{}: {e}", out.display()));
         return Outcome::Invalid;
     }
-    let mut shaders = Shaders::new(opts.adapter.into());
+    let (choice, gpu) = match opts.adapter {
+        Some(adapter) => (adapter.into(), GpuPreference::Auto),
+        None => (AdapterChoice::Any, saved_gpu()),
+    };
+    let mut shaders = Shaders::preferring(choice, gpu.clone());
     let center = (PNG.0 as f32 / 2.0, PNG.1 as f32 / 2.0);
     let shots = [
         ("t0", 0.0, None, None, "the first frame, no mouse"),
@@ -169,7 +176,8 @@ fn check_into(file: &Path, opts: &Options, report: &mut Report) -> Outcome {
     }
 
     // Cost.
-    match budget::measure(&wallpaper, MEASURE_FRAMES) {
+    let hardware = (choice != AdapterChoice::Software).then_some(&gpu);
+    match budget::measure(&wallpaper, MEASURE_FRAMES, hardware) {
         Ok(cost) => {
             let ok = cost.ok();
             report.cost = Some(cost);
@@ -179,6 +187,14 @@ fn check_into(file: &Path, opts: &Options, report: &mut Report) -> Outcome {
             report.errors.push(format!("measuring: {e}"));
             Outcome::Invalid
         }
+    }
+}
+
+/// The GPU setting of this profile.
+fn saved_gpu() -> GpuPreference {
+    match asciimural_ipc::Profile::current() {
+        Ok(profile) => asciimural_daemon::saved_gpu(profile.config()),
+        Err(_) => GpuPreference::Auto,
     }
 }
 

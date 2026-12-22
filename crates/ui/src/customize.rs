@@ -147,7 +147,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             wallpaper: state.spec.clone(),
             ..app.remote.config.default_screen.clone()
         };
-        state.keyboard = false;
+        if !app.windows_input {
+            state.keyboard = false;
+        }
         state.params = entry
             .shader
             .iter()
@@ -158,7 +160,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         app.remote.send(Command::Edit(Edit::Customize {
             screen: name,
             look: state.look.clone(),
-            keyboard: state.keyboard,
+            keyboard: (!app.windows_input).then_some(state.keyboard),
             params: entry
                 .shader
                 .iter()
@@ -480,21 +482,24 @@ fn controls(
         }
     }
     let reads_keys = entry.wallpaper.meta.input.contains(&Input::Keyboard);
-    let hint = if !reads_keys {
+    let hint = if app.windows_input {
+        crate::app::WINDOWS_KEYBOARD_HINT
+    } else if !reads_keys {
         "This wallpaper doesn't read keys"
     } else if app.remote.config.keyboard.enabled {
         "Only while the desktop itself is focused"
     } else {
         "Also turn on keyboard input in Settings. Only while the desktop itself is focused"
     };
-    let on = state.keyboard && reads_keys;
+    let keys_available = !app.windows_input && reads_keys;
+    let on = state.keyboard && keys_available;
     if widgets::switch_row(
         ui,
         "Keyboard input",
         hint,
         on,
         accent,
-        reads_keys,
+        keys_available,
         widgets::ROW_CUSTOMIZE,
     )
     .clicked()

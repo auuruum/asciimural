@@ -17,13 +17,19 @@ script and shader wallpapers, with GPU rendering and a CPU fallback. The app and
 |---|---|---|
 | Hyprland, sway, niri, KDE Plasma (Wayland), COSMIC | 1 | works on Hyprland; others built, waiting for tests |
 | X11 (EWMH window managers) | 1 | planned after the first version |
-| Windows 10 (1809+) and 11 | 1 | planned after the first version |
+| Windows 10 (1809+) and 11 | 1 | [experimental static CPU desktop](docs/platforms.md#static-cpu-desktop-check-22), primary display; native verification pending |
 | macOS 13+ | 1 | planned after the first version |
 | GNOME 45+ | 2 | planned after the first version |
 
 Tier 1: live animation and mouse effects. Tier 2: a static or slowly updated
 image, because GNOME offers no way to draw a live wallpaper. Details and test
 checklists: [`docs/platforms.md`](docs/platforms.md).
+
+## Test artifacts
+
+Unsigned Linux and macOS test archives are available from successful CI runs.
+See [`docs/test-artifacts.md`](docs/test-artifacts.md) for downloads, checksum
+verification and the distinction between packaging and desktop support.
 
 ## Build from source
 
@@ -81,10 +87,20 @@ the new copy gets a suffix such as `test-2.asc`.
 `import` doesn't change your wallpaper. Conversely, `set test.asc` displays
 the file directly without adding it to the library.
 
-The app can start the daemon for you and turn on starting at login. The daemon also
-shows a tray icon where your desktop has a tray. Closing the app leaves the
-wallpaper running. Choose **Quit asciimural** in the tray to close the app
-and stop the daemon without changing your login settings.
+On a supported desktop, opening the app connects first and starts the daemon
+once if it is absent. A clean profile starts with Fire; reopening restores your
+saved selections. Launching the same profile again activates its existing
+manager. Failed startup leaves the library usable offline, with an explicit
+Start retry; losing a running daemon never automatically respawns it.
+
+Starting at login is opt-in. The daemon also shows a tray icon where your
+desktop has a tray. Closing the app leaves the wallpaper running. Choose
+**Quit asciimural** in the tray or run `asciimural quit` from the same copy to
+close the app and stop its daemon without changing your login settings.
+
+To run `asciimural` from any folder, turn on Settings → System → Terminal
+command, or run `asciimural path add` once; `asciimural path remove` undoes
+it ([details](docs/cli-path.md)).
 
 Or, from a terminal, control the running daemon:
 
@@ -95,6 +111,7 @@ asciimural next
 asciimural pause
 asciimural resume
 asciimural status
+asciimural quit                            # this profile only
 asciimural resources --watch
 asciimural set planet                     # live shader
 ```
@@ -105,6 +122,10 @@ active renderer and measured fps (idle static wallpapers reach 0 fps). See
 [settings and the wallpaper library](docs/config.md) and the [local IPC
 protocol](docs/ipc.md). If upgrading from IPC v1 or earlier, stop the old daemon
 before starting the new one.
+
+Run `asciimural doctor` to check your profile and daemon connection without
+starting the daemon or changing anything. Use `asciimural doctor --json`
+for the [versioned diagnostics report](docs/doctor.md).
 
 You can also render a frame of a wallpaper to a picture:
 

@@ -113,6 +113,28 @@ impl Layer {
             })
     }
 
+    /// The last frame drawn with this layer: its cells, their placement and
+    /// the background. Cells outside the target are blank.
+    pub fn picture(&self) -> Option<(Grid, Placement, Rgb)> {
+        let Key {
+            placement,
+            background,
+            cols,
+            rows,
+            ..
+        } = self.key.as_ref()?;
+        let mut grid = Grid::new(
+            placement.cols.max(cols.end),
+            placement.rows.max(rows.end),
+            Cell::blank(*background, *background),
+        );
+        let width = grid.cols();
+        for (r, cells) in rows.clone().zip(self.cells.chunks_exact(cols.len().max(1))) {
+            grid.cells_mut()[r * width + cols.start..r * width + cols.end].copy_from_slice(cells);
+        }
+        Some((grid, *placement, *background))
+    }
+
     /// Bytes of video memory this layer holds.
     pub fn memory_bytes(&self) -> u64 {
         self.instances.as_ref().map_or(0, |b| b.size())
@@ -148,6 +170,8 @@ pub struct Renderer {
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// Shader wallpapers' pipelines, made on first use.
     shaders: Option<cells::Shaders>,
+    /// The device runs compute shaders, which shader wallpapers need.
+    compute: bool,
     /// The device measures GPU time.
     timestamps: bool,
     /// A hardware device without timestamps: shader frames are timed by
@@ -169,6 +193,10 @@ impl Renderer {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let limits = adapter.limits();
+        let compute = adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS);
         // Shader wallpapers report their GPU time to the budget guard.
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         // The guard measures the software adapter by CPU time instead.
@@ -264,6 +292,7 @@ impl Renderer {
             font: Font::bundled(),
             pipelines: HashMap::new(),
             shaders: None,
+            compute,
             timestamps,
             wall_timing,
             belt,

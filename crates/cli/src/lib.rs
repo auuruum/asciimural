@@ -2,8 +2,12 @@
 
 mod build;
 mod check;
+mod doctor;
 mod frames;
+#[cfg(any(windows, test))]
+mod installer;
 mod new;
+mod path;
 mod remote;
 mod resources;
 mod skill;
@@ -29,11 +33,25 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    #[command(hide = true)]
+    NativeDoctor { probe: String },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Installer {
+        #[command(subcommand)]
+        action: installer::Action,
+    },
     /// Run the wallpaper in the background (started at login).
     Daemon {
         /// Settings file to use instead of the default one.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
+        /// Internal login entry: release only a console allocated for this process.
+        #[arg(long, hide = true)]
+        login: bool,
+        /// Internal manager launch: cancel if that manager received Quit.
+        #[arg(long, hide = true)]
+        from_manager: bool,
     },
     /// Show a wallpaper, on every screen or on one.
     Set {
@@ -52,6 +70,8 @@ pub enum Command {
     Pause,
     /// Resume drawing.
     Resume,
+    /// Stop this profile's manager and daemon (login preferences are unchanged).
+    Quit,
     /// Check and copy an .asc file into the library without changing the wallpaper.
     ///
     /// Prints the library path. Reuses identical files and adds a numeric
@@ -65,6 +85,21 @@ pub enum Command {
     List,
     /// Show each screen, its wallpaper, the renderer and the fps.
     Status,
+    /// Diagnose the current profile without starting the daemon or changing anything.
+    Doctor {
+        /// Print the versioned, sanitized report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Let terminals run asciimural from any folder, or undo that.
+    ///
+    /// Without an action, shows what is set up. Only your user account is
+    /// changed, never without `add`, and `remove` undoes only what `add` did.
+    /// Portable copies never change it.
+    Path {
+        #[command(subcommand)]
+        action: Option<PathAction>,
+    },
     /// Show what asciimural costs: CPU, memory and video memory, per screen.
     Resources {
         /// Update every second, like `top`, until Ctrl+C.
@@ -88,9 +123,10 @@ pub enum Command {
         /// Check again every time the file is saved, until Ctrl+C.
         #[arg(long)]
         watch: bool,
-        /// Where the frames' shader runs: software, gpu or any.
-        #[arg(long, value_name = "ADAPTER", default_value = "any")]
-        adapter: Adapter,
+        /// Where a shader runs: software (no GPU is opened), gpu or any.
+        /// Without it, any, on the GPU chosen in the settings.
+        #[arg(long, value_name = "ADAPTER")]
+        adapter: Option<Adapter>,
         /// Font size in pixels of the frames (6–24).
         #[arg(long, default_value_t = DEFAULT_CHARACTER_SIZE, value_parser = clap::value_parser!(u8).range(6..=24))]
         character_size: u8,
@@ -146,10 +182,20 @@ pub enum Command {
         #[arg(long, value_name = "SECONDS")]
         ripple_age: Option<f32>,
         /// Where a shader runs: software (the CPU, reproducible), gpu, or
-        /// any.
+        /// any. The GPU setting doesn't apply.
         #[arg(long, value_name = "ADAPTER", default_value = "software")]
         adapter: Adapter,
     },
+}
+
+#[derive(Clone, Copy, Debug, Subcommand)]
+pub enum PathAction {
+    /// Show what is set up (the default).
+    Status,
+    /// Set it up for your user account, without administrator rights.
+    Add,
+    /// Undo what `add` changed, if it's still as asciimural left it.
+    Remove,
 }
 
 #[derive(Debug, Subcommand)]
@@ -249,9 +295,28 @@ impl FromStr for Size {
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        None => asciimural_ui::run(),
-        Some(Command::Daemon { config }) => {
-            asciimural_daemon::run(asciimural_daemon::Options { config })
+        None => {
+            asciimural_platform::process::release_manager_console();
+            asciimural_ui::run()
+        }
+        Some(Command::Daemon {
+            config,
+            login,
+            from_manager,
+        }) => {
+            if login {
+                asciimural_platform::process::release_manager_console();
+            }
+            return match asciimural_daemon::run(asciimural_daemon::Options {
+                config,
+                from_manager,
+            }) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("asciimural: {err}");
+                    ExitCode::from(asciimural_daemon::failure_exit_code(err.as_ref()))
+                }
+            };
         }
         Some(Command::Build {
             script,
@@ -288,7 +353,17 @@ pub fn main() -> ExitCode {
             wallpaper,
             screen,
             force,
-        }) => remote::run(remote::set(wallpaper, screen, force)),
+        }) => remote::run_set(wallpaper, screen, force),
+        Some(Command::Doctor { json }) => return doctor::run(json),
+        #[cfg(windows)]
+        Some(Command::Installer { action }) => return installer::run(action),
+        Some(Command::NativeDoctor { probe }) => {
+            return match asciimural_daemon::doctor::run_native_probe(&probe) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+        Some(Command::Path { action }) => path::run(action.unwrap_or(PathAction::Status)),
         Some(Command::Resources { watch, json }) => resources::run(watch, json),
         Some(Command::Check {
             file,
@@ -318,12 +393,13 @@ pub fn main() -> ExitCode {
         Some(Command::Skill {
             action: SkillAction::Install { print, dir },
         }) => skill::install(print, dir.as_deref()),
-        Some(Command::Next) => remote::run(Ok(asciimural_ipc::Request::Next)),
-        Some(Command::Pause) => remote::run(Ok(asciimural_ipc::Request::Pause)),
-        Some(Command::Resume) => remote::run(Ok(asciimural_ipc::Request::Resume)),
+        Some(Command::Next) => remote::run(asciimural_ipc::Request::Next),
+        Some(Command::Pause) => remote::run(asciimural_ipc::Request::Pause),
+        Some(Command::Resume) => remote::run(asciimural_ipc::Request::Resume),
+        Some(Command::Quit) => remote::run(asciimural_ipc::Request::Quit),
         Some(Command::Import { file }) => import(&file),
-        Some(Command::List) => remote::run(Ok(asciimural_ipc::Request::List)),
-        Some(Command::Status) => remote::run(Ok(asciimural_ipc::Request::Status)),
+        Some(Command::List) => remote::run(asciimural_ipc::Request::List),
+        Some(Command::Status) => remote::run(asciimural_ipc::Request::Status),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -337,8 +413,9 @@ pub fn main() -> ExitCode {
 type BoxError = Box<dyn std::error::Error>;
 
 fn import(path: &Path) -> Result<(), BoxError> {
-    let dir = asciimural_daemon::library_dir()?;
-    let result = asciimural_daemon::import(path, &dir)?;
+    let profile = asciimural_ipc::Profile::current()?;
+    let gpu = asciimural_daemon::saved_gpu(profile.config());
+    let result = asciimural_daemon::import(path, profile.library(), &gpu)?;
     println!("{}", result.path.display());
     Ok(())
 }
@@ -368,6 +445,9 @@ fn render(
     canvas
         .write_png(std::io::BufWriter::new(f))
         .map_err(|e| format!("{}: {e}", out.display()))?;
+    if let Some(adapter) = shaders.adapter() {
+        println!("shader ran on {adapter}");
+    }
     Ok(())
 }
 

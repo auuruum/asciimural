@@ -125,10 +125,17 @@ fonts.
     `text` + a 2px accent underline; inactive tabs are `text-3`.
   - on the right: a status dot + text ("running on 3 screens", "paused"),
     then a Pause/Resume button (`surface-3`, `border`)
-  - when the daemon isn't running: "not running" and a Start button in the
-    same place, which starts it
+  - when the daemon is absent: "not running" and a Start button in the
+    same place. While connecting or starting, disable Start.
+  - when the endpoint is busy, denied or incompatible, distinguish that from
+    absence in the status and explain it below the header. Never start a
+    second daemon in these cases. Also explain unsupported desktops offline.
   - when a command fails: one line of `error` text left of the status, until
     the next action
+  - if another profile owns the desktop or this profile can't start, show a
+    wrapping `error` line below the header, aligned with the page content.
+    Keep the local library and previews usable; leave Start available for a
+    retry. Clear the message on retry or on connecting to this profile's daemon.
 - **Hero** (Library):
   - a full-width `well`, height 330, radius 10, showing the live preview of the
     selected wallpaper
@@ -152,6 +159,16 @@ fonts.
   - a track (`surface-2` or `surface-3`, radius 8, padding 4)
   - segments are radius 6; the active one gets the `selected` fill + `text`,
     inactive ones `text-3`
+- **Choice list** (a setting with too many or too long options for
+  segments, like GPU names):
+  - closed: a ghost button, 34 tall, with the current choice and `↓` (`↑`
+    while open), on the right of its row
+  - open: a `surface-3` track (radius 8, padding 4) under the row, inside the
+    card and as wide as its content. It pushes the rest of the page down and
+    never floats over it.
+  - options are 34 tall, radius 6, text on the left and an optional mono note
+    (`text-3`) on the right. The chosen one gets the `selected` fill +
+    `text`, the others `text-3`. Picking one closes the list.
 - **Switch**: 44×26 pill, accent when on, `switch-off` when off, knob 18px
   `on-accent`. The whole row is the label; the switch has an accessible name.
 - **Slider**:
@@ -165,6 +182,9 @@ fonts.
   - each row: label (500) + hint (13, `text-3`) on the left, the control on
     the right, wrapping under on narrow widths
 - **Screen diagram** (Screens):
+  - when no screens are available, show the daemon's desktop error and
+    recovery hint in place of the generic empty message, if known. Omit the
+    click-a-screen caption until there is a screen to select.
   - a `well` panel showing the real monitor arrangement from the compositor or
     OS, scaled to fit, with gaps of about 10px between screens
   - each screen previews its assigned wallpaper. The diagram, tile labels,
@@ -191,7 +211,9 @@ fonts.
    - double-click or Enter opens Customize
    - dropping `.asc` files onto the window imports them: valid files are
      copied into the library folder (never overwriting; files already
-     there are skipped), and the Library tab opens
+     there are skipped), and the Library tab opens. A bad file doesn't discard
+     other files in the drop; report failures and the number successfully added
+     next to the library count using the existing error treatment.
    - check scripts and shaders against the authoring budget before copying
    - script and shader previews use a fixed character size: 10 px in the hero, 8 in
      tiles, 7 in the screen diagram and 6 in the strip. At the real size a
@@ -207,10 +229,22 @@ fonts.
      title or warnings over to the new one.
    - under each screen label show a short error-colored warning when heavy,
      broken or running the last good revision. Show the selected screen's
-     full reason below the diagram, wrapping long diagnostics.
+     full reason below the diagram, wrapping long diagnostics. For playback
+     warnings, include a concrete next step for that screen (e.g. select a
+     different wallpaper, fix the source, lower its cost in Customize, or
+     change the renderer). If the warning needs a separate remedy line, use
+     `text-2` below the reason. This stays visible whether or not a desktop
+     notification appears.
+   - if Windows can't uniquely identify a screen, show the same warning
+     treatment and explain that it uses defaults. Disable its individual
+     assignment and Customize actions; never save under a temporary label.
+     Keep “Use on all screens” available. This also disables Library →
+     Customize if the primary screen has a temporary label.
    - then the wallpaper strip; clicking a tile assigns it to the selected
      screen
-   - each tile shows which screens use it (mono, `text-3`)
+   - each tile shows which screens use it (mono, `text-3`). If long output
+     keys would crowd out the wallpaper name, show the screen count and
+     reveal the full list on hover.
 3. **Customize**:
    - a breadcrumb, then a large live preview on the left that reacts
      instantly to every control
@@ -238,32 +272,105 @@ fonts.
        background swatches: Wallpaper's own, Black `#000000`, Ink
        `#0b0d14`, Graphite `#161616`, Ember `#140904`
      - EFFECTS · PERMISSIONS: switches for Glow, Ripple and Lens, and
-       Keyboard input (off by default, with the focus-only hint)
+       Keyboard input (off by default, with the focus-only hint). On Windows,
+       show a disabled, off switch and explain that saved permissions are kept
+       but Windows never sends wallpaper keystrokes. Neither Apply nor Reset
+       edits permissions on Windows.
      - at the bottom: "Apply to <screen>" (primary) and "Reset" (ghost).
        Reset returns the controls to `[screens.default]`. Apply writes only
        what differs from `[screens.default]` to `[screens."<screen>"]`
 4. **Settings**:
    - a centered column, max width 780
-   - "Settings" title, then the subtitle "Changes apply instantly. The daemon
-     never restarts."
+   - "Settings" title with a right-aligned ghost "Run diagnostics" button,
+     then the subtitle "Changes apply instantly. The daemon never restarts."
+   - Diagnostics stays available offline and with broken settings. Run it on
+     demand, off the UI thread, and show progress while collecting. Show the
+     shared doctor results in a `surface-1` card below the subtitle and settings
+     warning: OS and architecture, check states (including unavailable), and
+     wrapping summaries and next steps. Use mono captions for check IDs and
+     states, `error` for errors, and neutral text for other results. Keep the
+     profile and IPC checks visible. A ghost "Show native checks" button
+     reveals the longer desktop, graphics and login results in the same card;
+     collapse them by default for each new report. Copy and export always
+     include all checks, regardless of what is expanded.
+   - The report card has explicit "Copy report" and "Export report" ghost
+     buttons and can be closed. Both actions use the same sanitized text as
+     `doctor`; never include UI warnings or the displayed config path. Export
+     asks for a full destination file path in a styled dialog, with Cancel and
+     an explicit Save. Don't overwrite a file. Show success or a useful error
+     without discarding the report.
    - sections:
      - PLAYBACK: pause behind fullscreen apps, save battery, frame rate cap
        (30/60/120/144)
      - RENDERING: Auto/GPU/CPU, with a hint that changes per choice. Auto:
        "GPU first for shaders; moves other busy screens to the GPU";
        GPU: "Vulkan, Metal or DirectX. Errors if unavailable"; CPU: "Shaders need a software adapter (unavailable on macOS)"
+       GPU: a choice list, always separate from the renderer: Automatic,
+       Power saving, High performance, then each GPU by name. The hint says
+       what the choice means, or with the CPU renderer that it doesn't apply
+       now. The names are those the app's own window already found; opening
+       Settings never looks for GPUs, which would wake a sleeping one. A
+       chosen GPU that isn't there stays in the list as "not found" and is
+       never replaced by another choice. When a screen can't use the chosen
+       GPU, an `error` paragraph under the row names the screens and the
+       reason.
+       (Added with the GPU setting: names don't fit a segmented control, and
+       a refused GPU has to be explained where it is chosen.)
      - RESOURCES: read-only card refreshed once a second while Settings is
        open. Adapter, daemon and app CPU, RSS and video memory, then one
-       row per screen with renderer, fps, frame times and warnings. Mono
-       numbers, same hairlines and spacing as other settings. No new tab.
+       row per screen with renderer, fps, frame times, adapter and warnings.
+       Under a process, `text-3` mono captions give its local and non-local
+       video memory and budget on each adapter it uses, or why there is no
+       measurement. Under a screen, one names the adapter, graphics API and
+       kind that really draw it; a screen drawn by the CPU alone has none.
+       A `~` marks asciimural's own estimates (each screen's memory, and the
+       daemon's where the driver reports nothing). Show an em dash for
+       missing process measurements, not a misleading zero. Numbers older
+       than five seconds, and screens that were unplugged, disappear rather
+       than stay. Mono numbers, same hairlines and spacing as other
+       settings. No new tab.
+       (The captions came with GPU memory diagnostics: one unlabeled number
+       mixed measurements with estimates, and only computers with several
+       GPUs in use said which one drew a screen.)
      - MOUSE · KEYBOARD: Desktop/Everywhere/Off, with a hint per choice; allow
-       keyboard input
+       keyboard input. On Windows, explain that only motion is added over apps
+       and Off stops wallpaper mouse input. Keep the keyboard switch disabled
+       and off even when the imported setting is on, with the same explanation
+       as Customize.
      - SYSTEM: start at login (the app installs or removes the autostart
-       entry, `docs/autostart.md`), tray icon (`[system] tray`), config
+       entry, `docs/autostart.md`; daemon only, independent of playback).
+       On Windows, read the actual per-user entry on opening Settings and
+       while it is visible. Show off/on, portable, foreign or stale entry,
+       Windows-disabled, and read/write failure states. The switch reflects
+       ownership of the Run registration; when Windows disables execution, keep
+       the registered switch on so it can still be removed, and explicitly say
+       "Registered, but Windows disabled startup" in its hint. Never silently replace
+       another copy's entry. Keep explanatory hints in the styled row; show
+       native failures in a wrapping error-colored paragraph above the System
+       card. Login startup stays usable with an offline daemon or broken config.
+       Portable mode disables it without reading the installed entry.
+       Terminal command (after Start at login): lets terminals run
+       `asciimural` from any folder (`docs/cli-path.md`). Off until the user
+       turns it on. While off, the hint says exactly what turning it on will
+       change (the folder added to the user PATH, the link made, the shell
+       startup file edited), so flipping the switch is informed consent. Read
+       the actual state on opening Settings and once a second while visible.
+       The switch shows whether asciimural set it up for this profile. Hints
+       cover ready, open a new terminal, another `asciimural` coming first,
+       already available without asciimural's help, another copy's setup,
+       leftovers of a copy that no longer exists (removable), a setup edited
+       outside asciimural and a case that can't be set up safely (both
+       disabled, saying what to fix by hand), and portable mode (disabled,
+       never read). Failures use the same error paragraph above the System
+       card as login startup. Independent of the daemon and the settings file.
+       (Added with CLI PATH management, #33: the spec requires explicit
+       consent, and the row is where it is given.)
+       Tray icon (`[system] tray`), config
        file path + "Open folder"
    - while the daemon isn't running, or the file on disk is broken, the
-     controls are disabled and a line under the subtitle says why (`error`
-     for a broken file)
+     playback/input/config-backed controls are disabled and a line under the
+     subtitle says why (`error` for a broken file). Login startup is independent
+     of these controls.
 5. **Playlists**: no design yet. Design it, get approval, and add it here
    before building it.
 
@@ -271,25 +378,35 @@ fonts.
 
 - Window: default 1280×800, minimum 960×640. The grid reflows, and side
   columns wrap under the main column on narrow windows. If the app is already
-  open, launching it again (including from the tray) does not open another
-  window. Closing the window leaves the wallpaper running. To stop both,
-  choose "Quit asciimural" below "Open asciimural" in the tray menu.
-  This does not change Start at login.
+  open, launching the same profile again (including from the tray) requests
+  activation of that window rather than opening another. The OS or compositor
+  decides whether it can grant focus. Closing the window leaves the wallpaper
+  running. To stop both, choose "Quit asciimural" in the tray menu where
+  available or run `asciimural quit` from the same copy. This does not change
+  Start at login.
 - Previews animate at the wallpaper's fps, capped at 30 in the app. They stop
   completely when the window is hidden or minimized: this was measured at about
   0% CPU with egui, and it must stay that way.
 - Only previews that are on screen are rendered.
 - Every change in the app is sent to the daemon immediately and saved to the
-  config. There is no Save button anywhere, with one exception: Customize's
+  config. No Save button is needed for settings; Customize has its own
   "Apply to <screen>". Settings in `config.toml` belong to screens, not to
   wallpapers, and Customize can edit a wallpaper that no screen shows yet,
   so its controls change the preview until Apply puts them on the screen.
-- The primary screen is the first screen the daemon reports. Wayland has no
-  notion of a primary monitor.
-- If the daemon isn't running, the app still shows the library (read from
-  disk) and its previews, says "not running" in the header and offers
-  Start. It looks for the daemon again every second.
-- No modal dialogs except to confirm deleting a wallpaper.
+- Follow the OS primary screen when specified, even if it changes while the
+  app is open. Otherwise use the first screen the daemon reports (Wayland).
+  A screen selected explicitly stays selected by name while connected.
+- The app connects to its profile's daemon first. It starts playback once
+  on initial launch only if the endpoint is absent and the desktop supports
+  playback. First launch uses Fire; existing settings are never reset.
+  Offline, the library and previews still work. The app keeps checking for a
+  connection but never restarts playback on reconnect. Explicit Start retries
+  a failed launch when the endpoint is absent. Show a wrapping error strip below
+  the header without hiding the library or previews. A desktop ownership conflict
+  explains that the other profile must quit first. Clear launch failures on
+  explicit retry or successful connection.
+- No modal dialogs except to confirm deleting a wallpaper or choose the
+  file destination for a diagnostics export.
 - No animations longer than 150ms. Selection and hover changes are instant
   or 100ms fades.
 - Keyboard:

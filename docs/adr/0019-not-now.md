@@ -1,6 +1,6 @@
 # 19. Not now: publishing and releases
 
-- Status: accepted
+- Status: superseded by [0027](0027-test-artifacts.md)
 - Date: 2026-12-09
 
 ## Context

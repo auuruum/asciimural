@@ -3,8 +3,8 @@
 //! - Linux and the BSDs: the freedesktop `org.freedesktop.Notifications`
 //!   D-Bus service. Every notification daemon speaks it: KDE, GNOME,
 //!   COSMIC, Noctalia, mako, swaync, dunst.
-//! - Windows (toasts) and macOS (`UNUserNotificationCenter`): not written
-//!   yet; they come with those backends.
+//! - Windows: the daemon's existing notification-area icon (see [crate::tray]).
+//! - macOS (`UNUserNotificationCenter`): not implemented yet.
 //!
 //! [`send`] never blocks the caller: it delivers on a background thread
 //! and logs a failure.
@@ -50,7 +50,8 @@ pub fn send(n: Notification) {
     }
 }
 
-/// Whether [`send`] reaches the desktop here.
+/// Whether the standalone [`send`] reaches the desktop here.
+/// Windows routes warnings through its tray handle instead.
 pub fn supported() -> Result<(), NotSupported> {
     if cfg!(all(unix, not(target_os = "macos"))) {
         Ok(())
