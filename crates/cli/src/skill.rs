@@ -29,6 +29,7 @@ skill_files!(
     "gallery/tunnel.asc",
     "gallery/fire.asc",
     "gallery/planet.asc",
+    "gallery/earth.asc",
     "gallery/life.asc",
     "gallery/ripples.asc",
 );
