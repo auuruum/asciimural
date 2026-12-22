@@ -72,5 +72,6 @@ every one.
 | [`fire.asc`](gallery/fire.asc) | `fbm` flames, a bounded per-cell loop, colors mixed like the Rust SDK |
 | [`planet.asc`](gallery/planet.asc) | a lit sphere, a choice param, stars from `hash` |
 | [`ouranos.asc`](gallery/ouranos.asc) | a dense character ramp, rings and shadow, live text; also braille dots with ordered dithering |
+| [`earth.asc`](gallery/earth.asc) | a map packed in a small `const` array, copied to a `var` once per cell |
 | [`life.asc`](gallery/life.asc) | memory: Conway's Life stepping at its own rate, clicks sow cells |
 | [`ripples.asc`](gallery/ripples.asc) | memory: the wave equation, the mouse stirs, clicks drop stones |

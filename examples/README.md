@@ -29,6 +29,9 @@ and [Ripples](shaders/ripples.asc) retain state between frames.
 of the scripts below, also built in as `fire-shader` and `planet`.
 [Ouranos](shaders/ouranos.asc) draws a ringed planet in letters, or dithered with
 eight braille dots per cell; also built in as `ouranos`.
+[Earth](shaders/earth.asc), built in as `earth`, turns the real globe; its
+coastlines come from [Natural Earth](https://www.naturalearthdata.com)
+(public domain).
 
 ```sh
 asciimural check examples/shaders/life.asc --out /tmp/life-check

@@ -34,6 +34,9 @@ once it has releases.
 
 ### Added
 
+- `earth`, a new built-in shader wallpaper: the real Earth with its
+  continents, deserts and polar ice under thin clouds, turning east on a
+  tilted axis. `planet` is unchanged.
 - `ouranos`: a built-in shader wallpaper of a ringed ice giant in letters,
   or in dithered dots. Its look, colors, spin and caption can be changed.
 - Braille patterns are drawn as a 2×4 grid of solid dots by both renderers;

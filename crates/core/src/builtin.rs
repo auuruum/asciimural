@@ -17,6 +17,7 @@ pub const ALL: &[(&str, &str)] = &[
         "planet",
         include_str!("../../../examples/shaders/planet.asc"),
     ),
+    ("earth", include_str!("../../../examples/shaders/earth.asc")),
     (
         "ouranos",
         include_str!("../../../examples/shaders/ouranos.asc"),

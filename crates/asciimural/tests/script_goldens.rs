@@ -173,6 +173,17 @@ fn planet_shader_matches_the_script() {
     );
 }
 
+/// Earth has no script twin, so its goldens come from the shader itself.
+#[test]
+fn earth_shader() {
+    check_shader("earth-t0", "earth.asc", &[]);
+    check_shader(
+        "earth-t21-cursor",
+        "earth.asc",
+        &["--time", "21", "--cursor", "350,200"],
+    );
+}
+
 #[test]
 fn fire_shader_matches_the_script() {
     check_shader("fire-t0", "fire.asc", &[]);
