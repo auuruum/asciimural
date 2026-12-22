@@ -333,6 +333,7 @@ async fn library_selection_next_and_live_settings_preserve_hand_edits() {
             "donut",
             "fire-shader",
             "planet",
+            "ouranos",
             "Nébuleuse"
         ]
     );

@@ -178,8 +178,21 @@ fn prev(col: i32, row: i32) -> vec4f {
 
     // Characters the shader may draw besides printable ASCII, sorted for a
     // binary search.
-    let extra = shader.extra_chars();
+    let mut extra = shader.extra_chars();
     out.push_str("fn am_allowed(ch: u32) -> u32 {\n    if ch >= 32u && ch <= 126u {\n        return ch;\n    }\n");
+    // Long runs (all of braille, say) are cheaper as ranges.
+    let runs: Vec<(u32, u32)> = extra
+        .chunk_by(|&a, &b| a as u32 + 1 == b as u32)
+        .filter(|run| run.len() >= 8)
+        .map(|run| (run[0] as u32, run[run.len() - 1] as u32))
+        .collect();
+    for (first, last) in &runs {
+        let _ = write!(
+            out,
+            "    if ch >= {first}u && ch <= {last}u {{\n        return ch;\n    }}\n"
+        );
+    }
+    extra.retain(|&c| !runs.iter().any(|&(a, b)| (a..=b).contains(&(c as u32))));
     if !extra.is_empty() {
         let codes: Vec<String> = extra.iter().map(|&c| format!("{}u", c as u32)).collect();
         let _ = write!(

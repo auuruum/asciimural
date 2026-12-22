@@ -32,6 +32,10 @@ once it has releases.
 
 ### Added
 
+- `ouranos`: a built-in shader wallpaper of a ringed ice giant in dithered
+  dots, or in letters. Its look, colors, spin and caption can be changed.
+- Braille patterns are drawn as a 2×4 grid of solid dots by both renderers;
+  the bundled font has no glyphs for them.
 - `asciimural-bench`: benchmarks for every hot path
   (`cargo run --release -p asciimural-bench [filter]`), and
   `crates/bench/live.sh` to measure the real daemon.

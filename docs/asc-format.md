@@ -91,6 +91,8 @@ color and a background color.
   combining marks and characters with East Asian width "W" or "F".
 - **Tabs** in art are expanded to spaces, with tab stops every 8 columns.
   Writers never emit tabs. Other control characters are an error.
+- **Braille patterns** (`U+2800`–`U+28FF`) are drawn as a 2×4 grid of square
+  dots that fill the cell, so neighbouring cells join without gaps.
 - A space is an empty cell: only its background is drawn.
 - **Palette**: `palette` maps a one-character key to a color:
 

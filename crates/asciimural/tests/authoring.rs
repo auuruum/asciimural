@@ -55,6 +55,7 @@ fn new_check_and_install_work_offline() {
         "gallery/tunnel.asc",
         "gallery/fire.asc",
         "gallery/planet.asc",
+        "gallery/ouranos.asc",
         "gallery/life.asc",
         "gallery/ripples.asc",
     ] {
