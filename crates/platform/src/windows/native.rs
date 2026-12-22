@@ -181,6 +181,9 @@ struct Flight {
 
 struct Output {
     attachment: Option<u64>,
+    /// The shell announced a window. A frame drawn before that would be
+    /// drawn again right after it.
+    announced: bool,
     /// The current attachment's window, while the Host may present to it.
     window: Option<NativeWindow>,
     /// The kind of window the shell was last asked for.
@@ -231,6 +234,7 @@ impl Output {
     fn new((width, height): (u32, u32)) -> Self {
         Output {
             attachment: Some(0),
+            announced: false,
             window: Some(NativeWindow {
                 hwnd: 0,
                 kind: Kind::Gdi,
@@ -263,7 +267,8 @@ impl Output {
     }
 
     fn ready(&self) -> bool {
-        self.attachment.is_some()
+        self.announced
+            && self.attachment.is_some()
             && self.size.0 > 0
             && self.size.1 > 0
             && match self.path {
@@ -684,6 +689,7 @@ impl Painter {
         }
         out.release_window(self.pump.as_ref());
         out.attachment = Some(attachment);
+        out.announced = true;
         out.window = Some(window);
         out.repaint = true;
         out.retry_at = None;
